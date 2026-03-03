@@ -1,0 +1,836 @@
+---
+title: "01_create_seurat_GSE253586.Rmd"
+author: "Tania Gonzalo Santana"
+date: "2025-10-29"
+output: html_document
+---
+
+# Introducción
+
+## Contexto biológico y antecedentes
+
+### Descubrimiento de células dendríticas CCR7+ retenidas en el tumor
+
+Este conjunto de datos proviene de **Lee et al. (2024)** publicado en *Nature Communications*: **"Las células dendríticas activadas CCR7+ retenidas en el tumor son heterogéneas y regulan la actividad citolítica antitumoral local"**.
+
+**Descubrimiento revolucionario mediante fotoconversión:**
+
+El estudio utiliza **ratones fotoconvertibles Kaede**, una cepa que expresa una proteína fluorescente que cambia de color al exponerse a luz UV (verde → rojo). Esto permite a los investigadores:
+1. **"Etiquetar" todas las células del tumor** con fluorescencia roja en un momento específico
+2. **Rastrear la migración celular** siguiendo las células etiquetadas en rojo a lo largo del tiempo
+3. **Distinguir células recién infiltradas** (verdes) de células residentes en el tumor (rojas)
+
+**Principales hallazgos científicos:**
+
+1. **Las DCs CCR7+ no siempre migran**
+   - Visión tradicional: las DCs CCR7+ regulan al alza CCR7 → migran inmediatamente a los ganglios linfáticos
+   - **Realidad**: muchas DCs CCR7+ permanecen en el tumor a pesar de expresar CCR7
+   - Esto desafía la suposición de que "CCR7+ DC = DC migratoria"
+
+2. **Las DCs CCR7+ retenidas en el tumor vs. migradas son diferentes**
+   - **DCs CCR7+ recién formadas (Ccr7_DC.1)**: migran eficazmente a los ganglios linfáticos
+   - **DCs CCR7+ retenidas en el tumor (Ccr7_DC.2/3)**: permanecen en el tumor, se vuelven "agotadas"
+   - Diferentes programas transcripcionales, diferentes funciones
+   
+3. **"Agotamiento" de las DCs CCR7+ residentes en el tumor**
+   - Similar al concepto de agotamiento de células T
+   - Regulación negativa progresiva de:
+     - MHC-II (presentación de antígenos)
+     - Moléculas coestimuladoras (CD40, CD80/86)
+     - Genes proinflamatorios
+   - Mantienen alta expresión de PD-L1/PD-L2 (inmunosupresión)
+
+4. **El tratamiento anti-PD-L1 rescata la función de las DCs**
+   - Bloquea la progresión del "agotamiento"
+   - Enriquece el estado activado Ccr7_DC.2
+   - Regula al alza moléculas estimuladoras de células T:
+     - **OX40L** (TNFSF4)
+     - **4-1BBL** (TNFSF9)
+     - **CD70**
+     - **PVR** (CD155)
+
+5. **Las DCs CCR7+ interactúan con células T CD8+ en tumores**
+   - Confirmada la co-localización espacial
+   - Detectadas interacciones físicas
+   - Regulan la actividad citotóxica antitumoral
+   - Asociación con la respuesta a terapia de bloqueo de puntos de control
+
+### Importancia
+
+Este conjunto de datos complementa GSE253586 (estudio mregDC) al proporcionar:
+- **Modelo tumoral diferente**: cáncer de colon MC38 (vs. melanoma)
+- **Dinámica de migración**: muestra el comportamiento de tráfico de DCs
+- **Efectos de la terapia de bloqueo de puntos de control**: cómo el anti-PD-L1 altera los estados de las DCs
+- **Biología diferente**: se enfoca en CCR7/migración vs. CD63/metabolismo
+
+**Para tu proyecto:**
+- Identificar perfiles de expresión génica (GEPs) de DCs asociadas al tumor diferentes a GSE253586
+- Comparar programas relacionados con migración vs. metabolismo
+- Ver si tus miRNAs afectan la migración o retención de DCs
+- Comprender los mecanismos de la terapia de bloqueo de puntos de control
+
+
+## Setup
+
+```{r}
+
+```
+
+
+### Load libraries
+```{r setup, include=FALSE}
+# Core single-cell analysis
+library(Seurat)           # Single-cell RNA-seq framework
+library(SeuratObject)     # Seurat object structure
+
+# Data manipulation
+library(dplyr)            # Data wrangling
+library(tidyr)            # Data tidying
+library(tibble)           # Modern data frames
+
+# Visualization
+library(ggplot2)          # Plotting
+library(patchwork)        # Combine plots
+library(RColorBrewer)     # Color palettes
+library(viridis)          # Colorblind-friendly palettes
+
+# File paths
+library(here)             # Reproducible file paths
+
+# Utilities
+library(Matrix)           # Sparse matrices
+library(hdf5r)            # Read H5 files
+```
+
+#### Definir paths
+```{r}
+## paths
+projectPath <- here::here()
+dataPath <- here::here("data")
+# metadataPath <- here::here("metadata")
+# sourceCode <- here::here("src")
+objectsPath <- here::here("objects", "01_create_seurat_GSE221513")
+reportsPath <- here::here("reports/01_create_seurat_GSE221513")
+prefix <- "01_create_seurat_GSE221513"
+
+# ## scr code
+# source(file.path(sourceCode, "helperFunctions.R"))
+
+# # Create output directories if they don't exist
+# dir.create(objectsPath, showWarnings = FALSE, recursive = TRUE)
+# dir.create(reportsPath, showWarnings = FALSE, recursive = TRUE)
+# dir.create(file.path(reportsPath, "figures"), showWarnings = FALSE, recursive = TRUE)
+```
+
+#### rmarkdown settings
+```{r}
+# ## rmarkdown settings
+# knitr::opts_chunk$set(
+#   echo = FALSE,
+#   fig.align = "center",
+#   fig.path = file.path(reportsPath, "plots/"),
+#   fig.pos = "H",
+#   message = FALSE,
+#   warning = FALSE,
+#   comment = NA,
+#   dev = c("png"),
+#   dpi = 300
+# )
+# 
+# ## global options
+# options(encoding = 'UTF-8')
+```
+
+
+### Set analysis parameters
+
+```{r parameters}
+# Sample metadata
+sample_info <- data.frame(
+  sample_id = c("kaede_green_iso", "kaede_red_iso", 
+                "kaede_green_pdl1", "kaede_red_pdl1",
+                "kaede_red_dln", "control_ln"),
+  gsm_id = c("GSM6879661", "GSM6879662", "GSM6879663", 
+             "GSM6879664", "GSM6879665", "GSM6879666"),
+  kaede_state = c("Green", "Red", "Green", "Red", "Red", "Control"),
+  treatment = c("Isotype", "Isotype", "anti-PD-L1", "anti-PD-L1", "Isotype", "None"),
+  location = c("Tumor", "Tumor", "Tumor", "Tumor", "dLN", "LN"),
+  biological_meaning = c(
+    "Newly infiltrating myeloid cells",
+    "Tumor-resident myeloid cells",
+    "Newly infiltrating (anti-PD-L1)",
+    "Tumor-resident (anti-PD-L1)",
+    "Migrated from tumor to LN",
+    "Control lymph node"
+  ),
+  stringsAsFactors = FALSE
+)
+
+sample_info
+
+# saveRDS(sample_info, file.path(objectsPath, paste0(prefix, "sample_info.rds")))
+```
+
+## Carga de datos
+
+```{r load-function}
+#' Load scRNA-seq data (H5 or Matrix Market format)
+#'
+#' @param gsm_id GEO sample ID
+#' @param data_dir Directory containing files
+#' @return Count matrix
+# Load scRNA-seq data (H5 or Matrix Market format)
+load_sample_data <- function(gsm_id, data_dir) {
+  
+  cat("Loading sample:", gsm_id, "\n")
+  
+  # Search Matrix Market files
+  mtx_file <- list.files(data_dir, pattern = paste0(gsm_id, ".*matrix\\.mtx\\.gz$"),
+                         full.names = TRUE)
+  barcodes_file <- list.files(data_dir, pattern = paste0(gsm_id, ".*barcodes\\.tsv\\.gz$"),
+                              full.names = TRUE)
+  features_file <- list.files(data_dir, pattern = paste0(gsm_id, ".*features\\.tsv\\.gz$"),
+                              full.names = TRUE)
+  
+  if (length(mtx_file)==0 | length(barcodes_file)==0 | length(features_file)==0) {
+    stop("No valid MTX files found for ", gsm_id)
+  }
+
+  cat("Found files:\n")
+  cat("Matrix: ", basename(mtx_file), "\n")
+  cat("Barcodes: ", basename(barcodes_file), "\n")
+  cat("Features: ", basename(features_file), "\n")
+
+  # Load with ReadMtx
+  counts <- ReadMtx(
+    mtx = mtx_file,
+    features = features_file,
+    cells = barcodes_file
+  )
+  
+  cat("Format: Matrix Market\n")
+
+  cat("Genes:", nrow(counts), "\n")
+  cat("Cells:", ncol(counts), "\n")
+  
+  sparsity <- 100 * (1 - Matrix::nnzero(counts) / length(counts))
+  cat("Matrix sparsity:", round(sparsity, 2), "%\n")
+  
+  return(counts)
+}
+
+```
+
+```{r load-all-samples}
+# Initialize list
+sample_data_list <- list()
+
+# Load each sample
+for (i in 1:nrow(sample_info)) {
+  sample_id <- sample_info$sample_id[i]
+  gsm_id <- sample_info$gsm_id[i]
+  
+  sample_data_list[[sample_id]] <- load_sample_data(
+    gsm_id = gsm_id,
+    data_dir = dataPath
+  )
+}
+```
+
+## Inspeccionar caracteristicas
+Objetivo: Verificar la presencia de genes marcadores clave de células dendríticas (DC) en el conjunto de datos cargado, utilizando la lista de nombres de genes (gene_names).
+
+```{r inspect-features}
+# Get gene names from first sample
+gene_names <- rownames(sample_data_list[[1]])
+
+cat("GENE FEATURES OVERVIEW\n")
+cat("Total genes:", length(gene_names), "\n")
+
+# Key DC marker genes to check
+dc_markers <- c("Itgax", "H2-Aa", "Ccr7", "Fscn1", "Cd274", "Pdcd1lg2",
+                "Xcr1", "Clec9a", "Cd8a", "Itgae",  # cDC1
+                "Sirpa", "Itgam", "Clec10a",  # cDC2
+                "Tnfsf4", "Tnfsf9", "Cd70", "Pvr",  # T cell stimulation
+                "Il12b", "Il15", "Cd40", "Cd80", "Cd86")
+
+available_markers <- intersect(dc_markers, gene_names)
+
+cat("\nKey DC markers available:\n")
+for (marker in available_markers) {
+  cat("  ✓", marker, "\n")
+}
+
+missing_markers <- setdiff(dc_markers, gene_names)
+if (length(missing_markers) > 0) {
+  cat("\nMarkers not found (may use different names):\n")
+  for (marker in missing_markers) {
+    cat("  ✗", marker, "\n")
+  }
+}
+```
+Resultados:
+Se imprime el número total de genes disponibles:
+Total genes: 32,285
+
+Selección de genes marcadores:
+
+Se define una lista de 21 genes marcadores relevantes para:
+
+Subtipos de DC: cDC1, cDC2
+Estimulación de células T
+
+Ejemplos: Itgax, Xcr1, Cd274, Cd86, Il12b, etc.
+
+Verificación de disponibilidad:
+
+Se comparan los genes marcadores con los nombres presentes en gene_names.
+Se identifican los genes disponibles y los ausentes.
+
+Conclusiones:
+
+Cobertura excelente de marcadores DC: 20 de los 21 genes marcadores están presentes en el conjunto de datos, lo que indica que el dataset tiene buena cobertura para el análisis de células dendríticas y su activación.
+
+Ausencia de Cd11b:
+
+Este marcador es importante para identificar cDC2.
+Su ausencia puede deberse a:
+
+Diferente anotación del gen (por ejemplo, Itgam es el nombre oficial en mouse).
+Error en la nomenclatura o formato del archivo de genes.
+
+
+Recomendación: revisar si Cd11b aparece con otro nombre en gene_names, como Itgam.--> ese era el problema.
+
+## Crear objetos Seurat
+Objetivo: Transformar las matrices de conteo de cada muestra en objetos Seurat, incorporando metadatos específicos de cada muestra para su posterior análisis en scRNA-seq (como QC, normalización, clustering, integración, etc.).
+
+Función create_seurat_object:
+
+Entradas:
+
+counts: matriz de conteo de genes por célula.
+sample_id: identificador de la muestra.
+metadata: metadatos asociados a la muestra (por ejemplo, condición experimental, tiempo, tratamiento).
+
+Pasos realizados:
+
+Creación del objeto Seurat:
+
+Se usa CreateSeuratObject() con los parámetros:
+
+counts: matriz de expresión.
+project: "GSE221513" (nombre del proyecto).
+assay: "RNA" (tipo de datos).
+min.cells y min.features: filtros mínimos para incluir genes y células (estos valores deben estar definidos previamente en tu entorno).
+
+Filtrado inicial:
+
+Se eliminan genes que no se expresan en al menos min.cells células.
+Se eliminan células que expresan menos de min.features genes.
+
+Adición de metadatos:
+
+Se añaden las columnas del metadata al objeto Seurat, para que cada célula tenga asociada la información de su muestra.
+
+Salida: Devuelve un objeto Seurat listo para análisis.
+
+
+Function to Create Seurat Object
+
+```{r create-seurat-function}
+#' Create Seurat object with raw data only (no filtering)
+#'
+#' @param counts Count matrix
+#' @param sample_id Sample identifier
+#' @param metadata Metadata for this sample
+#' @return Seurat object
+create_seurat_object <- function(counts, sample_id, metadata) {
+  
+  cat("\nCreating Seurat object for:", sample_id, "\n")
+  
+  # Create Seurat object WITHOUT filtering
+  seurat_obj <- CreateSeuratObject(
+    counts = counts,
+    project = "GSE221513",
+    assay = "RNA",
+    min.cells = 0,        # no filtering
+    min.features = 0      # no filtering
+  )
+  
+  cat("  - Cells loaded:", ncol(seurat_obj), "\n")
+  cat("  - Genes loaded:", nrow(seurat_obj), "\n")
+  
+  # Add metadata
+  for (col in colnames(metadata)) {
+    seurat_obj@meta.data[[col]] <- metadata[[col]]
+  }
+  
+  return(seurat_obj)
+}
+
+```
+
+Crear objetos Seurat individuales
+
+```{r create-individual-objects}
+# Initialize list
+seurat_list <- list()
+
+# Create Seurat object for each sample
+for (i in 1:nrow(sample_info)) {
+  sample_id <- sample_info$sample_id[i]
+  
+  # Get count matrix
+  counts <- sample_data_list[[sample_id]]
+  
+  # Get metadata (single row)
+  meta <- sample_info[i, ]
+  
+  # Create Seurat object
+  seurat_list[[sample_id]] <- create_seurat_object(
+    counts = counts,
+    sample_id = sample_id,
+    metadata = meta
+  )
+}
+
+```
+Merge All Samples:
+
+Combinar los 6 objetos Seurat individuales (uno por muestra) en un único objeto Seurat fusionado (seurat_merged) para facilitar el análisis conjunto de todas las células del experimento.
+
+Fusión con merge():
+
+Se fusionan todos los objetos de seurat_list usando:
+Rmerge(x = seurat_list[[1]], y = seurat_list[2:length(seurat_list)], ...)Mostrar más líneas
+
+Parámetros clave:
+
+add.cell.ids = names(seurat_list): añade un prefijo a cada célula según su muestra de origen.
+project = "GSE221513_MC38": nombre del proyecto.
+merge.data = TRUE: mantiene los datos de conteo originales.
+
+
+```{r merge-samples}
+# Merge all samples
+seurat_merged <- merge(
+  x = seurat_list[[1]],
+  y = seurat_list[2:length(seurat_list)],
+  add.cell.ids = names(seurat_list),
+  project = "GSE221513_MC38",
+  merge.data = TRUE
+)
+```
+
+Resumen del objeto fusionado:
+
+Se imprime el número total de células y genes (features) en el objeto fusionado.
+
+Distribución por metadatos:
+
+Se muestran tablas de frecuencia para:
+
+Estado de Kaede (kaede_state)
+Tratamiento (treatment)
+Localización (location)
+
+Guardado del objeto: Se guarda el objeto seurat_merged como archivo .rds para uso posterior.
+```{r}
+
+cat("MERGED SEURAT OBJECT SUMMARY\n")
+cat("Total cells:", ncol(seurat_merged), "\n")
+cat("RNA features:", nrow(seurat_merged[["RNA"]]), "\n")
+cat("\nCells per Kaede state:\n")
+table(seurat_merged$kaede_state)
+cat("\nCells per treatment:\n")
+table(seurat_merged$treatment)
+cat("\nCells per location:\n")
+table(seurat_merged$location)
+
+```
+### Guardar objeto 
+```{r}
+saveRDS(seurat_merged, file.path(objectsPath, paste0(prefix, "seurat_merged.rds")))
+```
+
+Conclusiones
+
+Fusión exitosa: Has consolidado todas las muestras en un solo objeto Seurat, lo que facilita análisis integrados como clustering, reducción de dimensionalidad, y comparación entre condiciones.
+
+Distribución equilibrada: Aunque hay diferencias en el número de células por condición, tienes una buena representación de cada estado de Kaede, tratamiento y localización.
+
+Datos listos para análisis integrativo: Se puede proceder con:
+
+- Normalización conjunta.
+- Corrección por batch effect (si aplica).
+- Análisis de subpoblaciones celulares.
+- Visualización (UMAP, TSNE, etc.).
+
+
+```{r}
+seurat_merged <- readRDS(file.path(objectsPath, paste0(prefix, "seurat_merged.rds")))
+```
+
+
+# Quality Control
+
+## Calculate QC Metrics
+A continuación se calculan las siguiente métricas:
+
+| Acción                          | Propósito                          |
+| ------------------------------- | ---------------------------------- |
+| Calcular % mito                 | Detectar células muertas        |
+| Calcular % ribo                 | Evaluar actividad de traducción    |
+| Calcular % hemoglobina          | Detectar contaminación de sangre   |
+| Calcular métricas ADT           | Señal proteica por célula          |
+| Resumen estadístico por muestra | Evaluación QC previa a filtrado    |
+| Guardar resultados              | Para reportes y control de calidad |
+
+```{r calculate-qc}
+# Mitochondrial genes (mouse: start with "mt-" or "Mt-")
+seurat_merged[["percent.mt"]] <- PercentageFeatureSet(
+  seurat_merged, 
+  pattern = "^mt-|^Mt-",
+  assay = "RNA"
+)
+
+# Ribosomal genes (mouse: Rps/Rpl)
+seurat_merged[["percent.ribo"]] <- PercentageFeatureSet(
+  seurat_merged, 
+  pattern = "^Rp[sl]",
+  assay = "RNA"
+)
+
+# Hemoglobin genes
+seurat_merged[["percent.hb"]] <- PercentageFeatureSet(
+  seurat_merged, 
+  pattern = "^Hb[^(p)]",
+  assay = "RNA"
+)
+```
+
+## QC Summary Statistics
+
+```{r qc-summary}
+# Summary statistics per sample
+qc_stats <- seurat_merged@meta.data %>%
+  group_by(sample_id, kaede_state, treatment, location) %>%
+  summarise(
+    n_cells = n(),
+    median_genes = median(nFeature_RNA),
+    mean_genes = round(mean(nFeature_RNA), 0),
+    median_UMIs = median(nCount_RNA),
+    mean_UMIs = round(mean(nCount_RNA), 0),
+    median_mt = round(median(percent.mt), 2),
+    mean_mt = round(mean(percent.mt), 2),
+    .groups = "drop"
+  )
+
+print(qc_stats)
+
+# Save summary
+write.csv(qc_stats, 
+          file.path(reportsPath, "qc_summary_stats.csv"),
+          row.names = FALSE)
+```
+
+## QC Visualizations
+
+### Violin Plots by sample
+
+```{r qc-violin-sample, fig.width=10, fig.height=10}
+# RNA QC metrics
+# Threshold for mitochondrial percentage (adjust to your dataset)
+max.mt.percent <- 0  # SIN FILTRO
+
+p1 <- VlnPlot(seurat_merged, features = "nFeature_RNA", 
+              group.by = "sample_id", pt.size = 0.1) +
+  ggtitle("Genes Detected per Cell") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1),
+        legend.position = "none")
+
+p2 <- VlnPlot(seurat_merged, features = "nCount_RNA", 
+              group.by = "sample_id", pt.size = 0.1) +
+  ggtitle("UMI Counts per Cell") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1),
+        legend.position = "none")
+
+p3 <- VlnPlot(seurat_merged, features = "percent.mt", 
+              group.by = "sample_id", pt.size = 0.1) +
+  ggtitle("Mitochondrial %") +
+  geom_hline(yintercept = max.mt.percent, linetype = "dashed", color = "red") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1),
+        legend.position = "none")
+
+p4 <- VlnPlot(seurat_merged, features = "percent.ribo", 
+              group.by = "sample_id", pt.size = 0.1) +
+  ggtitle("Ribosomal %") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1),
+        legend.position = "none")
+
+combined_qc <- (p1 | p2) / (p3 | p4)
+combined_qc
+
+ggsave(file.path(reportsPath, "figures", "qc_barplots.png"),
+       plot = combined_qc, width = 12, height = 8, dpi = 300)
+```
+
+### Feature-Feature Scatter Plots
+
+```{r qc-scatter, fig.width=10, fig.height=8}
+p1 <- FeatureScatter(seurat_merged,
+                     feature1 = "nCount_RNA",
+                     feature2 = "nFeature_RNA",
+                     group.by = "treatment") +
+  ggtitle("RNA: UMIs vs Genes")
+
+p2 <- FeatureScatter(seurat_merged,
+                     feature1 = "nCount_RNA",
+                     feature2 = "percent.mt",
+                     group.by = "treatment") +
+  ggtitle("RNA: UMIs vs Mitochondrial %")
+
+combined_scatter <- p1 | p2
+combined_scatter
+
+ggsave(file.path(reportsPath, "figures", "qc_scatter_plots.png"),
+       plot = combined_scatter, width = 10, height = 4, dpi = 300)
+```
+```{r}
+# p_sc1 <- FeatureScatter(seurat_merged, feature1 = "nCount_RNA", feature2 = "nFeature_RNA")
+# p_sc2 <- FeatureScatter(seurat_merged, feature1 = "nCount_RNA", feature2 = "percent.mt")
+# 
+# combined_scatter <- p_sc1 | p_sc2
+# 
+# ggsave(file.path(reportsPath, "figures", "qc_scatter_combined_plots.png"),
+#        plot = combined_scatter, width = 12, height = 8, dpi = 300)
+
+```
+
+## Identify Outliers
+
+
+```{r identify-outliers}
+# MAD-based outlier detection (robust to skewed distributions)
+calculate_outliers <- function(x, n_mad = 3) {
+  med <- median(x)
+  mad_val <- mad(x)
+  lower <- med - n_mad * mad_val
+  upper <- med + n_mad * mad_val
+  return(list(lower = lower, upper = upper))
+}
+
+# RNA genes
+genes_thresh <- calculate_outliers(seurat_merged$nFeature_RNA)
+cat("\nGenes per cell:\n")
+cat("  Lower threshold:", round(genes_thresh$lower, 0), "\n")
+cat("  Upper threshold:", round(genes_thresh$upper, 0), "\n")
+
+# UMI counts
+umi_thresh <- calculate_outliers(seurat_merged$nCount_RNA)
+cat("\nUMIs per cell:\n")
+cat("  Lower threshold:", round(umi_thresh$lower, 0), "\n")
+cat("  Upper threshold:", round(umi_thresh$upper, 0), "\n")
+
+# Mitochondrial percentage
+cat("\nMitochondrial percentage:\n")
+cat("  Maximum threshold:", max.mt.percent, "%\n")
+
+# Identify cells to potentially remove
+low_quality_cells <- sum(
+  seurat_merged$nFeature_RNA < genes_thresh$lower |
+  seurat_merged$nFeature_RNA > genes_thresh$upper |
+  seurat_merged$nCount_RNA < umi_thresh$lower |
+  seurat_merged$nCount_RNA > umi_thresh$upper |
+  seurat_merged$percent.mt > max.mt.percent
+)
+
+cat("\nCells flagged as potential outliers:", low_quality_cells, 
+    "(", round(100*low_quality_cells/ncol(seurat_merged), 2), "%)\n")
+```
+
+# Marker gene expression analysis
+
+## Key DC Marker Genes
+
+```{r dc-marker-genes}
+# Define comprehensive marker gene list
+dc_marker_list <- list(
+  
+  # Pan-DC markers
+  Pan_DC = c("Itgax", "H2-Aa", "H2-Ab1", "H2-Eb1", "Cd74"),
+  
+  # cDC1 markers
+  cDC1 = c("Xcr1", "Clec9a", "Cd8a", "Itgae", "Irf8", "Batf3"),
+  
+  # cDC2 markers
+  cDC2 = c("Sirpa", "Cd11b", "Itgam", "Clec10a", "Clec12a"),
+  
+  # CCR7+ DC / Activated DC markers
+  CCR7_DC = c("Ccr7", "Fscn1", "Cd274", "Pdcd1lg2", "Cd83", "Ccl22", "Ccl17"),
+  
+  # T cell stimulatory molecules (Ccr7_DC.2)
+  T_cell_stim = c("Tnfsf4", "Tnfsf9", "Cd70", "Pvr", "Il12b", "Il15", 
+                  "Cd40", "Cd80", "Cd86"),
+  
+  # Antigen presentation (lost in exhaustion)
+  Antigen_pres = c("H2-Aa", "Cd74", "Tap1", "Tap2", "Ciita", "Ctsb", "Ctsl"),
+  
+  # Inflammatory response (lost in exhaustion)
+  Inflammatory = c("Il1b", "Tnf", "Cxcl9", "Cxcl10", "Nlrp3", "Cd40", "Icam1"),
+  
+  # Migration/chemotaxis
+  Migration = c("Ccr7", "Fscn1", "Ccl22", "Rgs1", "Axl"),
+  
+  # Macrophage markers (contaminants)
+  Macrophage = c("Adgre1", "Cd68", "Mrc1", "Fcgr1")
+)
+
+# Check which markers are available
+cat("MARKER GENE AVAILABILITY\n")
+
+for (category in names(dc_marker_list)) {
+  markers <- dc_marker_list[[category]]
+  available <- intersect(markers, rownames(seurat_merged))
+  missing <- setdiff(markers, rownames(seurat_merged))
+  
+  cat("\n", category, ":\n", sep = "")
+  if (length(available) > 0) {
+    cat("  Available (", length(available), "/", length(markers), "):\n", sep = "")
+    cat("    ", paste(available, collapse = ", "), "\n", sep = "")
+  }
+  if (length(missing) > 0) {
+    cat("  Missing:", paste(missing, collapse = ", "), "\n")
+  }
+}
+```
+## CCR7 Expression Analysis
+
+```{r ccr7-analysis, fig.width=12, fig.height=8}
+# CCR7 is the key marker defining activated/migratory DCs
+if ("Ccr7" %in% rownames(seurat_merged)) {
+  
+  cat("CCR7 EXPRESSION ANALYSIS\n")
+  
+  # Extract CCR7 expression
+  seurat_merged$Ccr7_expression <- FetchData(seurat_merged, vars = "Ccr7")[,1]
+  
+  # Summary by Kaede state
+  ccr7_summary <- seurat_merged@meta.data %>%
+    group_by(kaede_state, location) %>%
+    summarise(
+      n_cells = n(),
+      mean_Ccr7 = round(mean(Ccr7_expression), 2),
+      median_Ccr7 = round(median(Ccr7_expression), 2),
+      Ccr7_positive = sum(Ccr7_expression > 0),
+      percent_positive = round(100 * sum(Ccr7_expression > 0) / n(), 1),
+      .groups = "drop"
+    )
+  
+  print(ccr7_summary)
+  
+  # Violin plots
+  p1 <- VlnPlot(seurat_merged, 
+                features = "Ccr7",
+                group.by = "kaede_state",
+                pt.size = 0.1) +
+    ggtitle("CCR7 Expression by Kaede State") +
+    ylab("CCR7 Expression")
+  
+  p2 <- VlnPlot(seurat_merged, 
+                features = "Ccr7",
+                group.by = "location",
+                pt.size = 0.1) +
+    ggtitle("CCR7 Expression by Location") +
+    ylab("CCR7 Expression")
+  
+  p3 <- VlnPlot(seurat_merged, 
+                features = "Ccr7",
+                group.by = "treatment",
+                pt.size = 0.1) +
+    ggtitle("CCR7 Expression by Treatment") +
+    ylab("CCR7 Expression")
+  
+  combined <- (p1 | p2 | p3)
+  print(combined)
+  
+  ggsave(file.path(reportsPath, "figures", "ccr7_expression.png"),
+         plot = combined, width = 12, height = 5, dpi = 300)
+  
+  # Key finding from paper: CCR7+ DCs are enriched in Kaede-red (resident)
+  cat("\n**Key Paper Finding**: CCR7+ DCs are predominantly Kaede-RED\n")
+  cat("This means they are TUMOR-RESIDENT despite expressing CCR7!\n")
+}
+```
+
+# Save seurat object
+Final Object Summary
+
+```{r final-summary}
+cat("Project:", Project(seurat_merged), "\n")
+cat("Total cells:", ncol(seurat_merged), "\n")
+cat("Total genes:", nrow(seurat_merged), "\n")
+
+cat("\nAssays:\n")
+for (assay_name in Assays(seurat_merged)) {
+  assay_obj <- seurat_merged[[assay_name]]
+  cat("  -", assay_name, ":", nrow(assay_obj), "features\n")
+}
+
+cat("\nMetadata columns:\n")
+colnames(seurat_merged@meta.data)
+
+cat("\nCells per Kaede state:\n")
+table(seurat_merged$kaede_state)
+
+cat("\nCells per treatment:\n")
+table(seurat_merged$treatment)
+
+cat("\nCells per location:\n")
+table(seurat_merged$location)
+
+cat("\nCells per sample:\n")
+table(seurat_merged$sample_id)
+
+# Cross-tabulation
+cat("\nKaede State × Treatment:\n")
+table(seurat_merged$kaede_state, seurat_merged$treatment)
+
+cat("\nKaede State × Location:\n")
+table(seurat_merged$kaede_state, seurat_merged$location)
+```
+
+## Save Object
+
+```{r save-object}
+# saveRDS(seurat_merged, file.path(objectsPath, paste0(prefix, "seurat_merged_def.rds")))
+
+# Check file size
+file_size <- file.size(file.path(objectsPath, paste0(prefix, "seurat_merged_def.rds"))) / 1024^2  # Convert to MB
+cat("File size:", round(file_size, 2), "MB\n")
+```
+
+## Save Metadata
+
+```{r save-metadata}
+# Save metadata
+metadata_file <- file.path(reportsPath, "cell_metadata.csv")
+write.csv(seurat_merged@meta.data, 
+          file = metadata_file,
+          row.names = TRUE)
+cat("Metadata saved to:", metadata_file, "\n")
+
+# Save QC summary
+write.csv(qc_stats, 
+          file.path(reportsPath, "qc_summary.csv"),
+          row.names = FALSE)
+
+# Save CCR7 summary if available
+if (exists("ccr7_summary")) {
+  write.csv(ccr7_summary, 
+            file.path(reportsPath, "ccr7_expression_summary.csv"),
+            row.names = FALSE)
+}
+```
+

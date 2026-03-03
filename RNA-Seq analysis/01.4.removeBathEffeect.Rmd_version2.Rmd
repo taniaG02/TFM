@@ -1,0 +1,189 @@
+---
+title: "01.4.removeBatchEffect_version2"
+author: "Tania Gonzalo Santana"
+date: "2025-10-12"
+output: html_document
+---
+
+# Librerías
+```{r}
+library(edgeR)
+library(sva)
+library(limma)
+library(ggplot2)
+library(openxlsx)
+library(ggpubr)
+library(ggrepel)
+library(ggplot2)
+library(gridExtra)
+library(reshape2)
+
+```
+
+# Definición de paths
+```{r setup, include=FALSE}
+## paths
+projectPath <- here::here()
+dataPath <- here::here("data")
+metadataPath <- here::here("metadata")
+sourceCode <- here::here("src")
+objectsPath <- here::here("objects/01.4.removeBathEffect")
+reportsPath <- here::here("reports/01.4.removeBathEffect")
+prefix <- "01.4.removeBathEffect"
+prefix.prev <- "01.3.Combat"
+objectsPath.prev <- here::here("objects", "01.3.Combat")
+prefix.prev1 <- "01.Preprocessing.without42.clean"
+objectsPath.prev1 <- here::here("objects", "01.1.Preprocessing.without42.clean")
+```
+
+# Rmarkdown configuration and global options
+```{r setup, include=FALSE}
+## scr code
+source(file.path(sourceCode, "helperFunctions.R"))
+
+## rmarkdown settings
+knitr::opts_chunk$set(
+  echo = FALSE,
+  fig.align = "center",
+  fig.path = file.path(reportsPath, "plots/"),
+  fig.pos = "H",
+  message = FALSE,
+  warning = FALSE,
+  comment = NA,
+  dev = c("png"),
+  dpi = 300
+)
+
+## global options
+options(encoding = 'UTF-8')
+```
+
+
+# Carga de datos
+```{r}
+
+```
+
+
+## Subset metadata (cDC1 y cDC2 + microRNA)
+```{r}
+get_matched_counts <- function(raw_counts, sample_metadata, sample_id_col = "Samples.ID") {
+  matched_samples <- sapply(sample_metadata[[sample_id_col]], function(id) {
+    match <- grep(paste0("^", id, "_"), colnames(raw_counts), value = TRUE)
+    if (length(match) == 1) {
+      return(match)
+    } else {
+      warning(paste("No match or multiple matches found for sample:", id))
+      return(NA)
+    }
+  })
+  
+  # Filtrar NAs
+  matched_samples <- matched_samples[!is.na(matched_samples)]
+  
+  # Alinear metadatos
+  aligned_metadata <- sample_metadata[
+    sample_metadata[[sample_id_col]] %in% sub("_.*", "", matched_samples),
+  ]
+  
+  # Asegurarse de que el orden de muestras coincide
+  aligned_metadata <- aligned_metadata[match(sub("_.*", "", matched_samples), aligned_metadata[[sample_id_col]]), ]
+  
+  # Devolver lista con datos listos
+  list(
+    counts = raw_counts[, matched_samples],
+    metadata = aligned_metadata
+  )
+}
+
+```
+
+
+```{r, eval=FALSE}
+# Función general: crea un objeto por cada Cell_type × microRNA (incluyendo Empty)
+create_DGE_per_group_with_empty <- function(raw_counts, metadata, 
+                                            cell_col = "Cell_type", 
+                                            mirna_col = "microRNA", 
+                                            sample_id_col = "Samples.ID", 
+                                            prefix, 
+                                            objectsPath) {
+  
+  cell_types <- unique(metadata[[cell_col]])
+  mirnas     <- setdiff(unique(metadata[[mirna_col]]), "Empty") # excluir Empty de la iteración
+  
+  for (ct in cell_types) {
+    for (mir in mirnas) {
+      
+      # Subset: microRNA de interés + Empty
+      subset_metadata <- metadata %>%
+        dplyr::filter(.data[[cell_col]] == ct & 
+                        (.data[[mirna_col]] == mir | .data[[mirna_col]] == "Empty"))
+      
+      if (nrow(subset_metadata) == 0) {
+        message(paste("No hay muestras para:", ct, "+", mir, "vs Empty"))
+        next
+      }
+      
+      # Alinear counts con metadata
+      alignedData <- get_matched_counts(raw_counts, subset_metadata, sample_id_col = sample_id_col)
+      
+      # Crear DGEList
+      DGE <- DGEList(
+        counts  = alignedData$counts,
+        samples = alignedData$metadata,
+        group   = alignedData$metadata[[mirna_col]]
+      )
+      DGE <- calcNormFactors(DGE, method = "TMM")
+      
+      # Guardar sampleMetadata alineado
+      saveRDS(alignedData$metadata, 
+              file.path(objectsPath, paste0(prefix, ".samplesMetadata.", ct, ".", mir, "_vsEmpty.rds"))
+      )
+      
+      # Guardar objeto DGEList
+      saveRDS(DGE, 
+              file.path(objectsPath, paste0(prefix, ".DGEfiltData.", ct, ".", mir, "_vsEmpty.rds"))
+      )
+      
+      message(paste("Guardado:", ct, "+", mir, "vs Empty"))
+    }
+  }
+}
+
+```
+
+```{r, eval=FALSE}
+create_DGE_per_group_with_empty(
+  raw_counts   = rawCountsFGA_biomart,
+  metadata     = samplesMetadata,
+  cell_col     = "Cell_type",
+  mirna_col    = "microRNA",
+  sample_id_col = "Samples.ID",
+  prefix       = "01.4.removeBatchEffect",
+  objectsPath  = objectsPath
+)
+```
+
+
+
+
+
+
+
+```{r}
+
+```
+
+
+
+
+
+
+```{r}
+
+```
+
+
+
+
+

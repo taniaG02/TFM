@@ -1,0 +1,1882 @@
+---
+title: "08.ORA"
+author: "Tania Gonzalo Santana"
+date: "2025-10-03"
+output: html_document
+---
+
+## Librerías
+
+```{r setup, include=FALSE}
+# Cargar paquetes
+library(clusterProfiler)
+library(org.Mm.eg.db)        # anotaciones para mouse
+library(AnnotationDbi)       # para mapeos de ID
+library(enrichplot)          # para visualización enriquecida
+library(ggplot2)
+library(dplyr)
+library(DOSE)                # depende de clusterProfiler
+library(stringr)
+
+
+```
+
+# Definición de paths
+
+```{r setup, include=FALSE}
+## paths
+projectPath <- here::here()
+dataPath <- here::here("data")
+metadataPath <- here::here("metadata")
+sourceCode <- here::here("src")
+objectsPath <- here::here("objects/08.ORA")
+reportsPath <- here::here("reports/08.ORA")
+prefix <- "08.ORA"
+prefix.prev <- "01.4.removeBathEffect"
+prefix.prev1 <- "01.Preprocessing.without42.clean"
+objectsPath.prev1 <- here::here("objects", "01.1.Preprocessing.without42.clean")
+objectsPath.prev <- here::here("objects", "01.4.removeBathEffect")
+
+```
+
+# Rmarkdown configuration and global options
+
+```{r setup, include=FALSE}
+## scr code
+source(file.path(sourceCode, "helperFunctions.R"))
+
+## rmarkdown settings
+knitr::opts_chunk$set(
+  echo = FALSE,
+  fig.align = "center",
+  fig.path = file.path(reportsPath, "plots/"),
+  fig.pos = "H",
+  message = FALSE,
+  warning = FALSE,
+  comment = NA,
+  dev = c("png"),
+  dpi = 300
+)
+
+## global options
+options(encoding = 'UTF-8')
+```
+
+# Carga de datos
+```{r}
+
+results_list <- readRDS(file = file.path(objectsPath.prev, paste0(prefix.prev, ".results_list.limma.NOT_PAIRED_removeBatchEffect.rds")))
+
+colorsConditions <- readRDS(
+  file.path(objectsPath.prev1, paste0(prefix.prev1, ".colorsConditions.rds"))
+)
+
+genesMetadata <- readRDS(
+  file.path(objectsPath.prev1, paste0(prefix.prev1, ".genemetadata.rds"))
+)
+```
+
+
+```{r}
+# # Extraer topTables en una lista
+# all_tables <- lapply(results_list, function(x) x$topTable)
+# 
+# # Por ejemplo, ver el top de miR-184 en cDC1
+# head(all_tables[["01.4.removeBatchEffect.DGEfiltData.cDC1.miR-184_vsEmpty"]])
+
+```
+
+## ORA (Over-reprsentation analysis) with removeBatchEffect()
+**Análisis realizado dias 04/10/2025**
+Este primer análisis se realiza SIN SEPARAIÓN DE GENES UP Y GENES DOWN. --> se coge la lista de todos los genes diferencialmente expresados en cada una de las condiciones.
+
+
+UNIVERSE debe ser nuestro genesMetadata!!
+
+Para enrichGO() necesitamos que los genes y el fondo (“universe”) puedan mapearse a los mismos IDs que usa el paquete de anotación (OrgDb) que eliges. Por ejemplo, si usas org.Mm.eg.db, típicamente el ID de referencia es Entrez ID. por tanto, en nuestro caso, como los genes están como símbolos (“Symbol”) o como Ensembl, tendrás que hacer una conversión (usando bitr() del paquete clusterProfiler)
+
+```{r}
+genesMetadata
+
+results_list$`01.4.removeBatchEffect.DGEfiltData.cDC1.miR-100_vsEmpty`$topTable
+```
+
+### Enriquecer con enrichGO para cada contraste
+#### Parámetros
+```{r}
+pvalCut_default <- 0.1
+logFC_cut_default <- 0.5  
+
+outdir <- "GO_results_and_plots"
+dir.create(outdir, recursive = TRUE, showWarnings = FALSE)
+```
+
+#### Universo
+El primer paso es definir nuestro uniiverso de genes. En nuestro caso, genesMetadata
+```{r}
+all_symbols <- unique(genesMetadata$external_gene_name)
+
+length(all_symbols)
+
+# Convertir símbolos a ENTREZ
+universe_map <- bitr(all_symbols,
+                     fromType = "SYMBOL",
+                     toType   = "ENTREZID",
+                     OrgDb    = org.Mm.eg.db)
+
+universe_entrez <- unique(universe_map$ENTREZID)
+
+length(universe_entrez)
+```
+Perdemos genes (9.087 a 8847). 
+Universo: mapeados 8847/9087 (97.36%); no mapeados: 240 (ejemplos):
+ [1] "Hars"          "Akr1b3"        "Gramd3"        "Atp5d"         "Rrnad1"       
+ [6] "Ccdc130"       "Atp5g1"        "Vars"          "0610009B22Rik" "Cars"         
+[11] "Adssl1"        "Fcrls"         "Adss"          "Atp5e"         "Atp5g3"       
+[16] "Rars"          "Gyg"           "Uhrf1bp1l"     "Sypl"          "Pcnx"    
+
+```{r}
+# Informe mapeo
+n_total <- length(all_symbols)
+n_mapped <- nrow(universe_map)
+pct_fail <- 100 * (n_total - n_mapped) / n_total
+message(sprintf("Universo: mapeados %d/%d (%.2f%%); no mapeados: %d (ejemplos):",
+                n_mapped, n_total, 100 * n_mapped / n_total, n_total - n_mapped))
+if ((n_total - n_mapped) > 0) {
+  unmapped_symbols <- setdiff(all_symbols, universe_map$SYMBOL)
+  print(head(unmapped_symbols, 20))
+}
+```
+#### Función ejecutar enrichGO en todos los contrastes
+Función que ejecuta enrichGO para un topTable y devuelve objeto con info adicional
+```{r}
+run_enrichGO_contrast <- function(topTable_df,
+                                  symbol_col = "gene",
+                                  universe_entrez,
+                                  OrgDb = org.Mm.eg.db,
+                                  pvalCut = pvalCut_default,
+                                  logFC_cut = logFC_cut_default,
+                                  ont = "BP",
+                                  minGS = 10, maxGS = 500,
+                                  simplify_result = TRUE,
+                                  simplify_cutoff = 0.7) {
+  
+  # Asegurarse data.frame y columna con gene-symbol
+  tt <- as.data.frame(topTable_df)
+  if (!symbol_col %in% colnames(tt)) stop("symbol_col no encontrado en topTable_df")
+  
+  # Filtrar sig genes
+  sig <- tt %>% filter(!is.na(.data[[symbol_col]]),
+                       adj.P.Val < pvalCut,
+                       abs(logFC) > logFC_cut)
+  if (nrow(sig) == 0) {
+    message("No hay genes significativos con los umbrales dados.")
+    return(NULL)
+  }
+  sig_symbols <- unique(sig[[symbol_col]])
+  
+  # Mapear símbolos a ENTREZ
+  sig_map <- bitr(sig_symbols, fromType = "SYMBOL", toType = "ENTREZID", OrgDb = OrgDb)
+  
+  if (nrow(sig_map) == 0) {
+    message("Ningún gen significativo mapeó a ENTREZID.")
+    return(NULL)
+  }
+  
+  sig_entrez <- unique(sig_map$ENTREZID)
+
+  # Enriquecimiento
+  ego <- enrichGO(gene = sig_entrez,
+                  universe = universe_entrez,
+                  OrgDb = OrgDb,
+                  keyType = "ENTREZID",
+                  ont = ont,
+                  pAdjustMethod = "BH",  # también puedes usar "MF", "CC"
+                  pvalueCutoff = pvalCut,
+                  qvalueCutoff = 0.2,
+                  minGSSize = minGS,
+                  maxGSSize = maxGS,
+                  readable = TRUE)
+
+  if (is.null(ego) || nrow(as.data.frame(ego)) == 0) {
+    message("enrichGO no devolvió términos significativos (o no hay resultados).")
+    return(list(ego = ego, sig_map = sig_map, sig_table = sig))
+  }
+
+  # # (Opcional) simplificar términos redundantes
+  # if (simplify_result) {
+  #   ego_s <- tryCatch({
+  #     simplify(ego, cutoff = simplify_cutoff, by = "p.adjust", select_fun = min)
+  #   }, error = function(e) {
+  #     message("simplify() falló: ", e$message)
+  #     ego
+  #   })
+  #   ego <- ego_s
+  # }
+
+  return(list(ego = ego, sig_map = sig_map, sig_table = sig))
+}
+
+```
+
+#### Ejecutar para todos los contrastes en results_list
+```{r}
+ont_list <- c("BP", "MF", "CC") ## Tb se puede poner 'ALL'
+res_ego_list <- list()
+
+for (nm in names(results_list)) {
+  message("Procesando contraste: ", nm)
+  tt <- as.data.frame(results_list[[nm]]$topTable)
+  tt$gene <- rownames(tt) # rownames son SYMBOLs
+
+  res_ego_list[[nm]] <- list()
+  for (ont in ont_list) {
+    res_ego_list[[nm]][[ont]] <- run_enrichGO_contrast(tt,
+                                                       symbol_col = "gene",
+                                                       universe_entrez = universe_entrez,
+                                                       OrgDb = org.Mm.eg.db,
+                                                       pvalCut = pvalCut_default,
+                                                       logFC_cut = logFC_cut_default,
+                                                       minGS = 10, maxGS = 500,
+                                                       simplify_result = TRUE,
+                                                       simplify_cutoff = 0.7,
+                                                       ont = ont)
+  }
+}
+
+```
+#### Guardar plots
+Función para generar y guardar gráficos (con tryCatch para no romper todo)
+```{r}
+plot_and_save_all <- function(res_obj, contrast_name, ont, outdir = outdir, showCategory = 15) {
+  if (is.null(res_obj) || is.null(res_obj$ego)) {
+    message("No hay enrichGO para: ", contrast_name, " - ", ont)
+    return(NULL)
+  }
+  ego <- res_obj$ego
+  if (is.null(ego) || nrow(as.data.frame(ego)) == 0) {
+    message("Objeto enrichGO vacío para: ", contrast_name, " - ", ont)
+    return(NULL)
+  }
+  
+  # Crear carpeta específica por contraste y ontología
+  cdir <- file.path(outdir, make.names(contrast_name), ont)
+  dir.create(cdir, recursive = TRUE, showWarnings = FALSE)
+  
+  ## DOTPLOT
+  tryCatch({
+    p <- dotplot(ego, showCategory = showCategory) + ggtitle(paste0(contrast_name, " - ", ont, " - dotplot"))
+    ggsave(filename = file.path(cdir, "dotplot.png"), plot = p, width = 8, height = 6)
+  }, error = function(e) message("dotplot error: ", e$message))
+
+  ## BARPLOT
+  tryCatch({
+    p2 <- clusterProfiler::barplot(ego, showCategory = showCategory, title = paste0(contrast_name, " - ", ont, " - barplot"))
+    if (inherits(p2, "ggplot")) {
+      ggsave(file.path(cdir, "barplot.png"), plot = p2, width = 8, height = 6)
+    } else {
+      pdf(file.path(cdir, "barplot.pdf"), width = 8, height = 6); print(p2); dev.off()
+    }
+  }, warning = function(w) { message("barplot warning: ", w$message) },
+     error = function(e) message("barplot error: ", e$message))
+
+  ## EMAPPLOT (enrichment map)
+  tryCatch({
+    pts <- pairwise_termsim(ego)
+    p3 <- emapplot(pts, showCategory = showCategory)
+    ggsave(file.path(cdir, "emapplot.png"), plot = p3, width = 9, height = 7)
+  }, error = function(e) message("emapplot error: ", e$message))
+
+  ## CNETPLOT (Category netplot)
+  tryCatch({
+    if (!is.null(res_obj$sig_table)) {
+      fc <- res_obj$sig_table$logFC
+      names(fc) <- res_obj$sig_table$gene
+      ego_genes <- unique(unlist(strsplit(as.character(ego@result$geneID), "/")))
+      fc_sub <- fc[intersect(names(fc), ego_genes)]
+      if (length(fc_sub) > 0) {
+        p4 <- cnetplot(ego, foldChange = fc_sub, showCategory = min(8, showCategory))
+        ggsave(file.path(cdir, "cnetplot.png"), plot = p4, width = 8, height = 8)
+      } else {
+        message("No hay coincidencias de foldChange entre los genes de ego y la tabla de significativos.")
+      }
+    } else {
+      message("No hay sig_table disponible para el CNET plot.")
+    }
+  }, error = function(e) message("cnetplot error: ", e$message))
+
+  ## GOPLOT (induced GO graph)
+  tryCatch({
+    p5 <- goplot(ego)
+    if (inherits(p5, "ggplot")) {
+      ggsave(file.path(cdir, "goplot.png"), plot = p5, width = 9, height = 7)
+    } else {
+      pdf(file.path(cdir, "goplot.pdf"), width = 9, height = 7); print(p5); dev.off()
+    }
+  }, error = function(e) message("goplot error: ", e$message))
+
+  ## UPSET plot (requiere enriquecer términos cruzados)
+  tryCatch({
+    p6 <- upsetplot(ego)
+    ggsave(file.path(cdir, "upsetplot.png"), plot = p6, width = 9, height = 7)
+  }, error = function(e) message("upsetplot error: ", e$message))
+
+  message("✅ Gráficas guardadas en: ", cdir)
+}
+```
+
+```{r}
+# Ejecutar para todos los contrastes y ontologías
+for (nm in names(res_ego_list)) {
+  for (ont in names(res_ego_list[[nm]])) {
+    message("----> Graficando: ", nm, " / ", ont)
+    plot_and_save_all(res_ego_list[[nm]][[ont]], 
+                      contrast_name = nm, 
+                      ont = ont, 
+                      outdir = outdir, 
+                      showCategory = 15)
+  }
+}
+
+```
+```{r}
+#### Función para generar todos los gráficos y guardarlos en un único PDF ####
+save_all_plots_to_pdf <- function(res_ego_list, outdir = "GO_Plots", showCategory = 15) {
+  dir.create(outdir, recursive = TRUE, showWarnings = FALSE)
+
+  # ontologías que existan en los resultados
+  ont_list <- unique(unlist(lapply(res_ego_list, names)))
+
+  for (ont in ont_list) {
+    pdf_file <- file.path(outdir, paste0("GO_", ont, "_all_plots.pdf"))
+    pdf(pdf_file, width = 9, height = 7)
+    message("🧩 Generando PDF para ontología: ", ont)
+
+    for (contrast_name in names(res_ego_list)) {
+      res_obj <- res_ego_list[[contrast_name]][[ont]]
+
+      # saltar si no hay resultados
+      if (is.null(res_obj) || is.null(res_obj$ego) || nrow(as.data.frame(res_obj$ego)) == 0) {
+        message("⚠️  Sin términos significativos para ", contrast_name, " - ", ont)
+        next
+      }
+
+      ego <- res_obj$ego
+      sig_table <- res_obj$sig_table
+
+      ## ---- DOTPLOT ----
+      tryCatch({
+        p <- dotplot(ego, showCategory = showCategory) +
+          ggtitle(paste0(contrast_name, " - ", ont, " - dotplot"))
+        print(p)
+      }, error = function(e) message("dotplot error: ", contrast_name, " - ", ont, " -> ", e$message))
+
+      ## ---- BARPLOT ----
+      tryCatch({
+        p2 <- clusterProfiler::barplot(
+          ego,
+          showCategory = showCategory,
+          title = paste0(contrast_name, " - ", ont, " - barplot")
+        )
+      
+        # Si devuelve un ggplot (lo más común)
+        if (inherits(p2, "ggplot")) {
+          print(p2 + ggtitle(paste0(contrast_name, " - ", ont, " - barplot")))
+        } else {
+          # En algunas versiones, devuelve un objeto no-ggplot (por ejemplo, grid o base)
+          grid::grid.newpage()
+          grid::grid.draw(p2)
+          title(main = paste0(contrast_name, " - ", ont, " - barplot"))
+        }
+      
+      }, warning = function(w) message("barplot warning: ", contrast_name, " - ", ont, " -> ", w$message),
+         error = function(e) message("barplot error: ", contrast_name, " - ", ont, " -> ", e$message))
+
+      ## ---- EMAPPLOT ----
+      tryCatch({
+        pts <- pairwise_termsim(ego)
+        p3 <- emapplot(pts, showCategory = showCategory) +
+          ggtitle(paste0(contrast_name, " - ", ont, " - enrichment map"))
+        print(p3)
+      }, error = function(e) message("emapplot error: ", contrast_name, " - ", ont, " -> ", e$message))
+
+      ## ---- CNETPLOT ----
+      tryCatch({
+        if (!is.null(sig_table)) {
+          fc <- sig_table$logFC
+          names(fc) <- sig_table$gene
+          ego_genes <- unique(unlist(strsplit(as.character(ego@result$geneID), "/")))
+          fc_sub <- fc[intersect(names(fc), ego_genes)]
+          if (length(fc_sub) > 0) {
+            p4 <- cnetplot(ego, foldChange = fc_sub, showCategory = min(8, showCategory)) +
+              ggtitle(paste0(contrast_name, " - ", ont, " - category netplot"))
+            print(p4)
+          } else {
+            message("No hay coincidencias de foldChange entre genes para cnetplot: ", contrast_name)
+          }
+        }
+      }, error = function(e) message("cnetplot error: ", contrast_name, " - ", ont, " -> ", e$message))
+
+      ## ---- GOPLOT ----
+      tryCatch({
+        p5 <- goplot(ego)
+        if (inherits(p5, "ggplot")) {
+          p5 <- p5 + ggtitle(paste0(contrast_name, " - ", ont, " - GOplot"))
+          print(p5)
+        } else {
+          print(p5)
+        }
+      }, error = function(e) message("goplot error: ", contrast_name, " - ", ont, " -> ", e$message))
+
+      ## ---- UPSETPLOT ----
+      tryCatch({
+        p6 <- upsetplot(ego) + ggtitle(paste0(contrast_name, " - ", ont, " - upsetplot"))
+        print(p6)
+      }, error = function(e) message("upsetplot error: ", contrast_name, " - ", ont, " -> ", e$message))
+
+      message("✅ Añadidos plots para: ", contrast_name, " - ", ont)
+    }
+
+    dev.off()
+    message("💾 PDF guardado en: ", pdf_file)
+  }
+}
+
+```
+
+```{r}
+# Usar función
+save_all_plots_to_pdf(res_ego_list, outdir = "GO_results_plots", showCategory = 15)
+```
+
+### Enriquecer con un enrichKEGG en todos los contrastes
+#### Parámetros
+```{r}
+pvalCut_default <- 0.1
+logFC_cut_default <- 0.5  
+
+outdir <- "KEGG_results_and_plots"
+dir.create(outdir, recursive = TRUE, showWarnings = FALSE)
+```
+
+#### Universo
+Igual
+```{r}
+all_symbols <- unique(genesMetadata$external_gene_name)
+
+length(all_symbols)
+
+# Convertir símbolos a ENTREZ
+universe_map <- bitr(all_symbols,
+                     fromType = "SYMBOL",
+                     toType   = "ENTREZID",
+                     OrgDb    = org.Mm.eg.db)
+
+universe_entrez <- unique(universe_map$ENTREZID)
+
+length(universe_entrez)
+```
+Perdemos genes (9.087 a 8847). 
+Universo: mapeados 8847/9087 (97.36%); no mapeados: 240 (ejemplos):
+ [1] "Hars"          "Akr1b3"        "Gramd3"        "Atp5d"         "Rrnad1"       
+ [6] "Ccdc130"       "Atp5g1"        "Vars"          "0610009B22Rik" "Cars"         
+[11] "Adssl1"        "Fcrls"         "Adss"          "Atp5e"         "Atp5g3"       
+[16] "Rars"          "Gyg"           "Uhrf1bp1l"     "Sypl"          "Pcnx"    
+
+
+#### Función ejecutar enrichKEGG en todos los contrastes
+Función que ejecuta enrichKEGG para un topTable y devuelve objeto con info adicional
+```{r}
+run_enrichKEGG_contrast <- function(topTable_df,
+                                    symbol_col = "gene",
+                                    universe_entrez,
+                                    organism = "mmu",  # clave: organismo KEGG
+                                    pvalCut = pvalCut_default,
+                                    logFC_cut = logFC_cut_default,
+                                    minGS = 10, maxGS = 500) {
+  
+  tt <- as.data.frame(topTable_df)
+  if (!symbol_col %in% colnames(tt)) stop("symbol_col no encontrado en topTable_df")
+  
+  sig <- tt %>% filter(!is.na(.data[[symbol_col]]),
+                       adj.P.Val < pvalCut,
+                       abs(logFC) > logFC_cut)
+  if (nrow(sig) == 0) {
+    message("No hay genes significativos con los umbrales dados.")
+    return(NULL)
+  }
+  
+  sig_symbols <- unique(sig[[symbol_col]])
+  
+  # Mapear a ENTREZ
+  sig_map <- bitr(sig_symbols, fromType = "SYMBOL", toType = "ENTREZID", OrgDb = org.Mm.eg.db)
+  if (nrow(sig_map) == 0) {
+    message("Ningún gen significativo mapeó a ENTREZID.")
+    return(NULL)
+  }
+  sig_entrez <- unique(sig_map$ENTREZID)
+  
+  # Enriquecimiento KEGG
+  ekegg <- enrichKEGG(gene         = sig_entrez,
+                      universe     = universe_entrez,
+                      organism     = organism,
+                      pAdjustMethod = "BH",
+                      pvalueCutoff  = pvalCut,
+                      qvalueCutoff  = 0.2,
+                      minGSSize     = minGS,
+                      maxGSSize     = maxGS)
+  
+  if (is.null(ekegg) || nrow(as.data.frame(ekegg)) == 0) {
+    message("enrichKEGG no devolvió términos significativos.")
+    return(list(ekegg = ekegg, sig_map = sig_map, sig_table = sig))
+  }
+  
+  # Convertir IDs a nombres legibles (opcional)
+  ekegg <- setReadable(ekegg, OrgDb = org.Mm.eg.db, keyType = "ENTREZID")
+  
+  return(list(ekegg = ekegg, sig_map = sig_map, sig_table = sig))
+}
+
+```
+
+#### Ejecutar para todos los contrastes en results_list
+```{r}
+res_ekegg_list <- list()
+
+for (nm in names(results_list)) {
+  message("Procesando contraste KEGG: ", nm)
+  tt <- as.data.frame(results_list[[nm]]$topTable)
+  tt$gene <- rownames(tt) # rownames son SYMBOLs
+  
+  res_ekegg_list[[nm]] <- run_enrichKEGG_contrast(tt,
+                                                  symbol_col = "gene",
+                                                  universe_entrez = universe_entrez,
+                                                  organism = "mmu", 
+                                                  pvalCut = pvalCut_default,
+                                                  logFC_cut = logFC_cut_default,
+                                                  minGS = 10, maxGS = 500)
+}
+
+```
+#### Guardar plots
+
+```{r}
+#### Función para generar y guardar todos los gráficos enrichKEGG
+plot_and_save_all_KEGG <- function(res_obj, contrast_name, outdir = outdir, organism = "mmu", showCategory = 15) {
+  
+  if (is.null(res_obj) || is.null(res_obj$ekegg)) {
+    message("No hay enrichKEGG para: ", contrast_name)
+    return(NULL)
+  }
+  
+  ekegg <- res_obj$ekegg
+  if (is.null(ekegg) || nrow(as.data.frame(ekegg)) == 0) {
+    message("Objeto enrichKEGG vacío para: ", contrast_name)
+    return(NULL)
+  }
+  
+  # Crear carpeta específica por contraste
+  cdir <- file.path(outdir, make.names(contrast_name), "KEGG")
+  dir.create(cdir, recursive = TRUE, showWarnings = FALSE)
+  
+  ## DOTPLOT
+  tryCatch({
+    p_dot <- dotplot(ekegg, showCategory = showCategory) + 
+      ggtitle(paste0(contrast_name, " - KEGG - Dotplot"))
+    ggsave(file.path(cdir, "dotplot_KEGG.png"), plot = p_dot, width = 8, height = 6)
+  }, error = function(e) message("dotplot KEGG error: ", e$message))
+  
+  ## BARPLOT
+  tryCatch({
+    p_bar <- clusterProfiler::barplot(ekegg, showCategory = showCategory, 
+                                      title = paste0(contrast_name, " - KEGG - Barplot"))
+    if (inherits(p_bar, "ggplot")) {
+      ggsave(file.path(cdir, "barplot_KEGG.png"), plot = p_bar, width = 8, height = 6)
+    } else {
+      pdf(file.path(cdir, "barplot_KEGG.pdf"), width = 8, height = 6); print(p_bar); dev.off()
+    }
+  }, error = function(e) message("barplot KEGG error: ", e$message))
+  
+  ## EMAPPLOT (enrichment map)
+  tryCatch({
+    pts <- pairwise_termsim(ekegg)
+    p_emap <- emapplot(pts, showCategory = showCategory)
+    ggsave(file.path(cdir, "emapplot_KEGG.png"), plot = p_emap, width = 9, height = 7)
+  }, error = function(e) message("emapplot KEGG error: ", e$message))
+  
+  ## CNETPLOT (Category netplot)
+  tryCatch({
+    if (!is.null(res_obj$sig_table)) {
+      fc <- res_obj$sig_table$logFC
+      names(fc) <- res_obj$sig_table$gene
+      ekegg_genes <- unique(unlist(strsplit(as.character(ekegg@result$geneID), "/")))
+      fc_sub <- fc[intersect(names(fc), ekegg_genes)]
+      if (length(fc_sub) > 0) {
+        p_cnet <- cnetplot(ekegg, foldChange = fc_sub, showCategory = min(8, showCategory))
+        ggsave(file.path(cdir, "cnetplot_KEGG.png"), plot = p_cnet, width = 8, height = 8)
+      } else {
+        message("No hay coincidencias de foldChange entre los genes KEGG y la tabla de significativos.")
+      }
+    } else {
+      message("No hay sig_table disponible para el CNET plot KEGG.")
+    }
+  }, error = function(e) message("cnetplot KEGG error: ", e$message))
+  
+  ## PATHVIEW (visualización en rutas KEGG)
+  tryCatch({
+    if (!requireNamespace("pathview", quietly = TRUE)) {
+      message("El paquete 'pathview' no está instalado; omitiendo este paso.")
+    } else {
+      library(pathview)
+      # Iterar sobre las rutas más significativas (hasta 5 por contraste)
+      top_paths <- head(ekegg@result$ID, 5)
+      fc <- res_obj$sig_table$logFC
+      names(fc) <- res_obj$sig_map$ENTREZID
+      for (pid in top_paths) {
+        message("Generando Pathview para: ", pid)
+        pathview(gene.data  = fc,
+                 pathway.id = pid,
+                 species    = organism,
+                 out.suffix = paste0("KEGG_", contrast_name),
+                 kegg.dir   = cdir)
+      }
+    }
+  }, error = function(e) message("pathview KEGG error: ", e$message))
+  
+  message("Gráficas KEGG guardadas en: ", cdir)
+}
+
+```
+
+
+```{r}
+# Ejecutar para todos los contrastes KEGG
+for (nm in names(res_ekegg_list)) {
+  message("----> Graficando KEGG: ", nm)
+  plot_and_save_all_KEGG(res_ekegg_list[[nm]],
+                         contrast_name = nm,
+                         outdir = outdir,
+                         organism = "mmu",
+                         showCategory = 15)
+}
+
+```
+
+Para guardar en un único pdf
+```{r}
+library(clusterProfiler)
+library(ggplot2)
+library(enrichplot)
+library(pathview)
+library(grid)
+library(png)
+
+plot_all_KEGG_to_single_PDF <- function(res_ekegg_list, outdir = getwd(),
+                                        organism = "mmu", showCategory = 15,
+                                        pdf_name = "KEGG_all_contrasts.pdf") {
+  
+  pdf_file <- file.path(outdir, pdf_name)
+  pdf(pdf_file, width = 9, height = 7)
+  
+  message("🧬 Generando PDF único con todos los contrastes KEGG...")
+  
+  for (nm in names(res_ekegg_list)) {
+    res_obj <- res_ekegg_list[[nm]]
+    
+    if (is.null(res_obj) || is.null(res_obj$ekegg)) {
+      message("⚠️ No hay enrichKEGG para: ", nm)
+      next
+    }
+    
+    ekegg <- res_obj$ekegg
+    if (is.null(ekegg) || nrow(as.data.frame(ekegg)) == 0) {
+      message("⚠️ enrichKEGG vacío para: ", nm)
+      next
+    }
+    
+    message("📊 Procesando contraste: ", nm)
+    
+    ## --- DOTPLOT ---
+    tryCatch({
+      grid.newpage()
+      grid.text(paste0("DOTPLOT - ", nm), y = 0.97, gp = gpar(fontsize = 14, fontface = "bold"))
+      print(dotplot(ekegg, showCategory = showCategory) + ggtitle(NULL))
+    }, error = function(e) message("dotplot error: ", e$message))
+    
+    ## --- BARPLOT ---
+    tryCatch({
+      grid.newpage()
+      grid.text(paste0("BARPLOT - ", nm), y = 0.97, gp = gpar(fontsize = 14, fontface = "bold"))
+      print(clusterProfiler::barplot(ekegg, showCategory = showCategory, title = NULL))
+    }, error = function(e) message("barplot error: ", e$message))
+    
+    ## --- EMAPPLOT ---
+    tryCatch({
+      pts <- pairwise_termsim(ekegg)
+      grid.newpage()
+      grid.text(paste0("EMAPPLOT - ", nm), y = 0.97, gp = gpar(fontsize = 14, fontface = "bold"))
+      print(emapplot(pts, showCategory = showCategory) + ggtitle(NULL))
+    }, error = function(e) message("emapplot error: ", e$message))
+    
+    ## --- CNETPLOT ---
+    tryCatch({
+      if (!is.null(res_obj$sig_table)) {
+        fc <- res_obj$sig_table$logFC
+        names(fc) <- res_obj$sig_table$gene
+        ekegg_genes <- unique(unlist(strsplit(as.character(ekegg@result$geneID), "/")))
+        fc_sub <- fc[intersect(names(fc), ekegg_genes)]
+        if (length(fc_sub) > 0) {
+          grid.newpage()
+          grid.text(paste0("CNETPLOT - ", nm), y = 0.97, gp = gpar(fontsize = 14, fontface = "bold"))
+          print(cnetplot(ekegg, foldChange = fc_sub, showCategory = min(8, showCategory)) + ggtitle(NULL))
+        }
+      }
+    }, error = function(e) message("cnetplot error: ", e$message))
+    
+    ## --- PATHVIEW ---
+    tryCatch({
+      if (requireNamespace("pathview", quietly = TRUE)) {
+        fc <- res_obj$sig_table$logFC
+        names(fc) <- res_obj$sig_map$ENTREZID
+        fc <- fc[!is.na(names(fc))]
+        top_paths <- head(ekegg@result$ID, 2)
+        if (length(top_paths) > 0) {
+          for (pid in top_paths) {
+            pid_clean <- gsub("path:", "", pid)
+            message("🧩 Pathview: ", nm, " -> ", pid_clean)
+            pv.out <- pathview(
+              gene.data = fc,
+              pathway.id = pid_clean,
+              species = organism,
+              out.suffix = paste0("KEGG_", make.names(nm)),
+              kegg.native = TRUE,
+              same.layer = FALSE
+            )
+            img_file <- paste0(pid_clean, ".KEGG_", make.names(nm), ".png")
+            if (file.exists(img_file)) {
+              grid.newpage()
+              grid.text(paste0("PATHVIEW - ", nm, " (", pid_clean, ")"),
+                        y = 0.97, gp = gpar(fontsize = 12, fontface = "bold"))
+              grid.raster(readPNG(img_file))
+            }
+          }
+        }
+      } else {
+        message("⚠️ pathview no instalado.")
+      }
+    }, error = function(e) message("pathview error: ", e$message))
+    
+  }
+  
+  dev.off()
+  message("✅ PDF completo generado en: ", pdf_file)
+}
+
+```
+
+```{r}
+plot_all_KEGG_to_single_PDF(
+  res_ekegg_list = res_ekegg_list,
+  outdir = "results/KEGG_plots",
+  organism = "mmu",       # ratón
+  showCategory = 15,
+  pdf_name = "KEGG_all_contrasts.pdf"
+)
+
+```
+
+----
+# Dia 03/10/2025 viernes
+
+```{r}
+run_enrichKEGG_contrast <- function(topTable_df,
+                                    organism = "mmu",
+                                    symbol_col = "gene",      # columna con símbolos
+                                    universe = universe_entrez,
+                                    OrgDb = org.Mm.eg.db,
+                                    pvalCut = pvalCut_default,
+                                    logFC_cut = logFC_cut_default) {
+  
+  # Selección de genes significativos
+  sig <- topTable_df %>%
+    filter(adj.P.Val < pvalCut & abs(logFC) > logFC_cut)
+  
+  sig_symbols <- sig[[symbol_col]]
+  
+  # Convertir a ENTREZ
+  gene_map <- bitr(sig_symbols,
+                   fromType = "SYMBOL",
+                   toType   = "ENTREZID",
+                   OrgDb    = OrgDb)
+  
+  sig_entrez <- unique(gene_map$ENTREZID)
+  
+  # Enriquecimiento KEGG
+  ekegg <- enrichKEGG(
+    gene         = sig_entrez,
+    organism     = 'mmu',        # mmu = Mus musculus
+    universe     = universe,
+    pvalueCutoff = pvalCut,
+    qvalueCutoff = 0.2
+  )
+  
+  # Hacer legible con símbolos
+  ekegg <- setReadable(ekegg, OrgDb = OrgDb, keyType = "ENTREZID")
+  
+  return(ekegg)
+}
+
+```
+
+
+```{r}
+kegg_list <- lapply(results_list, function(res) {
+  tt <- as.data.frame(res$topTable)
+  tt$gene <- rownames(tt)   # asegurarse de que son símbolos
+  run_enrichKEGG_contrast(tt,
+                          symbol_col = "gene",
+                          universe   = universe_entrez,
+                          OrgDb      = org.Mm.eg.db)
+})
+
+names(kegg_list) <- names(results_list)
+
+```
+
+
+```{r}
+kegg_tables <- lapply(names(kegg_list), function(nm) {
+  ek <- kegg_list[[nm]]
+  if (!is.null(ek) && nrow(as.data.frame(ek)) > 0) {
+    df <- as.data.frame(ek)
+    write.csv(df, file = paste0("KEGG_", make.names(nm), ".csv"), row.names = FALSE)
+    return(df)
+  } else {
+    return(NULL)
+  }
+})
+names(kegg_tables) <- names(kegg_list)
+
+```
+
+```{r}
+pdf("KEGG_enrichment_plots.pdf", width = 10, height = 8)
+for(nm in names(kegg_list)) {
+  ek <- kegg_list[[nm]]
+  if (!is.null(ek) && nrow(as.data.frame(ek)) > 0) {
+    print(dotplot(ek, showCategory = 15) + ggtitle(paste0(nm, " - KEGG Dotplot")))
+    print(barplot(ek, showCategory = 15) + ggtitle(paste0(nm, " - KEGG Barplot")))
+    
+    # cnetplot si tienes foldChange
+    tt <- as.data.frame(results_list[[nm]]$topTable)
+    tt$gene <- rownames(tt)
+    fc <- tt$logFC
+    names(fc) <- tt$gene
+    cnet_fc <- intersect(names(fc), unlist(strsplit(ek@result$geneID, "/")))
+    if(length(cnet_fc) > 0) {
+      print(cnetplot(ek, foldChange = fc[cnet_fc], showCategory = 8) +
+              ggtitle(paste0(nm, " - KEGG cnetplot")))
+    }
+  }
+}
+dev.off()
+
+```
+
+----
+# ORA separation up and down genes
+## Enriquecer con enrichGO para cada contraste
+He probado diferentes ejecuaciones;
+
+- PRIMERA EJECUCIÓN
+p.Adj = 0,1 + logFC>0 up / logFC<0 down --> Resultados en ./ORA_GO_results_and_plots_up_down_pval_0.1
+
+- SEGUNDA EJECUCIÓN
+p.Adj = 0,05 + logFC>0 up / logFC<0 down --> Resultados en ./ORA_GO_results_and_plots_up_down_pval_0.05
+
+- TERCERA EJECUCIÓN
+p.Adj = 0,05 + logFC>1 up / logFC<1 down --> Resultados en ./ORA_GO_results_and_plots_up_down_pval_0.05_logFC_1
+
+### Parámetros
+```{r}
+pvalCut_default <- 0.05
+logFC_cut_default <- 1  
+
+outdir <- "GO_results_and_plots_up_down_pval_0.05_logFC_1"
+dir.create(outdir, recursive = TRUE, showWarnings = FALSE)
+```
+
+### Universo
+El primer paso es definir nuestro uniiverso de genes. En nuestro caso, genesMetadata
+```{r}
+all_symbols <- unique(genesMetadata$external_gene_name)
+
+length(all_symbols)
+
+# Convertir símbolos a ENTREZ
+universe_map <- bitr(all_symbols,
+                     fromType = "SYMBOL",
+                     toType   = "ENTREZID",
+                     OrgDb    = org.Mm.eg.db)
+
+universe_entrez <- unique(universe_map$ENTREZID)
+
+length(universe_entrez)
+```
+Perdemos genes (9.087 a 8847). 
+Universo: mapeados 8847/9087 (97.36%); no mapeados: 240 (ejemplos):
+ [1] "Hars"          "Akr1b3"        "Gramd3"        "Atp5d"         "Rrnad1"       
+ [6] "Ccdc130"       "Atp5g1"        "Vars"          "0610009B22Rik" "Cars"         
+[11] "Adssl1"        "Fcrls"         "Adss"          "Atp5e"         "Atp5g3"       
+[16] "Rars"          "Gyg"           "Uhrf1bp1l"     "Sypl"          "Pcnx"    
+
+```{r}
+# Informe mapeo
+n_total <- length(all_symbols)
+n_mapped <- nrow(universe_map)
+pct_fail <- 100 * (n_total - n_mapped) / n_total
+message(sprintf("Universo: mapeados %d/%d (%.2f%%); no mapeados: %d (ejemplos):",
+                n_mapped, n_total, 100 * n_mapped / n_total, n_total - n_mapped))
+if ((n_total - n_mapped) > 0) {
+  unmapped_symbols <- setdiff(all_symbols, universe_map$SYMBOL)
+  print(head(unmapped_symbols, 20))
+}
+```
+
+
+Modificar la función run_enrichGO_contrast para aceptar dirección de regulación
+La idea es agregar un parámetro direction que pueda ser "up", "down" o "all". 
+
+```{r}
+run_enrichGO_contrast <- function(topTable_df,
+                                  symbol_col = "gene",
+                                  universe_entrez,
+                                  OrgDb = org.Mm.eg.db,
+                                  pvalCut = pvalCut_default,
+                                  logFC_cut = logFC_cut_default,
+                                  direction = c("all", "up", "down"),
+                                  ont = "BP",
+                                  minGS = 10, maxGS = 500,
+                                  simplify_result = TRUE,
+                                  simplify_cutoff = 0.7) {
+
+  direction <- match.arg(direction)
+  
+  # Asegurarse data.frame y columna con gene-symbol
+  tt <- as.data.frame(topTable_df)
+  if (!symbol_col %in% colnames(tt)) stop("symbol_col no encontrado en topTable_df")
+  
+  # Filtrar por significancia
+  sig <- tt %>% filter(!is.na(.data[[symbol_col]]),
+                       adj.P.Val < pvalCut)
+  
+  # Filtrar según dirección
+  if (direction == "up") {
+    sig <- sig %>% filter(logFC > logFC_cut)
+  } else if (direction == "down") {
+    sig <- sig %>% filter(logFC < -logFC_cut)
+  } else {
+    sig <- sig %>% filter(abs(logFC) > logFC_cut)
+  }
+  
+  if (nrow(sig) == 0) {
+    message("No hay genes significativos con los umbrales y dirección dados.")
+    return(NULL)
+  }
+  
+  sig_symbols <- unique(sig[[symbol_col]])
+  
+  # Mapear símbolos a ENTREZ
+  sig_map <- bitr(sig_symbols, fromType = "SYMBOL", toType = "ENTREZID", OrgDb = OrgDb)
+  if (nrow(sig_map) == 0) {
+    message("Ningún gen significativo mapeó a ENTREZID.")
+    return(NULL)
+  }
+  
+  sig_entrez <- unique(sig_map$ENTREZID)
+  
+  # Enriquecimiento
+  ego <- enrichGO(gene = sig_entrez,
+                  universe = universe_entrez,
+                  OrgDb = OrgDb,
+                  keyType = "ENTREZID",
+                  ont = ont,
+                  pAdjustMethod = "BH",
+                  pvalueCutoff = pvalCut,
+                  qvalueCutoff = 0.2,
+                  minGSSize = minGS,
+                  maxGSSize = maxGS,
+                  readable = TRUE)
+  
+  return(list(ego = ego, sig_map = sig_map, sig_table = sig))
+}
+
+```
+
+Ejecutar ORA separando up y down
+
+```{r}
+directions <- c("up", "down")
+ont_list <- c("BP", "MF", "CC") 
+res_ego_list_dir <- list()
+
+for (nm in names(results_list)) {
+  message("Procesando contraste: ", nm)
+  tt <- as.data.frame(results_list[[nm]]$topTable)
+  tt$gene <- rownames(tt)
+
+  res_ego_list_dir[[nm]] <- list()
+  
+  for (dir in directions) {
+    res_ego_list_dir[[nm]][[dir]] <- list()
+    
+    for (ont in ont_list) {
+      res_ego_list_dir[[nm]][[dir]][[ont]] <- run_enrichGO_contrast(
+        tt,
+        symbol_col = "gene",
+        universe_entrez = universe_entrez,
+        OrgDb = org.Mm.eg.db,
+        pvalCut = pvalCut_default,
+        logFC_cut = logFC_cut_default,
+        direction = dir,
+        minGS = 10, maxGS = 500,
+        simplify_result = TRUE,
+        simplify_cutoff = 0.7,
+        ont = ont
+      )
+    }
+  }
+}
+
+```
+
+Aquí cada contraste tiene dos sublistas: "up" y "down", y dentro cada una las tres ontologías.
+
+#### Guardar objeto
+```{r}
+# saveRDS(res_ego_list_dir, file = file.path(objectsPath, paste0(prefix, ".res_ego_list_dir_up_and_down_p.adj.0.1_logFC0.rds")))
+
+# saveRDS(res_ego_list_dir, file = file.path(objectsPath, paste0(prefix, ".res_ego_list_dir_up_and_down_p.adj.0.05_logFC0.rds")))
+
+saveRDS(res_ego_list_dir, file = file.path(objectsPath, paste0(prefix, ".res_ego_list_dir_up_and_down_p.adj.0.05_logFC1.rds")))
+
+```
+
+#### Leer objeto
+```{r}
+# res_ego_list_dir <- readRDS(file = file.path(objectsPath, paste0(prefix, ".res_ego_list_dir_up_and_down_p.adj.0.1_logFC0.rds")))
+# 
+# res_ego_list_dir <- readRDS(file = file.path(objectsPath, paste0(prefix, ".res_ego_list_dir_up_and_down_p.adj.0.05_logFC0.rds")))
+
+# res_ego_list_dir <- readRDS(file = file.path(objectsPath, paste0(prefix, ".res_ego_list_dir_up_and_down_p.adj.0.05_logFC1.rds")))
+```
+
+### Inspecionar un poco los resultados
+
+```{r}
+for (contraste in names(res_ego_list_dir)) {
+  cat("\n=============================\n")
+  cat("Contraste:", contraste, "\n")
+  cat("=============================\n")
+  
+  for (dir in c("up", "down")) {
+    cat("\n--- Dirección:", dir, "---\n")
+    
+    for (ont in c("BP", "MF", "CC")) {
+      res <- res_ego_list_dir[[contraste]][[dir]][[ont]]
+      
+      if (!is.null(res) && !is.null(res$sig_table)) {
+        # Número de genes significativos
+        n_genes <- nrow(res$sig_table)
+        
+        # Número de términos GO encontrados
+        n_terms <- if (!is.null(res$ego) && !is.null(res$ego@result)) {
+          nrow(res$ego@result)
+        } else {
+          0
+        }
+        
+        cat(sprintf("Ontología: %s | Genes DE: %d | Términos GO: %d\n", ont, n_genes, n_terms))
+        
+        # Mostrar algunos genes DE
+        cat("Genes DE (ejemplos):\n")
+        print(head(res$sig_table$gene, 5))
+        
+        # Mostrar algunos términos GO
+        if (n_terms > 0) {
+          cat("Términos GO (ejemplos):\n")
+          print(head(res$ego@result$Description, 5))
+        } else {
+          cat("❌ No hay términos GO significativos.\n")
+        }
+        
+        cat("\n")
+      } else {
+        cat(sprintf("Ontología: %s | ❌ No hay datos disponibles.\n\n", ont))
+      }
+    }
+  }
+}
+```
+
+Visulizar con plots
+```{r}
+# Inicializar listas para recolectar datos
+genes_summary <- list()
+go_summary <- list()
+
+# Recorrer todos los contrastes
+for (contraste in names(res_ego_list_dir)) {
+  for (dir in c("up", "down")) {
+    for (ont in c("BP", "MF", "CC")) {
+      res <- res_ego_list_dir[[contraste]][[dir]][[ont]]
+      
+      if (!is.null(res) && !is.null(res$sig_table)) {
+        n_genes <- nrow(res$sig_table)
+        n_terms <- if (!is.null(res$ego) && !is.null(res$ego@result)) {
+          nrow(res$ego@result)
+        } else {
+          0
+        }
+        
+        # Guardar resumen de genes
+        genes_summary[[length(genes_summary) + 1]] <- data.frame(
+          Contraste = contraste,
+          Dirección = dir,
+          Ontología = ont,
+          Genes_DE = n_genes
+        )
+        
+        # Guardar resumen de términos GO
+        go_summary[[length(go_summary) + 1]] <- data.frame(
+          Contraste = contraste,
+          Ontología = ont,
+          Dirección = dir,
+          Terminos_GO = n_terms
+        )
+      }
+    }
+  }
+}
+
+# Unir en dataframes
+df_genes <- bind_rows(genes_summary)
+df_go <- bind_rows(go_summary)
+
+df_genes$Contraste <- sub("^([^.]*\\.){4}", "", df_genes$Contraste)
+df_go$Contraste <- sub("^([^.]*\\.){4}", "", df_go$Contraste)
+```
+
+ Plot: Genes DE por contraste y dirección
+```{r, fig.width=14, fig.height=9.5}
+ggplot(df_genes, aes(x = Contraste, y = Genes_DE, fill = Dirección)) +
+  geom_bar(stat = "identity", position = "stack") +
+  geom_text(aes(label = Genes_DE), size = 3, position = position_stack(vjust = 0.5)) + # Adds numbers
+  labs(title = "Genes DE por contraste y dirección", y = "Número de genes", x = "") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1))
+```
+```{r, fig.width=14, fig.height=9.5}
+ggplot(df_genes, aes(x = Contraste, y = Genes_DE, fill = Dirección)) +
+  geom_bar(stat = "identity", position = "dodge") +
+  labs(title = "Genes up/down por contraste", y = "Número de genes", x = "") +
+  theme_minimal()+
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1))
+```
+
+```{r, fig.width=14, fig.height=9.5}
+ggplot(df_go, aes(x = Contraste, y = Terminos_GO, fill = Ontología)) +
+  geom_bar(stat = "identity", position = "dodge") +
+  labs(title = "Términos GO por ontología y contraste", y = "Número de términos GO", x = "") +
+  theme_minimal()+
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1))
+```
+```{r, fig.width=14, fig.height=9.5}
+ggplot(df_go, aes(x = Contraste, y = Terminos_GO, fill = Dirección)) +
+  geom_bar(stat = "identity", position = "dodge") +
+  geom_text(
+    aes(label = Terminos_GO),
+    position = position_dodge(width = 0.9),
+    vjust = -0.5,
+    size = 3.5
+  ) +
+  facet_wrap(~ Ontología, scales = "free_x") +
+  labs(
+    title = "Términos GO por ontología, contraste y dirección",
+    y = "Número de términos GO",
+    x = ""
+  ) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1))
+
+```
+
+
+```{r, fig.width=14, fig.height=9.5}
+ggplot(df_go, aes(x = Contraste, y = Terminos_GO, fill = interaction(Ontología, Dirección))) +
+  geom_bar(stat = "identity", position = "dodge") +
+  geom_text(
+    aes(label = Terminos_GO),
+    position = position_dodge(width = 0.9),
+    vjust = -0.5,
+    size = 3.5
+  ) +
+  labs(
+    title = "Términos GO por ontología, contraste y dirección",
+    y = "Número de términos GO",
+    x = ""
+  ) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1))
+
+```
+
+```{r, fig.width=14, fig.height=9.5}
+ggplot(df_go, aes(x = Contraste, y = Terminos_GO, fill = Ontología)) +
+  geom_bar(stat = "identity", position = "dodge") +
+  geom_text(
+    aes(label = Terminos_GO),
+    position = position_dodge(width = 0.9),
+    vjust = -0.5,
+    size = 3.5
+  ) +
+  facet_wrap(~ Dirección) +
+  labs(
+    title = "Términos GO por ontología y dirección",
+    y = "Número de términos GO",
+    x = ""
+  ) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1))
+
+```
+
+
+
+### Plots
+Función para generar y guardar gráficos (con tryCatch para no romper todo)
+```{r}
+plot_and_save_all <- function(res_obj, contrast_name, ont, outdir = outdir, showCategory = 15) {
+  if (is.null(res_obj) || is.null(res_obj$ego)) {
+    message("No hay enrichGO para: ", contrast_name, " - ", ont)
+    return(NULL)
+  }
+  ego <- res_obj$ego
+  if (is.null(ego) || nrow(as.data.frame(ego)) == 0) {
+    message("Objeto enrichGO vacío para: ", contrast_name, " - ", ont)
+    return(NULL)
+  }
+  
+  # Crear carpeta específica por contraste y ontología
+  cdir <- file.path(outdir, make.names(contrast_name), ont)
+  dir.create(cdir, recursive = TRUE, showWarnings = FALSE)
+  
+  ## DOTPLOT
+  tryCatch({
+    p <- dotplot(ego, showCategory = showCategory) + ggtitle(paste0(contrast_name, " - ", ont, " - dotplot"))
+    ggsave(filename = file.path(cdir, "dotplot.png"), plot = p, width = 8, height = 6)
+  }, error = function(e) message("dotplot error: ", e$message))
+
+  ## BARPLOT
+  tryCatch({
+    p2 <- clusterProfiler::barplot(ego, showCategory = showCategory, title = paste0(contrast_name, " - ", ont, " - barplot"))
+    if (inherits(p2, "ggplot")) {
+      ggsave(file.path(cdir, "barplot.png"), plot = p2, width = 8, height = 6)
+    } else {
+      pdf(file.path(cdir, "barplot.pdf"), width = 8, height = 6); print(p2); dev.off()
+    }
+  }, warning = function(w) { message("barplot warning: ", w$message) },
+     error = function(e) message("barplot error: ", e$message))
+
+  ## EMAPPLOT (enrichment map)
+  tryCatch({
+    pts <- pairwise_termsim(ego)
+    p3 <- emapplot(pts, showCategory = showCategory)
+    ggsave(file.path(cdir, "emapplot.png"), plot = p3, width = 9, height = 7)
+  }, error = function(e) message("emapplot error: ", e$message))
+
+  ## CNETPLOT (Category netplot)
+  tryCatch({
+    if (!is.null(res_obj$sig_table)) {
+      fc <- res_obj$sig_table$logFC
+      names(fc) <- res_obj$sig_table$gene
+      ego_genes <- unique(unlist(strsplit(as.character(ego@result$geneID), "/")))
+      fc_sub <- fc[intersect(names(fc), ego_genes)]
+      if (length(fc_sub) > 0) {
+        p4 <- cnetplot(ego, foldChange = fc_sub, showCategory = min(8, showCategory))
+        ggsave(file.path(cdir, "cnetplot.png"), plot = p4, width = 8, height = 8)
+      } else {
+        message("No hay coincidencias de foldChange entre los genes de ego y la tabla de significativos.")
+      }
+    } else {
+      message("No hay sig_table disponible para el CNET plot.")
+    }
+  }, error = function(e) message("cnetplot error: ", e$message))
+
+  ## GOPLOT (induced GO graph)
+  tryCatch({
+    p5 <- goplot(ego)
+    if (inherits(p5, "ggplot")) {
+      ggsave(file.path(cdir, "goplot.png"), plot = p5, width = 9, height = 7)
+    } else {
+      pdf(file.path(cdir, "goplot.pdf"), width = 9, height = 7); print(p5); dev.off()
+    }
+  }, error = function(e) message("goplot error: ", e$message))
+
+  ## UPSET plot (requiere enriquecer términos cruzados)
+  tryCatch({
+    p6 <- upsetplot(ego)
+    ggsave(file.path(cdir, "upsetplot.png"), plot = p6, width = 9, height = 7)
+  }, error = function(e) message("upsetplot error: ", e$message))
+
+  message("✅ Gráficas guardadas en: ", cdir)
+}
+```
+
+
+```{r}
+for (nm in names(res_ego_list_dir)) {
+  for (dir in directions) {
+    for (ont in names(res_ego_list_dir[[nm]][[dir]])) {
+      message("----> Graficando: ", nm, " / ", dir, " / ", ont)
+      plot_and_save_all(
+        res_ego_list_dir[[nm]][[dir]][[ont]],
+        contrast_name = paste0(nm, "_", dir),
+        ont = ont,
+        outdir = outdir,
+        showCategory = 15
+      )
+    }
+  }
+}
+
+```
+
+Esto creará carpetas y archivos separados por contraste y dirección (_up o _down).
+
+### Enriquecer con un enrichKEGG en todos los contrastes
+#### Parámetros
+```{r}
+pvalCut_default <- 0.05
+logFC_cut_default <- 1  
+
+outdir <- "KEGG_results_and_plots_up_down_padj_0.05_logFC_1"
+dir.create(outdir, recursive = TRUE, showWarnings = FALSE)
+```
+
+#### Universo
+Igual
+```{r}
+all_symbols <- unique(genesMetadata$external_gene_name)
+
+length(all_symbols)
+
+# Convertir símbolos a ENTREZ
+universe_map <- bitr(all_symbols,
+                     fromType = "SYMBOL",
+                     toType   = "ENTREZID",
+                     OrgDb    = org.Mm.eg.db)
+
+universe_entrez <- unique(universe_map$ENTREZID)
+
+length(universe_entrez)
+```
+Perdemos genes (9.087 a 8847). 
+Universo: mapeados 8847/9087 (97.36%); no mapeados: 240 (ejemplos):
+ [1] "Hars"          "Akr1b3"        "Gramd3"        "Atp5d"         "Rrnad1"       
+ [6] "Ccdc130"       "Atp5g1"        "Vars"          "0610009B22Rik" "Cars"         
+[11] "Adssl1"        "Fcrls"         "Adss"          "Atp5e"         "Atp5g3"       
+[16] "Rars"          "Gyg"           "Uhrf1bp1l"     "Sypl"          "Pcnx"    
+
+
+#### Función ejecutar enrichKEGG en todos los contrastes
+Función que ejecuta enrichKEGG para un topTable y devuelve objeto con info adicional
+
+```{r}
+run_enrichKEGG_contrast_direction <- function(topTable_df,
+                                              symbol_col = "gene",
+                                              universe_entrez,
+                                              organism = "mmu",
+                                              pvalCut = pvalCut_default,
+                                              logFC_cut = logFC_cut_default,
+                                              direction = c("UP", "DOWN"),
+                                              minGS = 10, maxGS = 500) {
+  
+  direction <- match.arg(direction)
+  
+  tt <- as.data.frame(topTable_df)
+  if (!symbol_col %in% colnames(tt)) stop("symbol_col no encontrado en topTable_df")
+  
+  # Filtrar genes según dirección
+  if (direction == "UP") {
+    sig <- tt %>% filter(!is.na(.data[[symbol_col]]),
+                         adj.P.Val < pvalCut,
+                         logFC > logFC_cut)
+  } else {
+    sig <- tt %>% filter(!is.na(.data[[symbol_col]]),
+                         adj.P.Val < pvalCut,
+                         logFC < -logFC_cut)
+  }
+  
+  if (nrow(sig) == 0) {
+    message("No hay genes significativos ", direction, " con los umbrales dados.")
+    return(NULL)
+  }
+  
+  sig_symbols <- unique(sig[[symbol_col]])
+  
+  # Mapear a ENTREZ
+  sig_map <- bitr(sig_symbols, fromType = "SYMBOL", toType = "ENTREZID", OrgDb = org.Mm.eg.db)
+  if (nrow(sig_map) == 0) {
+    message("Ningún gen significativo ", direction, " mapeó a ENTREZID.")
+    return(NULL)
+  }
+  sig_entrez <- unique(sig_map$ENTREZID)
+  
+  # Enriquecimiento KEGG
+  ekegg <- enrichKEGG(gene         = sig_entrez,
+                      universe     = universe_entrez,
+                      organism     = organism,
+                      pAdjustMethod = "BH",
+                      pvalueCutoff  = pvalCut,
+                      qvalueCutoff  = 0.2,
+                      minGSSize     = minGS,
+                      maxGSSize     = maxGS)
+  
+  if (!is.null(ekegg)) ekegg <- setReadable(ekegg, OrgDb = org.Mm.eg.db, keyType = "ENTREZID")
+  
+  return(list(direction = direction, ekegg = ekegg, sig_map = sig_map, sig_table = sig))
+}
+
+
+
+
+```
+
+
+Ejecutar para todos los contrastes y ambas direcciones
+
+```{r}
+res_ekegg_list_dir <- list()
+
+for (nm in names(results_list)) {
+  message("Procesando contraste: ", nm)
+  tt <- as.data.frame(results_list[[nm]]$topTable)
+  tt$gene <- rownames(tt)
+  
+  for (dir in c("UP", "DOWN")) {
+    message("  -> Dirección: ", dir)
+    res_ekegg_list_dir[[paste0(nm, "_", dir)]] <- 
+      run_enrichKEGG_contrast_direction(tt,
+                                        symbol_col = "gene",
+                                        universe_entrez = universe_entrez,
+                                        organism = "mmu",
+                                        pvalCut = pvalCut_default,
+                                        logFC_cut = logFC_cut_default,
+                                        direction = dir)
+  }
+}
+
+
+```
+
+##### Guardar objeto
+```{r}
+# saveRDS(res_ekegg_list_dir, file = file.path(objectsPath, paste0(prefix, ".res_ekegg_list_dir_up_and_down_p.adj.0.1_logFC0.rds")))
+
+# saveRDS(res_ekegg_list_dir, file = file.path(objectsPath, paste0(prefix, ".res_ekegg_list_dir_up_and_down_p.adj.0.05_logFC0.rds")))
+
+saveRDS(res_ekegg_list_dir, file = file.path(objectsPath, paste0(prefix, ".res_ekegg_list_dir_up_and_down_p.adj.0.05_logFC1.rds")))
+```
+
+##### Leer objeto
+```{r}
+# res_ego_list_dir <- readRDS(file = file.path(objectsPath, paste0(prefix, ".res_ekegg_list_dir_up_and_down_p.adj.0.1_logFC0.rds")))
+# 
+# res_ego_list_dir <- readRDS(file = file.path(objectsPath, paste0(prefix, ".res_ekegg_list_dir_up_and_down_p.adj.0.05_logFC0.rds")))
+
+# res_ego_list_dir <- readRDS(file = file.path(objectsPath, paste0(prefix, ".res_ekegg_list_dir_up_and_down_p.adj.0.05_logFC1.rds")))
+```
+
+### Inspecionar un poco los resultados
+```{r}
+for (nm in names(res_ekegg_list_dir)) {
+  cat("\n=============================\n")
+  cat("Contraste:", nm, "\n")
+  cat("=============================\n")
+  
+  res <- res_ekegg_list_dir[[nm]]
+  
+  if (!is.null(res) && !is.null(res$sig_table)) {
+    n_genes <- nrow(res$sig_table)
+    n_terms <- if (!is.null(res$ekegg) && !is.null(res$ekegg@result)) {
+      nrow(res$ekegg@result)
+    } else {
+      0
+    }
+    
+    cat(sprintf("Dirección: %s | Genes DE: %d | Rutas KEGG: %d\n", res$direction, n_genes, n_terms))
+    
+    cat("Genes DE (ejemplos):\n")
+    print(head(res$sig_table$gene, 5))
+    
+    if (n_terms > 0) {
+      cat("Rutas KEGG enriquecidas (ejemplos):\n")
+      print(head(res$ekegg@result$Description, 5))
+    } else {
+      cat("❌ No hay rutas KEGG significativas.\n")
+    }
+  } else {
+    cat("❌ No hay datos disponibles para este contraste.\n")
+  }
+}
+```
+
+Preparar los datos --> Este bloque asume que tienes una lista res_ekegg_list_dir con los resultados de enrichKEGG por contraste y dirección:
+
+```{r}
+library(dplyr)
+library(ggplot2)
+
+# Inicializar lista para recolectar datos
+kegg_summary <- list()
+
+# Recorrer resultados
+for (nm in names(res_ekegg_list_dir)) {
+  res <- res_ekegg_list_dir[[nm]]
+  
+  if (!is.null(res) && !is.null(res$sig_table)) {
+    contraste <- sub("_(UP|DOWN)$", "", nm)
+    direccion <- sub("^.*_(UP|DOWN)$", "\\1", nm)
+    
+    n_genes <- nrow(res$sig_table)
+    n_rutas <- if (!is.null(res$ekegg) && !is.null(res$ekegg@result)) {
+      nrow(res$ekegg@result)
+    } else {
+      0
+    }
+    
+    kegg_summary[[length(kegg_summary) + 1]] <- data.frame(
+      Contraste = contraste,
+      Dirección = direccion,
+      Genes_DE = n_genes,
+      Rutas_KEGG = n_rutas
+    )
+  }
+}
+
+# Unir en un dataframe
+df_kegg <- bind_rows(kegg_summary)
+
+df_kegg$Contraste <- sub("^([^.]*\\.){4}", "", df_kegg$Contraste)
+
+```
+
+
+```{r, fig.width=14, fig.height=9.5}
+ggplot(df_kegg, aes(x = Contraste, y = Genes_DE, fill = Dirección)) +
+  geom_bar(stat = "identity", position = "stack") +
+  geom_text(aes(label = Genes_DE), size = 3, position = position_stack(vjust = 0.5)) + # Adds numbers
+  labs(title = "Genes DE por contraste y dirección", y = "Número de genes", x = "") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1))
+```
+```{r, fig.width=14, fig.height=9.5}
+ggplot(df_kegg, aes(x = Contraste, y = Genes_DE, fill = Dirección)) +
+  geom_bar(stat = "identity", position = "dodge") +
+  labs(title = "Genes up/down por contraste", y = "Número de genes", x = "") +
+  theme_minimal()+
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1))
+```
+
+```{r, fig.width=14, fig.height=9.5}
+ggplot(df_kegg, aes(x = Contraste, y = Rutas_KEGG, fill = Dirección)) +
+  geom_bar(stat = "identity", position = position_dodge(width = 0.9)) +
+  geom_text(aes(label = Rutas_KEGG), 
+            position = position_dodge(width = 0.9), 
+            vjust = -0.3, size = 3) +
+  labs(title = "Rutas KEGG enriquecidas por contraste y dirección",
+       y = "Número de rutas KEGG", x = "") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1))
+```
+
+### Plots
+Guardar plots por dirección
+
+La función plot_and_save_all_KEGG() que ya tienes funciona igual, solo hay que usar los nombres como "contraste_UP" o "contraste_DOWN" para diferenciarlos:
+
+```{r}
+#### Función para generar y guardar todos los gráficos enrichKEGG
+plot_and_save_all_KEGG <- function(res_obj, contrast_name, outdir = outdir, organism = "mmu", showCategory = 15) {
+  
+  if (is.null(res_obj) || is.null(res_obj$ekegg)) {
+    message("No hay enrichKEGG para: ", contrast_name)
+    return(NULL)
+  }
+  
+  ekegg <- res_obj$ekegg
+  if (is.null(ekegg) || nrow(as.data.frame(ekegg)) == 0) {
+    message("Objeto enrichKEGG vacío para: ", contrast_name)
+    return(NULL)
+  }
+  
+  # Crear carpeta específica por contraste
+  cdir <- file.path(outdir, make.names(contrast_name), "KEGG")
+  dir.create(cdir, recursive = TRUE, showWarnings = FALSE)
+  
+  ## DOTPLOT
+  tryCatch({
+    p_dot <- dotplot(ekegg, showCategory = showCategory) + 
+      ggtitle(paste0(contrast_name, " - KEGG - Dotplot"))
+    ggsave(file.path(cdir, "dotplot_KEGG.png"), plot = p_dot, width = 8, height = 6)
+  }, error = function(e) message("dotplot KEGG error: ", e$message))
+  
+  ## BARPLOT
+  tryCatch({
+    p_bar <- clusterProfiler::barplot(ekegg, showCategory = showCategory, 
+                                      title = paste0(contrast_name, " - KEGG - Barplot"))
+    if (inherits(p_bar, "ggplot")) {
+      ggsave(file.path(cdir, "barplot_KEGG.png"), plot = p_bar, width = 8, height = 6)
+    } else {
+      pdf(file.path(cdir, "barplot_KEGG.pdf"), width = 8, height = 6); print(p_bar); dev.off()
+    }
+  }, error = function(e) message("barplot KEGG error: ", e$message))
+  
+  ## EMAPPLOT (enrichment map)
+  tryCatch({
+    pts <- pairwise_termsim(ekegg)
+    p_emap <- emapplot(pts, showCategory = showCategory)
+    ggsave(file.path(cdir, "emapplot_KEGG.png"), plot = p_emap, width = 9, height = 7)
+  }, error = function(e) message("emapplot KEGG error: ", e$message))
+  
+  ## CNETPLOT (Category netplot)
+  tryCatch({
+    if (!is.null(res_obj$sig_table)) {
+      fc <- res_obj$sig_table$logFC
+      names(fc) <- res_obj$sig_table$gene
+      ekegg_genes <- unique(unlist(strsplit(as.character(ekegg@result$geneID), "/")))
+      fc_sub <- fc[intersect(names(fc), ekegg_genes)]
+      if (length(fc_sub) > 0) {
+        p_cnet <- cnetplot(ekegg, foldChange = fc_sub, showCategory = min(8, showCategory))
+        ggsave(file.path(cdir, "cnetplot_KEGG.png"), plot = p_cnet, width = 8, height = 8)
+      } else {
+        message("No hay coincidencias de foldChange entre los genes KEGG y la tabla de significativos.")
+      }
+    } else {
+      message("No hay sig_table disponible para el CNET plot KEGG.")
+    }
+  }, error = function(e) message("cnetplot KEGG error: ", e$message))
+  
+  ## PATHVIEW (visualización en rutas KEGG)
+  tryCatch({
+    if (!requireNamespace("pathview", quietly = TRUE)) {
+      message("El paquete 'pathview' no está instalado; omitiendo este paso.")
+    } else {
+      library(pathview)
+      # Iterar sobre las rutas más significativas (hasta 5 por contraste)
+      top_paths <- head(ekegg@result$ID, 5)
+      fc <- res_obj$sig_table$logFC
+      names(fc) <- res_obj$sig_map$ENTREZID
+      for (pid in top_paths) {
+        message("Generando Pathview para: ", pid)
+        pathview(gene.data  = fc,
+                 pathway.id = pid,
+                 species    = organism,
+                 out.suffix = paste0("KEGG_", contrast_name),
+                 kegg.dir   = cdir)
+      }
+    }
+  }, error = function(e) message("pathview KEGG error: ", e$message))
+  
+  message("✅ Gráficas KEGG guardadas en: ", cdir)
+}
+
+```
+
+
+```{r}
+for (nm_dir in names(res_ekegg_list_dir)) {
+  message("----> Graficando KEGG: ", nm_dir)
+  plot_and_save_all_KEGG(res_ekegg_list_dir[[nm_dir]],
+                         contrast_name = nm_dir,
+                         outdir = outdir,
+                         organism = "mmu",
+                         showCategory = 15)
+}
+
+```
+
+
+-----
+Vamos a modificar tu pipeline para que haga enriquecimiento KEGG y GO de forma separada para genes UP y DOWN en cada contraste, generando los resultados y plots de manera organizada. Te propongo un flujo completo y modular en R:
+
+Parametros iniciales
+```{r}
+pvalCut_default <- 0.1
+logFC_cut_default <- 0.5  
+
+outdir <- "Enrichment_results_and_plots"
+dir.create(outdir, recursive = TRUE, showWarnings = FALSE)
+```
+
+universo de genes
+```{r}
+library(clusterProfiler)
+library(org.Mm.eg.db)
+library(dplyr)
+
+all_symbols <- unique(genesMetadata$external_gene_name)
+
+# Mapear a ENTREZ
+universe_map <- bitr(all_symbols,
+                     fromType = "SYMBOL",
+                     toType   = "ENTREZID",
+                     OrgDb    = org.Mm.eg.db)
+
+universe_entrez <- unique(universe_map$ENTREZID)
+message("Genes mapeados al universo: ", length(universe_entrez))
+```
+
+Función general para enriquecer KEGG o GO
+```{r}
+run_enrichment <- function(topTable_df,
+                           symbol_col = "gene",
+                           universe_entrez,
+                           type = c("KEGG","GO"),
+                           direction = c("up","down"),
+                           pvalCut = pvalCut_default,
+                           logFC_cut = logFC_cut_default,
+                           minGS = 10, maxGS = 500) {
+  
+  type <- match.arg(type)
+  direction <- match.arg(direction)
+  
+  tt <- as.data.frame(topTable_df)
+  if (!symbol_col %in% colnames(tt)) stop("symbol_col no encontrado en topTable_df")
+  
+  # Filtrar genes significativos por dirección
+  if(direction == "up") {
+    sig <- tt %>% filter(!is.na(.data[[symbol_col]]),
+                         adj.P.Val < pvalCut,
+                         logFC > logFC_cut)
+  } else {
+    sig <- tt %>% filter(!is.na(.data[[symbol_col]]),
+                         adj.P.Val < pvalCut,
+                         logFC < -logFC_cut)
+  }
+  
+  if(nrow(sig) == 0) {
+    message("No hay genes ", direction, " significativos con los umbrales dados.")
+    return(NULL)
+  }
+  
+  sig_symbols <- unique(sig[[symbol_col]])
+  
+  # Mapear a ENTREZ
+  sig_map <- bitr(sig_symbols, fromType = "SYMBOL", toType = "ENTREZID", OrgDb = org.Mm.eg.db)
+  if (nrow(sig_map) == 0) {
+    message("Ningún gen significativo mapeó a ENTREZID.")
+    return(NULL)
+  }
+  sig_entrez <- unique(sig_map$ENTREZID)
+  
+  # Enriquecimiento
+  if(type == "KEGG") {
+    res <- enrichKEGG(gene = sig_entrez,
+                      universe = universe_entrez,
+                      organism = "mmu",
+                      pAdjustMethod = "BH",
+                      pvalueCutoff = pvalCut,
+                      qvalueCutoff = 0.2,
+                      minGSSize = minGS,
+                      maxGSSize = maxGS)
+  } else {
+    res <- enrichGO(gene = sig_entrez,
+                    universe = universe_entrez,
+                    OrgDb = org.Mm.eg.db,
+                    ont = "BP",
+                    pAdjustMethod = "BH",
+                    pvalueCutoff = pvalCut,
+                    qvalueCutoff = 0.2,
+                    minGSSize = minGS,
+                    maxGSSize = maxGS,
+                    readable = TRUE)
+  }
+  
+  if(is.null(res) || nrow(as.data.frame(res)) == 0) {
+    message(type, " enrichment no devolvió términos significativos.")
+  }
+  
+  return(list(res = res, sig_map = sig_map, sig_table = sig))
+}
+
+```
+
+Ejecutar para todos los contrastes, UP y DOWN
+
+```{r}
+res_enrich_list <- list()
+
+for(nm in names(results_list)) {
+  message("Procesando contraste: ", nm)
+  tt <- as.data.frame(results_list[[nm]]$topTable)
+  tt$gene <- rownames(tt)
+  
+  for(dir in c("up","down")) {
+    res_enrich_list[[nm]][[dir]] <- list(
+      KEGG = run_enrichment(tt, universe_entrez = universe_entrez, type = "KEGG", direction = dir),
+      GO   = run_enrichment(tt, universe_entrez = universe_entrez, type = "GO", direction = dir)
+    )
+  }
+}
+
+```
+
+
+
+```{r}
+plot_enrichment <- function(res_obj, contrast_name, direction, outdir, showCategory = 15) {
+  if(is.null(res_obj)) return(NULL)
+  
+  for(type in c("KEGG","GO")) {
+    if(is.null(res_obj[[type]]$res)) next
+    
+    ekegg <- res_obj[[type]]$res
+    cdir <- file.path(outdir, make.names(contrast_name), toupper(direction), type)
+    dir.create(cdir, recursive = TRUE, showWarnings = FALSE)
+    
+    tryCatch({
+      p_dot <- dotplot(ekegg, showCategory = showCategory) + 
+        ggtitle(paste0(contrast_name, " - ", toupper(direction), " - ", type, " Dotplot"))
+      ggsave(file.path(cdir, "dotplot.png"), p_dot, width = 8, height = 6)
+    }, error = function(e) message("dotplot error: ", e$message))
+    
+    tryCatch({
+      p_bar <- clusterProfiler::barplot(ekegg, showCategory = showCategory,
+                                        title = paste0(contrast_name, " - ", toupper(direction), " - ", type, " Barplot"))
+      if(inherits(p_bar,"ggplot")) ggsave(file.path(cdir, "barplot.png"), p_bar, width = 8, height = 6)
+    }, error = function(e) message("barplot error: ", e$message))
+  }
+}
+
+
+```
+
+
+```{r}
+for(nm in names(res_enrich_list)) {
+  for(dir in c("up","down")) {
+    message("Graficando ", nm, " - ", dir)
+    plot_enrichment(res_enrich_list[[nm]][[dir]], contrast_name = nm, direction = dir,
+                    outdir = outdir, showCategory = 15)
+  }
+}
+
+```
+
+
+https://chatgpt.com/c/68e92f00-46f0-832c-b4d8-f07cc76ae33b
+
+
+

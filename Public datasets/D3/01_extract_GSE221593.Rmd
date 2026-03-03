@@ -1,0 +1,1996 @@
+---
+title: "01_extract_GSE221593"
+author: "Tania Gonzalo Santana"
+date: "2025-11-24"
+output: html_document
+---
+# Read H5ad file
+```{r}
+# Path to your h5ad file
+h5ad_file <- file.path(dataPath, "GSE221593_mouse_lepto_atlas_totalVI_filtered.h5ad")  # Replace with actual filename
+
+cat("Reading h5ad file...\n")
+cat("This may take several minutes for large files...\n")
+
+# Read h5ad into SingleCellExperiment
+sce <- readH5AD(h5ad_file, reader = "R", use_hdf5 = TRUE)
+sce <- readH5AD(h5ad_file, reader = "python")
+
+
+cat("✓ File loaded successfully!\n\n")
+```
+# EXPLORE OBJECT STRUCTURE
+
+```{r}
+# Basic dimensions
+cat("DIMENSIONS:\n")
+cat("  - Cells:", ncol(sce), "\n")
+cat("  - Genes:", nrow(sce), "\n\n")
+
+# Available assays
+cat("ASSAYS (Expression Matrices):\n")
+print(assayNames(sce))
+cat("\n")
+
+# Cell metadata (obs in Python)
+cat("CELL METADATA (colData):\n")
+cat("  Columns:", ncol(colData(sce)), "\n")
+cat("  Available metadata:\n")
+for (col in colnames(colData(sce))) {
+    n_unique <- length(unique(colData(sce)[[col]]))
+    cat("    -", col, "(", n_unique, "unique values)\n")
+}
+cat("\n")
+
+# Gene metadata (var in Python)
+cat("GENE METADATA (rowData):\n")
+cat("  Columns:", ncol(rowData(sce)), "\n")
+cat("  Available gene info:\n")
+print(colnames(rowData(sce)))
+cat("\n")
+
+# Dimensionality reductions
+cat("DIMENSIONALITY REDUCTIONS (reducedDims):\n")
+if (length(reducedDims(sce)) > 0) {
+    for (dim_name in names(reducedDims(sce))) {
+        dim_obj <- reducedDim(sce, dim_name)
+        cat("  -", dim_name, ":", ncol(dim_obj), "dimensions\n")
+    }
+} else {
+    cat("  None found\n")
+}
+cat("\n")
+
+# Alternative experiments (ADT/CITE-seq data often stored here)
+cat("ALTERNATIVE EXPERIMENTS (altExps):\n")
+if (length(altExpNames(sce)) > 0) {
+    for (exp_name in altExpNames(sce)) {
+        alt_exp <- altExp(sce, exp_name)
+        cat("  -", exp_name, ":", nrow(alt_exp), "features ×", 
+            ncol(alt_exp), "cells\n")
+    }
+} else {
+    cat("  None found\n")
+}
+cat("\n")
+```
+# Extract key information
+```{r}
+# --- 3.1: CELL METADATA ---
+cell_metadata <- as.data.frame(colData(sce))
+cat("✓ Cell metadata extracted:", nrow(cell_metadata), "cells\n")
+
+# Check for cell type annotation
+cell_type_cols <- grep("cell.*type|celltype|annotation|cluster", 
+                       colnames(cell_metadata), 
+                       value = TRUE, ignore.case = TRUE)
+
+cat("\nPOTENTIAL CELL TYPE COLUMNS:\n")
+if (length(cell_type_cols) > 0) {
+    for (col in cell_type_cols) {
+        cat("\n  Column:", col, "\n")
+        cat("  Unique values:", length(unique(cell_metadata[[col]])), "\n")
+        cat("  Example values:\n")
+        print(head(table(cell_metadata[[col]]), 10))
+    }
+} else {
+    cat("  No obvious cell type column found.\n")
+    cat("  All available columns:\n")
+    print(colnames(cell_metadata))
+}
+
+# --- 3.2: GENE METADATA ---
+gene_metadata <- as.data.frame(rowData(sce))
+cat("\n✓ Gene metadata extracted:", nrow(gene_metadata), "genes\n")
+
+# --- 3.3: RAW COUNTS ---
+cat("\nEXTRACTING COUNT MATRICES:\n")
+
+# Check available assays
+if ("counts" %in% assayNames(sce)) {
+    raw_counts <- assay(sce, "counts")
+    cat("  ✓ Raw counts found:", nrow(raw_counts), "genes ×", 
+        ncol(raw_counts), "cells\n")
+} else if (length(assayNames(sce)) > 0) {
+    # Use first available assay
+    raw_counts <- assay(sce, assayNames(sce)[1])
+    cat("  ⚠ No 'counts' assay. Using:", assayNames(sce)[1], "\n")
+} else {
+    stop("ERROR: No assays found in object!")
+}
+
+# Check if normalized data exists
+if ("logcounts" %in% assayNames(sce)) {
+    norm_data <- assay(sce, "logcounts")
+    cat("  ✓ Normalized data found\n")
+} else {
+    cat("  ⚠ No normalized data found\n")
+    norm_data <- NULL
+}
+
+# --- 3.4: CITE-SEQ / ADT DATA ---
+cat("\nCHECKING FOR CITE-SEQ DATA:\n")
+
+adt_data <- NULL
+adt_metadata <- NULL
+
+# Method 1: Check alternative experiments
+if ("ADT" %in% altExpNames(sce) || "Antibody Capture" %in% altExpNames(sce)) {
+    adt_exp_name <- grep("ADT|Antibody", altExpNames(sce), 
+                         value = TRUE, ignore.case = TRUE)[1]
+    adt_sce <- altExp(sce, adt_exp_name)
+    adt_data <- assay(adt_sce, "counts")
+    adt_metadata <- as.data.frame(rowData(adt_sce))
+    
+    cat("  ✓ ADT data found in altExps:", adt_exp_name, "\n")
+    cat("    -", nrow(adt_data), "antibodies\n")
+    cat("    -", ncol(adt_data), "cells\n")
+    cat("\n  Antibodies detected:\n")
+    print(rownames(adt_data))
+}
+
+# Method 2: Check obsm (sometimes stored as protein_expression, etc.)
+if (is.null(adt_data) && length(reducedDims(sce)) > 0) {
+    protein_names <- grep("protein|adt|antibody", 
+                         names(reducedDims(sce)), 
+                         value = TRUE, ignore.case = TRUE)
+    if (length(protein_names) > 0) {
+        cat("  ℹ Potential protein data in reducedDims:", protein_names, "\n")
+    }
+}
+
+if (is.null(adt_data)) {
+    cat("  ⚠ No CITE-seq data found\n")
+}
+
+# --- 3.5: DIMENSIONALITY REDUCTIONS ---
+cat("\nEXTRACTING DIMENSIONALITY REDUCTIONS:\n")
+
+reductions_list <- list()
+if (length(reducedDims(sce)) > 0) {
+    for (dim_name in names(reducedDims(sce))) {
+        reductions_list[[dim_name]] <- reducedDim(sce, dim_name)
+        cat("  ✓", dim_name, ":", ncol(reducedDim(sce, dim_name)), "dimensions\n")
+    }
+} else {
+    cat("  ⚠ No pre-computed reductions found\n")
+}
+
+
+```
+
+# Save extracted data
+```{r}
+# Save as RDS (R native format)
+saveRDS(list(
+    counts = raw_counts,
+    normalized = norm_data,
+    cell_metadata = cell_metadata,
+    gene_metadata = gene_metadata,
+    adt_counts = adt_data,
+    adt_metadata = adt_metadata,
+    reductions = reductions_list
+), file.path(objectsPath, "extracted_data.rds"))
+
+cat("✓ All data saved to: extracted_data.rds\n")
+
+# Save metadata as CSV for easy inspection
+write.csv(cell_metadata, 
+          file.path(reportsPath, "cell_metadata.csv"), 
+          row.names = TRUE)
+write.csv(gene_metadata, 
+          file.path(reportsPath, "gene_metadata.csv"), 
+          row.names = TRUE)
+
+cat("✓ Metadata saved as CSV files\n")
+```
+
+# Create Seurat object
+```{r}
+# Create Seurat object with RNA data
+seurat_obj <- CreateSeuratObject(
+    counts = raw_counts,
+    project = "GSE221593",
+    meta.data = cell_metadata
+)
+
+cat("✓ Seurat object created\n")
+cat("  - Cells:", ncol(seurat_obj), "\n")
+cat("  - Genes:", nrow(seurat_obj), "\n")
+
+# Add normalized data if it exists
+if (!is.null(norm_data)) {
+    seurat_obj <- SetAssayData(seurat_obj, 
+                               slot = "data", 
+                               new.data = norm_data)
+    cat("✓ Normalized data added\n")
+}
+
+# Add ADT data if it exists
+if (!is.null(adt_data)) {
+    # Ensure cells match
+    common_cells <- intersect(colnames(seurat_obj), colnames(adt_data))
+    adt_data_filtered <- adt_data[, common_cells]
+    
+    seurat_obj[["ADT"]] <- CreateAssayObject(counts = adt_data_filtered)
+    cat("✓ ADT assay added:", nrow(adt_data_filtered), "antibodies\n")
+}
+
+# Add dimensionality reductions if they exist
+if (length(reductions_list) > 0) {
+    for (dim_name in names(reductions_list)) {
+        # Convert to Seurat DimReduc object
+        embeddings <- reductions_list[[dim_name]]
+        colnames(embeddings) <- paste0(dim_name, "_", 1:ncol(embeddings))
+        
+        seurat_obj[[tolower(dim_name)]] <- CreateDimReducObject(
+            embeddings = embeddings,
+            key = paste0(toupper(dim_name), "_"),
+            assay = "RNA"
+        )
+    }
+    cat("✓ Dimensionality reductions added:", 
+        paste(names(reductions_list), collapse = ", "), "\n")
+}
+
+# Save Seurat object
+saveRDS(seurat_obj, file.path(objectsPath, "seurat_object.rds"))
+cat("\n✓ Seurat object saved\n")
+```
+
+# Summary
+```{r}
+cat("DATA EXTRACTED:\n")
+cat("  ✓ RNA counts:", nrow(raw_counts), "genes ×", ncol(raw_counts), "cells\n")
+if (!is.null(norm_data)) cat("  ✓ Normalized data: YES\n")
+if (!is.null(adt_data)) cat("  ✓ CITE-seq data:", nrow(adt_data), "antibodies\n")
+cat("  ✓ Cell metadata:", ncol(cell_metadata), "columns\n")
+cat("  ✓ Gene metadata:", ncol(gene_metadata), "columns\n")
+if (length(reductions_list) > 0) {
+    cat("  ✓ Reductions:", paste(names(reductions_list), collapse = ", "), "\n")
+}
+
+cat("\nOBJECTS CREATED:\n")
+cat("  1. extracted_data.rds - All raw data in list format\n")
+cat("  2. seurat_object.rds - Ready-to-use Seurat object\n")
+cat("  3. cell_metadata.csv - Cell annotations (inspect this!)\n")
+cat("  4. gene_metadata.csv - Gene information\n")
+
+cat("\n═══════════════════════════════════════════════════════════\n")
+cat("NEXT STEPS:\n")
+cat("═══════════════════════════════════════════════════════════\n\n")
+
+cat("1. INSPECT CELL TYPE ANNOTATIONS:\n")
+cat("   - Open: cell_metadata.csv\n")
+cat("   - Look for columns with cell type labels\n")
+cat("   - Identify DC populations (cDC1, cDC2, mregDC)\n\n")
+
+cat("2. FILTER DENDRITIC CELLS:\n")
+cat("   - Subset Seurat object to DC populations only\n")
+cat("   - Keep: cDC1, cDC2, mregDC, migratory DCs\n")
+cat("   - Remove: T cells, macrophages, other cell types\n\n")
+
+cat("3. VERIFY DATA QUALITY:\n")
+cat("   - Check if data is already normalized\n")
+cat("   - Inspect CITE-seq markers if available\n")
+cat("   - Look for batch effects between samples\n\n")
+
+cat("4. PREPARE FOR ANALYSIS:\n")
+cat("   - Re-normalize if needed (or use provided normalized data)\n")
+cat("   - Run dimensionality reduction (or use provided UMAP/PCA)\n")
+cat("   - Perform NMF to extract gene programs\n")
+cat("   - Compare with GSE253586 and GSE221513\n")
+```
+
+
+# Chack metadata
+```{r}
+# After running the extraction, inspect cell metadata
+cell_metadata <- read.csv(file.path(reportsPath, "cell_metadata.csv"))
+
+# Look for these key columns:
+potential_keys <- c(
+    "cell_type", "celltype", "cell_type_major", "cell_type_minor",
+    "annotation", "cluster", "leiden", "louvain",
+    "sample", "sample_id", "donor", "patient",
+    "condition", "treatment", "tissue", "organ",
+    "phase", "cell_cycle", "doublet_score"
+)
+
+# Check which are present
+present_keys <- intersect(tolower(colnames(cell_metadata)), 
+                         tolower(potential_keys))
+
+cat("Found relevant metadata columns:\n")
+print(present_keys)
+```
+
+```{r}
+library(dplyr)
+library(here)
+
+# # Cargar datos extraídos
+extracted_data <- readRDS(file.path(objectsPath, "extracted_data.rds"))
+seurat_obj <- readRDS(file.path(objectsPath, "seurat_object.rds"))
+
+# ============================================================================
+# FUNCIÓN PARA GENERAR REPORTE COMPLETO
+# ============================================================================
+
+generate_complete_report <- function(extracted_data, seurat_obj, output_dir) {
+  
+  # Crear archivo de reporte
+  report_file <- file.path(output_dir, "COMPLETE_DATA_REPORT.txt")
+  
+  sink(report_file)
+  
+  cat("═══════════════════════════════════════════════════════════════════\n")
+  cat("              COMPLETE DATA EXTRACTION REPORT - GSE221593          \n")
+  cat("═══════════════════════════════════════════════════════════════════\n\n")
+  cat("Generated:", Sys.time(), "\n\n")
+  
+  # -------------------------------------------------------------------------
+  # SECCIÓN 1: DIMENSIONES GENERALES
+  # -------------------------------------------------------------------------
+  cat("═══════════════════════════════════════════════════════════════════\n")
+  cat("SECTION 1: GENERAL DIMENSIONS\n")
+  cat("═══════════════════════════════════════════════════════════════════\n\n")
+  
+  cat("TOTAL CELLS:", ncol(extracted_data$counts), "\n")
+  cat("TOTAL GENES:", nrow(extracted_data$counts), "\n\n")
+  
+  # -------------------------------------------------------------------------
+  # SECCIÓN 2: METADATOS DE CÉLULAS - ANÁLISIS COMPLETO
+  # -------------------------------------------------------------------------
+  cat("═══════════════════════════════════════════════════════════════════\n")
+  cat("SECTION 2: CELL METADATA - COMPLETE ANALYSIS\n")
+  cat("═══════════════════════════════════════════════════════════════════\n\n")
+  
+  cell_meta <- extracted_data$cell_metadata
+  
+  cat("Total metadata columns:", ncol(cell_meta), "\n\n")
+  
+  cat("───────────────────────────────────────────────────────────────────\n")
+  cat("2.1 ALL AVAILABLE COLUMNS:\n")
+  cat("───────────────────────────────────────────────────────────────────\n\n")
+  
+  for (i in seq_along(colnames(cell_meta))) {
+    col_name <- colnames(cell_meta)[i]
+    col_data <- cell_meta[[col_name]]
+    n_unique <- length(unique(col_data))
+    data_type <- class(col_data)[1]
+    
+    cat(sprintf("%d. %s\n", i, col_name))
+    cat(sprintf("   - Type: %s\n", data_type))
+    cat(sprintf("   - Unique values: %d\n", n_unique))
+    
+    # Si tiene pocos valores únicos, mostrarlos
+    if (n_unique <= 50 && n_unique > 0) {
+      cat("   - Values:\n")
+      val_table <- sort(table(col_data), decreasing = TRUE)
+      for (j in seq_along(val_table)) {
+        cat(sprintf("     • %s: %d cells (%.2f%%)\n", 
+                    names(val_table)[j], 
+                    val_table[j],
+                    100 * val_table[j] / nrow(cell_meta)))
+      }
+    } else if (n_unique > 50) {
+      cat("   - Too many unique values to display\n")
+      cat(sprintf("   - Range: %s to %s\n", 
+                  min(col_data, na.rm = TRUE), 
+                  max(col_data, na.rm = TRUE)))
+    }
+    cat("\n")
+  }
+  
+  cat("───────────────────────────────────────────────────────────────────\n")
+  cat("2.2 POTENTIAL CELL TYPE COLUMNS:\n")
+  cat("───────────────────────────────────────────────────────────────────\n\n")
+  
+  # Buscar columnas de tipo celular
+  cell_type_patterns <- c("cell.*type", "celltype", "annotation", "cluster", 
+                          "leiden", "louvain", "ident", "label", "class")
+  
+  cell_type_cols <- c()
+  for (pattern in cell_type_patterns) {
+    matches <- grep(pattern, colnames(cell_meta), 
+                   value = TRUE, ignore.case = TRUE)
+    cell_type_cols <- c(cell_type_cols, matches)
+  }
+  cell_type_cols <- unique(cell_type_cols)
+  
+  if (length(cell_type_cols) > 0) {
+    cat("Found", length(cell_type_cols), "potential cell type columns:\n\n")
+    
+    for (col in cell_type_cols) {
+      cat("Column:", col, "\n")
+      cat("────────────────────────────────────────────\n")
+      
+      val_table <- sort(table(cell_meta[[col]]), decreasing = TRUE)
+      cat("Total unique values:", length(val_table), "\n\n")
+      
+      cat("Distribution:\n")
+      for (k in seq_along(val_table)) {
+        cat(sprintf("  %d. %s: %d cells (%.2f%%)\n", 
+                    k,
+                    names(val_table)[k], 
+                    val_table[k],
+                    100 * val_table[k] / nrow(cell_meta)))
+      }
+      cat("\n")
+    }
+  } else {
+    cat("⚠ NO OBVIOUS CELL TYPE COLUMNS FOUND\n")
+    cat("You may need to inspect columns manually\n\n")
+  }
+  
+  cat("───────────────────────────────────────────────────────────────────\n")
+  cat("2.3 SAMPLE/CONDITION INFORMATION:\n")
+  cat("───────────────────────────────────────────────────────────────────\n\n")
+  
+  # Buscar columnas de muestra/condición
+  sample_patterns <- c("sample", "donor", "patient", "condition", 
+                      "treatment", "tissue", "origin", "batch")
+  
+  sample_cols <- c()
+  for (pattern in sample_patterns) {
+    matches <- grep(pattern, colnames(cell_meta), 
+                   value = TRUE, ignore.case = TRUE)
+    sample_cols <- c(sample_cols, matches)
+  }
+  sample_cols <- unique(sample_cols)
+  
+  if (length(sample_cols) > 0) {
+    cat("Found", length(sample_cols), "sample/condition columns:\n\n")
+    
+    for (col in sample_cols) {
+      cat("Column:", col, "\n")
+      val_table <- table(cell_meta[[col]])
+      cat("Unique values:", length(val_table), "\n")
+      print(val_table)
+      cat("\n")
+    }
+  } else {
+    cat("⚠ NO SAMPLE/CONDITION COLUMNS FOUND\n\n")
+  }
+  
+  # -------------------------------------------------------------------------
+  # SECCIÓN 3: DATOS DE EXPRESIÓN
+  # -------------------------------------------------------------------------
+  cat("═══════════════════════════════════════════════════════════════════\n")
+  cat("SECTION 3: EXPRESSION DATA\n")
+  cat("═══════════════════════════════════════════════════════════════════\n\n")
+  
+  cat("───────────────────────────────────────────────────────────────────\n")
+  cat("3.1 RAW COUNTS MATRIX:\n")
+  cat("───────────────────────────────────────────────────────────────────\n\n")
+  
+  counts <- extracted_data$counts
+  cat("Dimensions:", nrow(counts), "genes ×", ncol(counts), "cells\n")
+  cat("Matrix type:", class(counts)[1], "\n")
+  cat("Sparsity:", 
+      round(100 * (1 - Matrix::nnzero(counts) / length(counts)), 2), "%\n")
+  cat("Total UMIs:", sum(counts), "\n")
+  cat("Median UMIs per cell:", median(colSums(counts)), "\n")
+  cat("Median genes per cell:", median(colSums(counts > 0)), "\n\n")
+  
+  # Ejemplo de valores
+  cat("Example counts (first 5 genes × 3 cells):\n")
+  print(as.matrix(counts[1:5, 1:3]))
+  cat("\n")
+  
+  cat("───────────────────────────────────────────────────────────────────\n")
+  cat("3.2 NORMALIZED DATA:\n")
+  cat("───────────────────────────────────────────────────────────────────\n\n")
+  
+  if (!is.null(extracted_data$normalized)) {
+    norm_data <- extracted_data$normalized
+    cat("✓ NORMALIZED DATA PRESENT\n")
+    cat("Dimensions:", nrow(norm_data), "genes ×", ncol(norm_data), "cells\n")
+    cat("Matrix type:", class(norm_data)[1], "\n")
+    cat("Value range:", 
+        round(min(norm_data), 3), "to", 
+        round(max(norm_data), 3), "\n")
+    cat("Mean value:", round(mean(norm_data), 3), "\n\n")
+    
+    cat("Example normalized values (first 5 genes × 3 cells):\n")
+    print(as.matrix(norm_data[1:5, 1:3]))
+    cat("\n")
+  } else {
+    cat("⚠ NO NORMALIZED DATA FOUND\n")
+    cat("You will need to normalize the data yourself\n\n")
+  }
+  
+  # -------------------------------------------------------------------------
+  # SECCIÓN 4: METADATOS DE GENES
+  # -------------------------------------------------------------------------
+  cat("═══════════════════════════════════════════════════════════════════\n")
+  cat("SECTION 4: GENE METADATA\n")
+  cat("═══════════════════════════════════════════════════════════════════\n\n")
+  
+  gene_meta <- extracted_data$gene_metadata
+  
+  if (!is.null(gene_meta) && nrow(gene_meta) > 0) {
+    cat("Total genes:", nrow(gene_meta), "\n")
+    cat("Metadata columns:", ncol(gene_meta), "\n\n")
+    
+    cat("Available gene information:\n")
+    for (col in colnames(gene_meta)) {
+      n_unique <- length(unique(gene_meta[[col]]))
+      cat(sprintf("  - %s: %d unique values\n", col, n_unique))
+    }
+    cat("\n")
+    
+    cat("Example gene metadata (first 10 genes):\n")
+    print(head(gene_meta, 10))
+    cat("\n")
+  } else {
+    cat("⚠ NO GENE METADATA FOUND\n\n")
+  }
+  
+  # -------------------------------------------------------------------------
+  # SECCIÓN 5: CITE-SEQ / ADT DATA
+  # -------------------------------------------------------------------------
+  cat("═══════════════════════════════════════════════════════════════════\n")
+  cat("SECTION 5: CITE-SEQ / ADT DATA\n")
+  cat("═══════════════════════════════════════════════════════════════════\n\n")
+  
+  if (!is.null(extracted_data$adt_counts)) {
+    adt_counts <- extracted_data$adt_counts
+    
+    cat("✓ CITE-SEQ DATA FOUND!\n\n")
+    cat("Dimensions:", nrow(adt_counts), "antibodies ×", 
+        ncol(adt_counts), "cells\n")
+    cat("Matrix type:", class(adt_counts)[1], "\n")
+    cat("Sparsity:", 
+        round(100 * (1 - Matrix::nnzero(adt_counts) / length(adt_counts)), 2), 
+        "%\n\n")
+    
+    cat("───────────────────────────────────────────────────────────────────\n")
+    cat("5.1 COMPLETE ANTIBODY PANEL:\n")
+    cat("───────────────────────────────────────────────────────────────────\n\n")
+    
+    antibodies <- rownames(adt_counts)
+    cat("Total antibodies:", length(antibodies), "\n\n")
+    
+    for (i in seq_along(antibodies)) {
+      ab_name <- antibodies[i]
+      ab_counts <- adt_counts[i, ]
+      
+      cat(sprintf("%d. %s\n", i, ab_name))
+      cat(sprintf("   - Positive cells: %d (%.2f%%)\n", 
+                  sum(ab_counts > 0),
+                  100 * sum(ab_counts > 0) / length(ab_counts)))
+      cat(sprintf("   - Median expression: %.2f\n", median(ab_counts)))
+      cat(sprintf("   - Mean expression: %.2f\n", mean(ab_counts)))
+      cat(sprintf("   - Max expression: %.2f\n\n", max(ab_counts)))
+    }
+    
+    cat("───────────────────────────────────────────────────────────────────\n")
+    cat("5.2 KEY DC MARKERS IN ADT PANEL:\n")
+    cat("───────────────────────────────────────────────────────────────────\n\n")
+    
+    # Buscar marcadores DC importantes
+    dc_markers <- c("CD63", "CD11c", "CD11b", "MHCII", "MHC-II", "IA-IE",
+                   "CD103", "XCR1", "CD172", "SIRPA", "CCR7", "CD197",
+                   "CD83", "CD80", "CD86", "CD40", "PD-L1", "CD274")
+    
+    found_dc_markers <- c()
+    for (marker in dc_markers) {
+      matches <- grep(marker, antibodies, ignore.case = TRUE, value = TRUE)
+      if (length(matches) > 0) {
+        found_dc_markers <- c(found_dc_markers, matches)
+      }
+    }
+    
+    if (length(found_dc_markers) > 0) {
+      cat("✓ Found", length(found_dc_markers), "key DC markers:\n\n")
+      for (marker in found_dc_markers) {
+        cat("  •", marker, "\n")
+      }
+      cat("\n")
+      
+      # Especial atención a CD63 (marcador mregDC)
+      cd63_marker <- grep("CD63", antibodies, ignore.case = TRUE, value = TRUE)
+      if (length(cd63_marker) > 0) {
+        cat("⭐ CD63 FOUND! (mregDC marker)\n")
+        cat("   This is the key marker from the GSE253586 study\n\n")
+      }
+    } else {
+      cat("⚠ No obvious DC markers found in ADT panel\n\n")
+    }
+    
+    # ADT metadata
+    if (!is.null(extracted_data$adt_metadata)) {
+      cat("───────────────────────────────────────────────────────────────────\n")
+      cat("5.3 ADT METADATA:\n")
+      cat("───────────────────────────────────────────────────────────────────\n\n")
+      
+      adt_meta <- extracted_data$adt_metadata
+      cat("Available ADT metadata columns:\n")
+      print(colnames(adt_meta))
+      cat("\n")
+    }
+    
+  } else {
+    cat("⚠ NO CITE-SEQ DATA FOUND\n")
+    cat("This dataset contains RNA-seq only\n\n")
+  }
+  
+  # -------------------------------------------------------------------------
+  # SECCIÓN 6: REDUCCIONES DIMENSIONALES
+  # -------------------------------------------------------------------------
+  cat("═══════════════════════════════════════════════════════════════════\n")
+  cat("SECTION 6: DIMENSIONALITY REDUCTIONS\n")
+  cat("═══════════════════════════════════════════════════════════════════\n\n")
+  
+  if (!is.null(extracted_data$reductions) && 
+      length(extracted_data$reductions) > 0) {
+    
+    cat("✓ PRE-COMPUTED REDUCTIONS FOUND!\n\n")
+    cat("This means the authors already processed the data\n")
+    cat("You can use these or re-compute your own\n\n")
+    
+    for (red_name in names(extracted_data$reductions)) {
+      red_data <- extracted_data$reductions[[red_name]]
+      cat("Reduction:", red_name, "\n")
+      cat("  - Dimensions:", ncol(red_data), "\n")
+      cat("  - Cells:", nrow(red_data), "\n")
+      
+      if (ncol(red_data) <= 10) {
+        cat("  - Column names:\n")
+        print(colnames(red_data))
+      }
+      cat("\n")
+    }
+  } else {
+    cat("⚠ NO PRE-COMPUTED REDUCTIONS FOUND\n")
+    cat("You will need to run PCA/UMAP yourself\n\n")
+  }
+  
+  # -------------------------------------------------------------------------
+  # SECCIÓN 7: OBJETO SEURAT
+  # -------------------------------------------------------------------------
+  cat("═══════════════════════════════════════════════════════════════════\n")
+  cat("SECTION 7: SEURAT OBJECT SUMMARY\n")
+  cat("═══════════════════════════════════════════════════════════════════\n\n")
+  
+  cat("Project:", Project(seurat_obj), "\n")
+  cat("Total cells:", ncol(seurat_obj), "\n")
+  cat("Total genes:", nrow(seurat_obj), "\n\n")
+  
+  cat("Available assays:\n")
+  for (assay in Assays(seurat_obj)) {
+    cat("  -", assay, ":", nrow(seurat_obj[[assay]]), "features\n")
+  }
+  cat("\n")
+  
+  cat("Available reductions:\n")
+  if (length(Reductions(seurat_obj)) > 0) {
+    for (red in Reductions(seurat_obj)) {
+      cat("  -", red, "\n")
+    }
+  } else {
+    cat("  None\n")
+  }
+  cat("\n")
+  
+  cat("Metadata columns:", ncol(seurat_obj@meta.data), "\n")
+  cat("First 10 column names:\n")
+  print(head(colnames(seurat_obj@meta.data), 10))
+  cat("\n")
+  
+  # -------------------------------------------------------------------------
+  # SECCIÓN 8: BÚSQUEDA DE POBLACIONES DC
+  # -------------------------------------------------------------------------
+  cat("═══════════════════════════════════════════════════════════════════\n")
+  cat("SECTION 8: DENDRITIC CELL POPULATION DETECTION\n")
+  cat("═══════════════════════════════════════════════════════════════════\n\n")
+  
+  cat("Searching for DC-related keywords in cell type columns...\n\n")
+  
+  dc_keywords <- c("DC", "dendritic", "cDC1", "cDC2", "mregDC", "migratory",
+                  "CCR7", "XCR1", "SIRP")
+  
+  if (length(cell_type_cols) > 0) {
+    for (col in cell_type_cols) {
+      cell_types <- unique(cell_meta[[col]])
+      
+      dc_matches <- c()
+      for (keyword in dc_keywords) {
+        matches <- grep(keyword, cell_types, ignore.case = TRUE, value = TRUE)
+        dc_matches <- c(dc_matches, matches)
+      }
+      dc_matches <- unique(dc_matches)
+      
+      if (length(dc_matches) > 0) {
+        cat("Column:", col, "\n")
+        cat("DC-related cell types found:\n")
+        
+        for (dc_type in dc_matches) {
+          n_cells <- sum(cell_meta[[col]] == dc_type)
+          pct <- 100 * n_cells / nrow(cell_meta)
+          cat(sprintf("  • %s: %d cells (%.2f%%)\n", dc_type, n_cells, pct))
+        }
+        cat("\n")
+      }
+    }
+  } else {
+    cat("⚠ No cell type columns identified\n")
+    cat("Manual inspection of metadata required\n\n")
+  }
+  
+  # -------------------------------------------------------------------------
+  # SECCIÓN 9: RESUMEN Y RECOMENDACIONES
+  # -------------------------------------------------------------------------
+  cat("═══════════════════════════════════════════════════════════════════\n")
+  cat("SECTION 9: SUMMARY AND RECOMMENDATIONS\n")
+  cat("═══════════════════════════════════════════════════════════════════\n\n")
+  
+  cat("DATA COMPLETENESS:\n")
+  cat("  [", ifelse(!is.null(extracted_data$counts), "✓", "✗"), 
+      "] Raw counts\n")
+  cat("  [", ifelse(!is.null(extracted_data$normalized), "✓", "✗"), 
+      "] Normalized data\n")
+  cat("  [", ifelse(!is.null(extracted_data$adt_counts), "✓", "✗"), 
+      "] CITE-seq data\n")
+  cat("  [", ifelse(length(cell_type_cols) > 0, "✓", "✗"), 
+      "] Cell type annotations\n")
+  cat("  [", ifelse(length(sample_cols) > 0, "✓", "✗"), 
+      "] Sample information\n")
+  cat("  [", ifelse(length(extracted_data$reductions) > 0, "✓", "✗"), 
+      "] Pre-computed reductions\n\n")
+  
+  cat("NEXT STEPS:\n\n")
+  
+  if (length(cell_type_cols) > 0) {
+    cat("1. ✓ Cell types are annotated!\n")
+    cat("   → Identify DC populations\n")
+    cat("   → Subset Seurat object to DCs only\n\n")
+  } else {
+    cat("1. ⚠ No clear cell type annotations\n")
+    cat("   → Manual inspection required\n")
+    cat("   → May need to re-cluster and annotate\n\n")
+  }
+  
+  if (!is.null(extracted_data$normalized)) {
+    cat("2. ✓ Data is already normalized\n")
+    cat("   → Can proceed directly to analysis\n\n")
+  } else {
+    cat("2. ⚠ Data needs normalization\n")
+    cat("   → Run NormalizeData() or SCTransform()\n\n")
+  }
+  
+  if (!is.null(extracted_data$adt_counts)) {
+    cat("3. ✓ CITE-seq data available\n")
+    cat("   → Can validate DC subsets with protein markers\n")
+    cat("   → Check CD63 expression for mregDCs\n\n")
+  } else {
+    cat("3. ⚠ No CITE-seq data\n")
+    cat("   → RNA-only analysis\n\n")
+  }
+  
+  cat("4. PREPARE FOR NMF ANALYSIS:\n")
+  cat("   → Filter to DC populations only\n")
+  cat("   → Ensure data is normalized and scaled\n")
+  cat("   → Run NMF to extract gene programs\n")
+  cat("   → Compare with GSE253586 and GSE221513\n\n")
+  
+  cat("═══════════════════════════════════════════════════════════════════\n")
+  cat("END OF REPORT\n")
+  cat("═══════════════════════════════════════════════════════════════════\n")
+  
+  sink()
+  
+  cat("\n✓ Complete report saved to:", report_file, "\n")
+  
+  return(report_file)
+}
+
+# ============================================================================
+# GENERAR REPORTE
+# ============================================================================
+
+cat("Generating complete data report...\n")
+report_path <- generate_complete_report(extracted_data, seurat_obj, reportsPath)
+
+cat("\n✓ REPORT GENERATED SUCCESSFULLY!\n")
+cat("\nPlease open and read:", report_path, "\n")
+cat("\nThis file contains ALL information I need to help you with next steps.\n")
+
+```
+```{r}
+# ============================================================================
+# CREAR RESUMEN VISUAL ADICIONAL
+# ============================================================================
+
+library(ggplot2)
+
+# Create summary plots
+pdf(file.path(reportsPath, "data_summary_plots.pdf"), width = 12, height = 8)
+
+# Plot 1: QC metrics
+if (all(c("nCount_RNA", "nFeature_RNA") %in% colnames(seurat_obj@meta.data))) {
+  p1 <- ggplot(seurat_obj@meta.data, aes(x = nCount_RNA, y = nFeature_RNA)) +
+    geom_point(alpha = 0.3, size = 0.5) +
+    scale_x_log10() +
+    scale_y_log10() +
+    labs(title = "QC: UMIs vs Genes per Cell",
+         x = "Total UMIs (log scale)",
+         y = "Genes detected (log scale)") +
+    theme_minimal()
+  print(p1)
+}
+
+# Plot 2: Cell type distribution (if available)
+if (length(cell_type_cols) > 0) {
+  for (col in cell_type_cols[1:min(3, length(cell_type_cols))]) {
+    cell_counts <- table(seurat_obj@meta.data[[col]])
+    cell_counts_df <- data.frame(
+      CellType = names(cell_counts),
+      Count = as.numeric(cell_counts)
+    )
+    cell_counts_df <- cell_counts_df[order(-cell_counts_df$Count), ]
+    
+    # Take top 20 if too many
+    if (nrow(cell_counts_df) > 20) {
+      cell_counts_df <- head(cell_counts_df, 20)
+    }
+    
+    p2 <- ggplot(cell_counts_df, aes(x = reorder(CellType, Count), y = Count)) +
+      geom_bar(stat = "identity", fill = "steelblue") +
+      coord_flip() +
+      labs(title = paste("Cell Type Distribution:", col),
+           x = "Cell Type",
+           y = "Number of Cells") +
+      theme_minimal()
+    print(p2)
+  }
+}
+
+# Plot 3: Sample distribution (if available)
+if (length(sample_cols) > 0) {
+  for (col in sample_cols[1:min(2, length(sample_cols))]) {
+    sample_counts <- table(seurat_obj@meta.data[[col]])
+    sample_counts_df <- data.frame(
+      Sample = names(sample_counts),
+      Count = as.numeric(sample_counts)
+    )
+    
+    p3 <- ggplot(sample_counts_df, aes(x = reorder(Sample, Count), y = Count)) +
+      geom_bar(stat = "identity", fill = "coral") +
+      coord_flip() +
+      labs(title = paste("Sample Distribution:", col),
+           x = "Sample",
+           y = "Number of Cells") +
+      theme_minimal()
+    print(p3)
+  }
+}
+
+# Plot 4: ADT expression (if available)
+if (!is.null(extracted_data$adt_counts) && 
+    "ADT" %in% Assays(seurat_obj)) {
+  
+  # Get ADT data
+  DefaultAssay(seurat_obj) <- "ADT"
+  antibodies <- rownames(seurat_obj[["ADT"]])
+  
+  # Plot first 12 antibodies
+  plot_antibodies <- head(antibodies, 12)
+  
+  for (i in seq_along(plot_antibodies)) {
+    ab <- plot_antibodies[i]
+    
+    ab_data <- FetchData(seurat_obj, vars = ab)
+    
+    p4 <- ggplot(ab_data, aes(x = .data[[ab]])) +
+      geom_density(fill = "purple", alpha = 0.5) +
+      labs(title = paste("ADT Expression:", ab),
+           x = "Expression Level",
+           y = "Density") +
+      theme_minimal()
+    print(p4)
+  }
+}
+
+dev.off()
+
+cat("✓ Summary plots saved to: data_summary_plots.pdf\n")
+
+# ============================================================================
+# CREAR TABLA RESUMEN CSV
+# ============================================================================
+
+summary_table <- data.frame(
+  Metric = c(
+    "Total Cells",
+    "Total Genes",
+    "Has Normalized Data",
+    "Has CITE-seq",
+    "Number of Antibodies",
+    "Has Cell Types",
+    "Has Sample Info",
+    "Has Reductions",
+    "Median UMIs/cell",
+    "Median Genes/cell"
+  ),
+  Value = c(
+    ncol(extracted_data$counts),
+    nrow(extracted_data$counts),
+    !is.null(extracted_data$normalized),
+    !is.null(extracted_data$adt_counts),
+    ifelse(!is.null(extracted_data$adt_counts), 
+           nrow(extracted_data$adt_counts), 0),
+    length(cell_type_cols) > 0,
+    length(sample_cols) > 0,
+    length(extracted_data$reductions) > 0,
+    median(colSums(extracted_data$counts)),
+    median(colSums(extracted_data$counts > 0))
+  )
+)
+
+write.csv(summary_table, 
+          file.path(reportsPath, "data_summary_table.csv"),
+          row.names = FALSE)
+
+cat("✓ Summary table saved to: data_summary_table.csv\n")
+```
+
+
+
+```{r}
+dc_types <- c("cDC1", "cDC2", "CCR7+ DC", "pDC")
+
+dc_cells <- rownames(seurat_obj@meta.data)[seurat_obj$cell_type %in% dc_types]
+
+dc_seurat <- subset(seurat_obj, cells = dc_cells)
+
+```
+
+```{r, fig.height=20, fig.width=20}
+DimPlot(seurat_obj, group.by = "cell_type", label = TRUE, repel = TRUE)
+
+```
+
+```{r, fig.height=10, fig.width=10}
+DimPlot(dc_seurat, group.by = "cell_type", label = TRUE, repel = TRUE)
+
+```
+
+```{r}
+dc_types <- c("cDC1", "cDC2", "CCR7+ DC")
+
+dc_cells <- rownames(seurat_obj@meta.data)[seurat_obj$cell_type %in% dc_types]
+
+dc_seurat <- subset(seurat_obj, cells = dc_cells)
+
+```
+
+```{r, fig.height=8, fig.width=8}
+# Generar el UMAP
+p <- DimPlot(dc_seurat, group.by = "cell_type", label = TRUE, repel = TRUE)
+
+# Guardar como PNG con resolución de 300 dpi
+ggsave("UMAP_DC.png", plot = p, width = 8, height = 6, dpi = 300)
+
+```
+
+# Guardar objeto
+```{r}
+saveRDS (dc_seurat, file = paste0(objectsPath, "_dc_seurat_normalize.rds"))
+```
+
+# Cargar objeto
+```{r}
+# # Cargar datos extraídos
+extracted_data <- readRDS(file.path(objectsPath, "extracted_data.rds"))
+seurat_obj <- readRDS(file.path(objectsPath, "seurat_object.rds"))
+
+dc_seurat <- readRDS(file.path(objectsPath, "01_extract_GSE221593_dc_seurat.rds"))
+```
+
+
+
+
+```{r}
+grep("protein|adt|hto|XCR1|Cd", colnames(seurat_obj@meta.data), value = TRUE)
+
+head(seurat_obj@meta.data[, 1:30])
+
+
+adt_cols <- grep("^X[0-9]+\\.", colnames(seurat_obj@meta.data), value = TRUE)
+length(adt_cols)   # debería ser ~180-200 proteínas
+head(adt_cols)
+
+adt_matrix <- t(as.matrix(seurat_obj@meta.data[, adt_cols]))
+
+adt_assay <- CreateAssayObject(counts = adt_matrix)
+
+seurat_obj[["ADT"]] <- adt_assay
+
+seurat_obj <- NormalizeData(seurat_obj, assay = "ADT", normalization.method = "CLR")
+```
+
+```{r}
+rownames(seurat_obj[["ADT"]])
+
+FeaturePlot(seurat_obj, features = "X0568.anti.mouse.rat.XCR1.TCCATTACCCACGTT")
+
+```
+```{r}
+# -------------------------------------------------------------------
+# 1) Lista de marcadores proteicos de DC
+# -------------------------------------------------------------------
+dc_markers <- c(
+  "XCR1", "CLEC9A", "CD24", "CD8",          # cDC1
+  "CD11b", "SIRPA", "CD209a",               # cDC2
+  "CD274", "PDCD1LG2", "CD80", "CD86", "CSF1R"  # mregDC
+)
+
+# -------------------------------------------------------------------
+# 2) Buscar cómo se llaman esos marcadores en tu ADT
+# -------------------------------------------------------------------
+adt_features <- rownames(seurat_obj[["ADT"]])
+
+# buscar coincidencias ignorando mayúsc/minúsc
+matches <- sapply(dc_markers, function(m)
+  grep(m, adt_features, ignore.case = TRUE, value = TRUE)
+)
+
+print("Coincidencias encontradas en ADT:")
+print(matches)
+
+# aplanar la lista y borrar duplicados
+selected_features <- unique(unlist(matches))
+selected_features
+
+```
+```{r}
+grep("XCR1", rownames(seurat_obj[["ADT"]]), value = TRUE, ignore.case = TRUE)
+
+FeaturePlot(seurat_obj,
+            features = "X0568.anti.mouse.rat.XCR1.TCCATTACCCACGTT")
+
+```
+
+
+
+
+```{r}
+# 1. Extraer la matriz ADT original
+adt_mat <- GetAssayData(seurat_obj, assay = "ADT", slot = "counts")
+
+# 2. Crear los nuevos nombres limpios
+old_names <- rownames(adt_mat)
+
+clean_name <- function(x) {
+  x <- sub(".*\\.anti\\.mouse(\\.human)?\\.", "", x)  # quitar prefijo
+  x <- sub("\\.[A-Z]+$", "", x)                       # quitar última secuencia
+  x <- sub("\\.[A-Z]{10,}.*", "", x)                  # quitar secuencias largas
+  return(x)
+}
+
+new_names <- sapply(old_names, clean_name)
+
+# 3. Asignar nuevos nombres
+rownames(adt_mat) <- new_names
+
+# 4. Crear nuevo assay ADT
+new_adt_assay <- CreateAssayObject(counts = adt_mat)
+
+# 5. Insertarlo en el objeto Seurat
+seurat_obj[["ADT"]] <- new_adt_assay
+
+# 6. Asegurar que se use como assay correcto
+DefaultAssay(seurat_obj) <- "ADT"
+
+```
+```{r}
+features_adt <- c(
+  "rat.XCR1",
+  "CD370..CLEC9A.DNGR1.",
+  "CD24",
+  "CD80",
+  "CD8a",
+  "CD86",
+  "CD85k..gp49.Receptor.",
+  "CD83",
+  "CD8b..Ly.3.",
+  "human.CD11b",
+  "CD274..B7.H1.PD.L1."
+)
+
+p <- FeaturePlot(
+  seurat_obj,
+  features = features_adt,
+  ncol = 4
+)
+
+ggsave("all_protein.png", plot = p, width = 8, height = 6, dpi = 300)
+
+```
+# Re-procesamiento (solo DCs)
+```{r}
+seurat_obj_DCs <- dc_seurat
+```
+```{r}
+library(Seurat)
+library(dplyr)
+
+# ==============================================================================
+# PASO 1: EXTRAER MATRIZ DE PROTEÍNAS DESDE LA REDUCCIÓN DIMENSIONAL
+# ==============================================================================
+
+cat("Extrayendo datos de proteínas desde dc_seurat@reductions$protein...\n")
+
+# Extraer la matriz de proteínas (células × proteínas)
+protein_matrix <- dc_seurat@reductions$protein@cell.embeddings
+
+# Verificar dimensiones
+cat("Dimensiones originales (células × proteínas):", dim(protein_matrix), "\n")
+# Esperado: [1] 7178  197
+
+# IMPORTANTE: Seurat requiere que ADT sea (proteínas × células)
+# Por lo tanto, TRANSPONER la matriz
+protein_matrix_t <- t(protein_matrix)
+
+cat("Dimensiones después de transponer (proteínas × células):", dim(protein_matrix_t), "\n")
+# Esperado: [1]  197 7178
+
+# ==============================================================================
+# PASO 2: OBTENER NOMBRES REALES DE LAS PROTEÍNAS DESDE METADATA
+# ==============================================================================
+
+cat("\nObteniendo nombres reales de proteínas desde metadata...\n")
+
+# Identificar columnas de proteínas en metadata (las que empiezan con X0, X1)
+protein_cols_meta <- grep("^X0|^X1", colnames(dc_seurat@meta.data), value = TRUE)
+
+cat("Número de columnas de proteínas en metadata:", length(protein_cols_meta), "\n")
+cat("Primeras 5 proteínas en metadata:\n")
+print(head(protein_cols_meta, 5))
+
+# Limpiar nombres de proteínas (quitar prefijos numéricos)
+protein_names_clean <- gsub("^X[0-9]+\\.", "", protein_cols_meta)
+
+cat("\nPrimeros 5 nombres limpiados:\n")
+print(head(protein_names_clean, 5))
+
+# ==============================================================================
+# PASO 3: ASIGNAR NOMBRES A LAS FILAS DE LA MATRIZ TRANSPUESTA
+# ==============================================================================
+
+# Verificar que el número de proteínas coincida
+if (nrow(protein_matrix_t) == length(protein_names_clean)) {
+  rownames(protein_matrix_t) <- protein_names_clean
+  cat("\n✓ Nombres de proteínas asignados correctamente\n")
+} else {
+  cat("\n⚠ ADVERTENCIA: Número de proteínas no coincide!\n")
+  cat("  Filas en matriz:", nrow(protein_matrix_t), "\n")
+  cat("  Columnas en metadata:", length(protein_names_clean), "\n")
+  
+  # Usar nombres genéricos si no coinciden
+  rownames(protein_matrix_t) <- paste0("Protein_", 1:nrow(protein_matrix_t))
+}
+
+# ==============================================================================
+# PASO 4: CREAR EL ASSAY ADT
+# ==============================================================================
+
+cat("\nCreando assay ADT...\n")
+
+# Crear el assay ADT usando las counts (datos raw)
+dc_seurat[["ADT"]] <- CreateAssayObject(counts = protein_matrix_t)
+
+cat("✓ Assay ADT creado exitosamente\n")
+
+# ==============================================================================
+# PASO 5: NORMALIZAR DATOS ADT (CLR)
+# ==============================================================================
+
+cat("\nNormalizando datos ADT con método CLR...\n")
+
+DefaultAssay(dc_seurat) <- "ADT"
+
+dc_seurat <- NormalizeData(
+  dc_seurat,
+  assay = "ADT",
+  normalization.method = "CLR",
+  margin = 2  # Normalizar por células
+)
+
+cat("✓ Normalización CLR completada\n")
+
+# ==============================================================================
+# PASO 6: ESCALAR DATOS ADT (PARA VISUALIZACIONES)
+# ==============================================================================
+
+cat("\nEscalando datos ADT...\n")
+
+dc_seurat <- ScaleData(
+  dc_seurat,
+  assay = "ADT",
+  features = rownames(dc_seurat[["ADT"]])
+)
+
+cat("✓ Datos ADT escalados\n")
+
+# ==============================================================================
+# PASO 7: VOLVER A RNA COMO ASSAY POR DEFECTO
+# ==============================================================================
+
+DefaultAssay(dc_seurat) <- "RNA"
+
+# ==============================================================================
+# PASO 8: OPCIONAL - ELIMINAR COLUMNAS DE PROTEÍNAS DE METADATA
+# ==============================================================================
+
+cat("\n¿Deseas eliminar las columnas de proteínas duplicadas en metadata? (OPCIONAL)\n")
+cat("Esto liberará memoria pero no es estrictamente necesario.\n")
+
+# DESCOMENTA LAS SIGUIENTES LÍNEAS SI QUIERES ELIMINARLAS:
+dc_seurat@meta.data <- dc_seurat@meta.data[, !colnames(dc_seurat@meta.data) %in% protein_cols_meta]
+cat("✓ Columnas de proteínas eliminadas de metadata\n")
+
+# ==============================================================================
+# PASO 9: VERIFICACIÓN FINAL
+# ==============================================================================
+
+cat("\n" , rep("=", 80), "\n", sep = "")
+cat("VERIFICACIÓN FINAL DEL OBJETO\n")
+cat(rep("=", 80), "\n\n", sep = "")
+
+cat("Assays disponibles:\n")
+print(Assays(dc_seurat))
+
+cat("\nDimensiones RNA:\n")
+print(dim(dc_seurat[["RNA"]]))
+
+cat("\nDimensiones ADT:\n")
+print(dim(dc_seurat[["ADT"]]))
+
+cat("\nPrimeras 10 proteínas en ADT:\n")
+print(head(rownames(dc_seurat[["ADT"]]), 10))
+
+cat("\nÚltimas 10 proteínas en ADT:\n")
+print(tail(rownames(dc_seurat[["ADT"]]), 10))
+
+cat("\nSlots disponibles en ADT:\n")
+cat("  - counts (raw):", !is.null(dc_seurat[["ADT"]]@counts), "\n")
+cat("  - data (normalized CLR):", ncol(dc_seurat[["ADT"]]@data) > 0, "\n")
+cat("  - scale.data (scaled):", ncol(dc_seurat[["ADT"]]@scale.data) > 0, "\n")
+
+cat("\nResumen del objeto final:\n")
+print(dc_seurat)
+
+cat("\n✓ PROCESO COMPLETADO EXITOSAMENTE\n")
+```
+```{r}
+# Visualizar expresión de proteínas específicas
+VlnPlot(dc_seurat, features = "anti.mouse.CD11c.GTTATGGACGCTTGC", assay = "ADT")
+
+# Heatmap de proteínas
+DoHeatmap(dc_seurat, features = rownames(dc_seurat[["ADT"]])[1:20], assay = "ADT")
+
+# Feature plot
+FeaturePlot(dc_seurat, features = c("anti.mouse.CD197..CCR7..TTATTAACAGCCCAC"), 
+            reduction = "x_umap", min.cutoff = "q10")
+```
+
+```{r}
+# cDC1 típicos
+cDC1_markers <- c(
+  "anti.mouse.XCR1.TCCATTACCCACGTT",
+  "anti.mouse.CD8a.TACCCGTAATAGCGT",
+  "anti.mouse.CD24.TATATCTTTGCCGCA"
+)
+
+# cDC2 típicos
+cDC2_markers <- c(
+  "anti.mouse.CD172a..SIRPα..GATTCCCTTGTAGCA",
+  "anti.mouse.CD11b.AGAGTCTCCCTTTAG",
+  "anti.mouse.CD4.AACAAGACCCTTGAG"
+)
+
+# mregDC típicos
+mregDC_markers <- c(
+  "anti.mouse.CD274..B7.H1.PD.L1..TCGATTCCACCAACT",
+  "anti.mouse.IL-12..some.sequence",   # remplaza por el nombre real
+  "anti.mouse.CD80.GACCCGGTGTCATTT"
+)
+
+```
+
+```{r}
+library(Seurat)
+
+# cDC1
+FeaturePlot(dc_seurat, features = cDC1_markers, cols = c("lightgrey", "blue"))
+
+# cDC2
+FeaturePlot(dc_seurat, features = cDC2_markers, cols = c("lightgrey", "red"))
+
+# mregDC
+FeaturePlot(dc_seurat, features = mregDC_markers, cols = c("lightgrey", "green"))
+
+```
+
+```{r}
+DefaultAssay(seurat_obj_DCs) <- "RNA"
+
+# Normalizar
+seurat_obj_DCs <- NormalizeData(seurat_obj_DCs, verbose = FALSE)
+seurat_obj_DCs <- FindVariableFeatures(seurat_obj_DCs, 
+                                      nfeatures = 2500,
+                                      verbose = FALSE)
+# Buscar genes mitocondriales (en ratón suelen empezar con "mt-")
+seurat_obj_DCs[["percent.mt"]] <- PercentageFeatureSet(seurat_obj_DCs, pattern = "^mt-")
+
+# Verificar que se agregó correctamente
+head(seurat_obj_DCs[[]])
+
+seurat_obj_DCs <- ScaleData(seurat_obj_DCs,
+                           vars.to.regress = "percent.mt",
+                           verbose = FALSE)
+
+# PCA con 25 componentes
+seurat_obj_DCs <- RunPCA(seurat_obj_DCs, 
+                        npcs = 25,
+                        verbose = FALSE,
+                        seed.use = 42)
+
+seurat_obj_DCs <- FindNeighbors(seurat_obj_DCs, dims = 1:20)
+seurat_obj_DCs <- FindClusters(seurat_obj_DCs, resolution = 0.8)
+
+# UMAP
+seurat_obj_DCs <- RunUMAP(seurat_obj_DCs,
+                         dims = 1:25,
+                         verbose = FALSE,
+                         seed.use = 42)
+```
+```{r}
+DimPlot(seurat_obj_DCs, reduction = "umap", group.by = "cell_type", label = TRUE) + 
+  ggtitle("UMAP – Clusters anotados")
+
+DimPlot(seurat_obj_DCs, reduction = "umap", group.by = "seurat_clusters", label = TRUE) + 
+  ggtitle("UMAP – Clusters del objeto filtrado")
+
+```
+
+```{r}
+library(ggplot2)
+
+p <- DimPlot(
+  seurat_obj_DCs,
+  reduction = "umap",
+  group.by = "cell_type",
+  label = TRUE,
+  label.size = 5
+) +
+  ggtitle("UMAP – Annotated Clusters") +
+  theme_classic(base_size = 14) +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold", size = 16),
+    axis.title = element_text(face = "bold"),
+    axis.text = element_text(color = "black"),
+    legend.title = element_text(face = "bold"),
+    legend.key = element_blank(),
+    legend.position = "right",
+    panel.border = element_rect(color = "black", fill = NA, size = 0.7)
+  )
+
+p
+
+```
+```{r}
+ggsave(file.path(reportsPath, "figures", "FINAL_UMAP_def_recomputado.png"),
+       plot = p, width = 8, height = 8, dpi = 300)
+```
+
+```{r}
+output_file <- file.path(objectsPath, "_DCs_FINAL_ANNOTATED.rds")
+saveRDS(seurat_obj_DCs, file = output_file)
+cat("Objeto guardado en:", output_file, "\n")
+cat("Tamaño archivo (MB):", round(file.size(output_file) / 1024^2, 2), "\n")
+```
+# Análisis de Marcadores Específicos
+
+# Cheackear marcadores
+
+
+```{r dc-markers, fig.width=14, fig.height=10}
+# Lista de marcadores adaptada a tu objeto Seurat (mouse)
+dc_markers <- c(
+  # Pan-DC
+  "ITGAX",   # CD11c
+  "H2-AA",   # MHC-II
+  "CD74",    # Invariant chain
+  
+  # cDC1
+  "XCR1",
+  "CLEC9A",
+  "CD8A",
+  
+  # cDC2
+  "SIRPA",
+  "ITGAM",   # CD11b
+  
+  # Maduración
+  "CCR7",
+  "FSCN1",
+  "CD83",
+  
+  # mregDC signature
+  "CD63",    # clave en mregDC
+  "CD274",   # PD-L1
+  "PDCD1LG2" # PD-L2
+  
+  # Monocitos / Macrófagos
+  ,"LYZ2", "S100A8", "S100A9", "VCAN",
+  "C1QA", "C1QB", "C1QC", "APOE", "MARCO", "MSR1", "MRC1"
+)
+
+# Filtrar solo los que están presentes en el objeto Seurat
+available_markers <- intersect(dc_markers, rownames(seurat_obj_DCs))
+cat("Marcadores DC disponibles:", length(available_markers), "\n")
+cat("Marcadores disponibles:", paste(available_markers, collapse=", "), "\n")
+
+# Si hay marcadores disponibles, generar el FeaturePlot
+if (length(available_markers) > 0) {
+  p_dc <- FeaturePlot(seurat_obj_DCs, features = available_markers, 
+                     ncol = 4, reduction = "x_umap", cols = c("lightgrey", "red"), pt.size = 0.8)
+  print(p_dc)
+  
+  # Guardar la figura
+  ggsave(file.path(reportsPath, "figures", "dc_monocyte_macrophage_markers_umap_def.png"),
+         plot = p_dc, width = 16, height = 14, dpi = 300)
+}
+
+```
+
+```{r check_markers, fig.width=16, fig.height=16}
+# Lista de marcadores a chequear (adaptados a tu dataset mouse / mayúsculas)
+markers_to_check <- list(
+  # DCs generales
+  pan_DC = c("ITGAX", "H2-AA", "FSCN1"),
+  # cDC1
+  cDC1 = c("XCR1", "CLEC9A", "CD8A"),
+  # cDC2
+  cDC2 = c("SIRPA", "ITGAM", "CLEC10A"),  # CLEC10A puede no estar
+  # CCR7+ DC (KEY!)
+  CCR7_DC = c("CCR7", "FSCN1", "CD83", "CD274"),
+  # Macrófagos
+  Macrophage = c("ADGRE1", "CD68", "MRC1", "C1QA"),
+  # Células T
+  T_cell = c("CD3E", "CD3D", "CD8A", "CD4")
+)
+
+# Aplanar la lista y eliminar duplicados
+all_features <- unique(unlist(markers_to_check))
+
+# Convertir a mayúsculas para coincidir con rownames
+all_features_upper <- toupper(all_features)
+
+# Verificar qué genes están presentes en el objeto
+available_features <- intersect(all_features_upper, rownames(seurat_obj_DCs))
+cat("Marcadores disponibles:", length(available_features), "/", length(all_features), "\n")
+cat("Marcadores encontrados:", paste(available_features, collapse=", "), "\n")
+
+# Normalizar RNA si aún no está normalizado
+DefaultAssay(seurat_obj_DCs) <- "RNA"
+if(!"data" %in% names(seurat_obj_DCs[["RNA"]])){
+  dc_seurat <- NormalizeData(seurat_obj_DCs, normalization.method = "LogNormalize", scale.factor = 10000)
+}
+
+# Generar FeaturePlot para los primeros 16 marcadores disponibles
+if(length(available_features) > 0){
+  p_rna <- FeaturePlot(seurat_obj_DCs, 
+                       features = head(available_features, 16),
+                       ncol = 4,
+                       reduction = "x_umap",  # tu UMAP calculado
+                       cols = c("lightgrey", "red"),
+                       pt.size = 0.8)
+  print(p_rna)
+  
+  # Guardar la figura
+  ggsave(file.path(reportsPath, "figures", "markers_RNA_umap.png"),
+         plot = p_rna, width = 16, height = 16, dpi = 300)
+}
+
+```
+
+
+```{r}
+# Cargar el archivo de anotación
+gene_annot <- readRDS("data/01.Preprocessing.without42.clean.genesAnnoDbi.rds")
+
+# Ver estructura
+str(gene_annot)
+head(gene_annot, 20)
+colnames(gene_annot)
+dim(gene_annot)
+```
+
+
+```{r}
+library(Seurat)
+library(dplyr)
+
+# ==============================================================================
+# PASO 1: CARGAR ANOTACIÓN DE GENES
+# ==============================================================================
+
+cat("Cargando anotación de genes...\n")
+gene_annot <- readRDS("data/01.Preprocessing.without42.clean.genesAnnoDbi.rds")
+
+cat("Estructura de la anotación:\n")
+str(gene_annot)
+cat("\nPrimeras filas:\n")
+print(head(gene_annot))
+
+# ==============================================================================
+# PASO 2: IDENTIFICAR COLUMNA CON NOMBRES DE GENES EN MINÚSCULAS
+# ==============================================================================
+
+# ⚠ AJUSTA ESTO SEGÚN TU ARCHIVO
+# Busca la columna que contiene los nombres de genes correctos (ej: "SYMBOL", "gene_name", "gene_symbol")
+# Asumiendo que se llama "SYMBOL" - CAMBIA SI ES DIFERENTE
+
+gene_col_name <- "SYMBOL"  # 👈 AJUSTA ESTO
+
+if (!gene_col_name %in% colnames(gene_annot)) {
+  cat("⚠ ADVERTENCIA: Columna", gene_col_name, "no encontrada.\n")
+  cat("Columnas disponibles:", paste(colnames(gene_annot), collapse = ", "), "\n")
+  stop("Por favor, ajusta 'gene_col_name' con el nombre correcto de la columna.")
+}
+
+# ==============================================================================
+# PASO 3: CREAR COLUMNA EN MAYÚSCULAS PARA MATCHING
+# ==============================================================================
+
+cat("\nCreando columna en mayúsculas para matching...\n")
+
+gene_annot$gene_upper <- toupper(gene_annot[[gene_col_name]])
+
+cat("Primeras conversiones:\n")
+print(head(gene_annot[, c(gene_col_name, "gene_upper")], 10))
+
+# ==============================================================================
+# PASO 4: OBTENER GENES ACTUALES DEL OBJETO SEURAT
+# ==============================================================================
+
+cat("\nObteniendo genes actuales del objeto Seurat...\n")
+
+current_genes <- rownames(dc_seurat[["RNA"]])
+cat("Número de genes en Seurat:", length(current_genes), "\n")
+cat("Primeros genes actuales (mayúsculas):\n")
+print(head(current_genes, 10))
+
+# ==============================================================================
+# PASO 5: CREAR TABLA DE CONVERSIÓN (MAYÚSCULAS → MINÚSCULAS)
+# ==============================================================================
+
+cat("\nCreando tabla de conversión...\n")
+
+# Eliminar duplicados en la anotación (mantener primera aparición)
+gene_annot_unique <- gene_annot %>%
+  group_by(gene_upper) %>%
+  slice(1) %>%
+  ungroup()
+
+cat("Genes únicos en anotación:", nrow(gene_annot_unique), "\n")
+
+# Crear tabla de conversión
+conversion_table <- data.frame(
+  gene_upper = gene_annot_unique$gene_upper,
+  gene_correct = gene_annot_unique[[gene_col_name]],
+  stringsAsFactors = FALSE
+)
+
+# ==============================================================================
+# PASO 6: MATCHEAR GENES DEL SEURAT CON LA ANOTACIÓN
+# ==============================================================================
+
+cat("\nMatcheando genes...\n")
+
+# Crear vector de nombres corregidos
+gene_mapping <- conversion_table$gene_correct[match(current_genes, conversion_table$gene_upper)]
+
+# Verificar matching
+n_matched <- sum(!is.na(gene_mapping))
+n_unmatched <- sum(is.na(gene_mapping))
+
+cat("Genes matcheados:", n_matched, "(", round(100*n_matched/length(current_genes), 2), "%)\n")
+cat("Genes NO matcheados:", n_unmatched, "(", round(100*n_unmatched/length(current_genes), 2), "%)\n")
+
+# ==============================================================================
+# PASO 7: MANEJAR GENES NO MATCHEADOS
+# ==============================================================================
+
+cat("\nManejando genes no matcheados...\n")
+
+# Para genes no matcheados, convertir a minúsculas (mejor que dejarlos en mayúsculas)
+genes_no_match <- is.na(gene_mapping)
+gene_mapping[genes_no_match] <- tolower(current_genes[genes_no_match])
+
+cat("Ejemplos de genes no matcheados (convertidos a minúsculas):\n")
+if (sum(genes_no_match) > 0) {
+  unmatched_examples <- data.frame(
+    Original = current_genes[genes_no_match][1:min(10, sum(genes_no_match))],
+    Converted = gene_mapping[genes_no_match][1:min(10, sum(genes_no_match))]
+  )
+  print(unmatched_examples)
+}
+
+# ==============================================================================
+# PASO 8: VERIFICAR DUPLICADOS
+# ==============================================================================
+
+cat("\nVerificando duplicados en nombres corregidos...\n")
+
+duplicated_genes <- gene_mapping[duplicated(gene_mapping)]
+
+if (length(duplicated_genes) > 0) {
+  cat("⚠ ADVERTENCIA:", length(duplicated_genes), "genes duplicados encontrados\n")
+  cat("Primeros duplicados:\n")
+  print(head(unique(duplicated_genes), 10))
+  
+  # Resolver duplicados añadiendo sufijos
+  gene_mapping <- make.unique(gene_mapping, sep = "_")
+  cat("✓ Duplicados resueltos añadiendo sufijos (_1, _2, etc.)\n")
+} else {
+  cat("✓ No hay duplicados\n")
+}
+
+# ==============================================================================
+# PASO 9: REEMPLAZAR NOMBRES DE GENES EN EL OBJETO SEURAT
+# ==============================================================================
+
+cat("\nReemplazando nombres de genes en el objeto Seurat...\n")
+
+# Guardar copia de seguridad (opcional)
+# dc_seurat_backup <- dc_seurat
+
+# Obtener el assay RNA
+rna_assay <- dc_seurat[["RNA"]]
+
+# Cambiar nombres en todas las capas/slots
+if ("counts" %in% Layers(rna_assay)) {
+  counts_data <- LayerData(rna_assay, layer = "counts")
+  rownames(counts_data) <- gene_mapping
+  dc_seurat[["RNA"]] <- SetAssayData(rna_assay, layer = "counts", new.data = counts_data)
+}
+
+if ("data" %in% Layers(rna_assay) && ncol(LayerData(rna_assay, layer = "data")) > 0) {
+  data_layer <- LayerData(rna_assay, layer = "data")
+  rownames(data_layer) <- gene_mapping
+  dc_seurat[["RNA"]] <- SetAssayData(rna_assay, layer = "data", new.data = data_layer)
+}
+
+if ("scale.data" %in% slotNames(rna_assay) && ncol(rna_assay@scale.data) > 0) {
+  rownames(dc_seurat[["RNA"]]@scale.data) <- gene_mapping
+}
+
+cat("✓ Nombres de genes actualizados en RNA assay\n")
+
+# ==============================================================================
+# PASO 10: VERIFICACIÓN FINAL
+# ==============================================================================
+
+cat("\n", rep("=", 80), "\n", sep = "")
+cat("VERIFICACIÓN FINAL\n")
+cat(rep("=", 80), "\n\n", sep = "")
+
+cat("Genes ANTES (primeros 10):\n")
+print(head(current_genes, 10))
+
+cat("\nGenes DESPUÉS (primeros 10):\n")
+print(head(rownames(dc_seurat[["RNA"]]), 10))
+
+cat("\nEjemplos de conversión:\n")
+comparison <- data.frame(
+  Antes = current_genes[1:20],
+  Despues = gene_mapping[1:20]
+)
+print(comparison)
+
+cat("\nEstadísticas finales:\n")
+cat("  Total de genes:", length(gene_mapping), "\n")
+cat("  Genes matcheados con anotación:", n_matched, "\n")
+cat("  Genes convertidos a minúsculas:", n_unmatched, "\n")
+
+cat("\n✓ PROCESO COMPLETADO\n")
+cat("Los nombres de genes ahora están en formato de ratón (minúsculas)\n")
+
+# ==============================================================================
+# PASO 11: GUARDAR OBJETO ACTUALIZADO (OPCIONAL)
+# ==============================================================================
+
+# saveRDS(dc_seurat, "dc_seurat_genes_corregidos.rds")
+# cat("\n✓ Objeto guardado en: dc_seurat_genes_corregidos.rds\n")
+```
+
+```{r}
+library(Seurat)
+library(dplyr)
+
+# ==============================================================================
+# VERIFICACIÓN INICIAL
+# ==============================================================================
+
+cat("Genes ANTES de la corrección (primeros 20):\n")
+print(head(rownames(dc_seurat[["RNA"]]), 20))
+
+# ==============================================================================
+# PASO 1: CARGAR ANOTACIÓN Y CREAR TABLA DE CONVERSIÓN
+# ==============================================================================
+
+cat("\nCargando anotación de genes...\n")
+gene_annot <- readRDS("data/01.Preprocessing.without42.clean.genesAnnoDbi.rds")
+
+# Crear columna en mayúsculas para matching
+gene_annot$gene_upper <- toupper(gene_annot$SYMBOL)
+
+# Eliminar duplicados
+gene_annot_unique <- gene_annot %>%
+  group_by(gene_upper) %>%
+  slice(1) %>%
+  ungroup()
+
+# Tabla de conversión
+conversion_table <- data.frame(
+  gene_upper = gene_annot_unique$gene_upper,
+  gene_correct = gene_annot_unique$SYMBOL,
+  stringsAsFactors = FALSE
+)
+
+cat("Genes únicos en anotación:", nrow(gene_annot_unique), "\n")
+
+# ==============================================================================
+# PASO 2: OBTENER GENES ACTUALES Y HACER MATCHING
+# ==============================================================================
+
+current_genes <- rownames(dc_seurat[["RNA"]])
+cat("Número de genes en Seurat:", length(current_genes), "\n")
+
+# Matchear
+gene_mapping <- conversion_table$gene_correct[match(current_genes, conversion_table$gene_upper)]
+
+# Manejar no matcheados (convertir a minúsculas)
+genes_no_match <- is.na(gene_mapping)
+gene_mapping[genes_no_match] <- tolower(current_genes[genes_no_match])
+
+# Estadísticas
+n_matched <- sum(!is.na(gene_mapping))
+n_unmatched <- sum(genes_no_match)
+
+cat("\nGenes matcheados:", n_matched, "(", round(100*n_matched/length(current_genes), 2), "%)\n")
+cat("Genes NO matcheados (convertidos a minúsculas):", n_unmatched, "\n")
+
+# Verificar duplicados
+if (any(duplicated(gene_mapping))) {
+  cat("⚠ Resolviendo duplicados...\n")
+  gene_mapping <- make.unique(gene_mapping, sep = "_")
+}
+
+# ==============================================================================
+# PASO 3: ACTUALIZAR NOMBRES EN EL OBJETO SEURAT (MÉTODO CORRECTO)
+# ==============================================================================
+
+cat("\n⚙ Actualizando nombres de genes en el objeto Seurat...\n")
+
+# Obtener todas las capas disponibles
+layers_available <- Layers(dc_seurat[["RNA"]])
+cat("Layers detectados:", paste(layers_available, collapse = ", "), "\n")
+
+# Método 1: Actualizar directamente en cada layer
+for (layer_name in layers_available) {
+  cat("  Actualizando layer:", layer_name, "...\n")
+  
+  # Extraer matriz
+  layer_data <- LayerData(dc_seurat[["RNA"]], layer = layer_name)
+  
+  # Cambiar nombres de filas
+  rownames(layer_data) <- gene_mapping
+  
+  # Volver a asignar
+  dc_seurat[["RNA"]]@layers[[layer_name]] <- layer_data
+}
+
+# Método 2: Actualizar scale.data si existe
+if (!is.null(dc_seurat[["RNA"]]@scale.data) && nrow(dc_seurat[["RNA"]]@scale.data) > 0) {
+  cat("  Actualizando scale.data...\n")
+  rownames(dc_seurat[["RNA"]]@scale.data) <- gene_mapping
+}
+
+# Método 3: Actualizar features (critical)
+if (length(dc_seurat[["RNA"]]@features) > 0) {
+  cat("  Actualizando slot features...\n")
+  dc_seurat[["RNA"]]@features <- gene_mapping
+}
+
+# Método 4: Actualizar meta.features si existe
+if (nrow(dc_seurat[["RNA"]]@meta.features) > 0) {
+  cat("  Actualizando meta.features...\n")
+  rownames(dc_seurat[["RNA"]]@meta.features) <- gene_mapping
+}
+
+cat("✓ Nombres actualizados en RNA assay\n")
+
+# ==============================================================================
+# PASO 4: VERIFICACIÓN FINAL EXHAUSTIVA
+# ==============================================================================
+
+cat("\n", rep("=", 80), "\n", sep = "")
+cat("VERIFICACIÓN FINAL\n")
+cat(rep("=", 80), "\n\n", sep = "")
+
+# Verificar en todas partes
+cat("1. rownames(dc_seurat[['RNA']]):\n")
+print(head(rownames(dc_seurat[["RNA"]]), 20))
+
+cat("\n2. Nombres en layer 'counts':\n")
+print(head(rownames(LayerData(dc_seurat[["RNA"]], layer = "counts")), 20))
+
+if ("data" %in% Layers(dc_seurat[["RNA"]])) {
+  cat("\n3. Nombres en layer 'data':\n")
+  print(head(rownames(LayerData(dc_seurat[["RNA"]], layer = "data")), 20))
+}
+
+cat("\n4. Slot features:\n")
+print(head(dc_seurat[["RNA"]]@features, 20))
+
+cat("\n📊 ESTADÍSTICAS FINALES:\n")
+cat("  Total de genes:", length(gene_mapping), "\n")
+cat("  Genes matcheados con anotación:", n_matched, "\n")
+cat("  Genes convertidos a minúsculas:", n_unmatched, "\n")
+
+# Mostrar ejemplos de conversión
+cat("\n📋 EJEMPLOS DE CONVERSIÓN:\n")
+comparison <- data.frame(
+  Antes = current_genes[1:30],
+  Despues = gene_mapping[1:30]
+)
+print(comparison)
+
+# Verificar que efectivamente están en minúsculas/formato correcto
+cat("\n✓ Verificación: ¿Hay genes en formato correcto de ratón?\n")
+genes_final <- rownames(dc_seurat[["RNA"]])
+genes_con_minusculas <- sum(grepl("[a-z]", genes_final))
+cat("  Genes con letras minúsculas:", genes_con_minusculas, "/", length(genes_final), "\n")
+
+cat("\n✅ PROCESO COMPLETADO\n")
+cat("Los nombres de genes ahora están en formato correcto de ratón\n")
+
+# ==============================================================================
+# PASO 5: GUARDAR OBJETO
+# ==============================================================================
+
+# Descomentar para guardar
+# saveRDS(dc_seurat, "dc_seurat_genes_corregidos.rds")
+# cat("\n💾 Objeto guardado en: dc_seurat_genes_corregidos.rds\n")
+```
+
+```{r}
+```
+
+
+## Cargar objeto
+
+```{r}
+# # Cargar datos extraídos
+dc_seurat <- readRDS(file.path("dc_seurat_genes_corregidos.rds"))
+```
+
+
+
+
+```{r}
+genes_seurat <- rownames(dc_seurat)
+
+# símbolo en minúscula
+mapa <- setNames(tolower(gene_annot$SYMBOL), gene_annot$gene_upper)
+
+genes_mapeados <- mapa[genes_seurat]
+
+genes_final <- ifelse(is.na(genes_mapeados),
+                      tolower(genes_seurat),   
+                      genes_mapeados)          
+
+
+rownames(dc_seurat) <- genes_final
+
+genes_perdidos <- sum(is.na(genes_mapeados))
+genes_perdidos
+
+```
+
+```{r}
+saveRDS(dc_seurat, "dc_seurat_genes_corregidos.rds")
+# cat("\n💾 Objeto guardado en: dc_seurat_genes_corregidos.rds\n")
+
+DimPlot(dc_seurat, group.by ="cell_type")
+```
+```{r}
+# 1. Obtener rownames originales y pasarlos a mayúsculas
+rn <- rownames(dc_seurat[["RNA"]])
+rn_upper <- toupper(rn)
+
+# 2. Reemplazar los rownames por su versión en mayúsculas temporalmente
+rownames(dc_seurat[["RNA"]]) <- rn_upper
+
+# 3. Hacer match con gene_annot$gene_upper
+idx <- match(rn_upper, gene_annot$gene_upper)
+
+# 4. Crear nuevos nombres usando SYMBOL
+new_names <- gene_annot$SYMBOL[idx]
+
+# Si hay genes sin match, mantén el nombre original o asigna NA
+new_names[is.na(new_names)] <- rn_upper[is.na(new_names)]
+
+
+# 4. Identificar genes sin match
+genes_sin_match <- rn_upper[is.na(idx)]
+# 
+# # 5. Mostrar genes sin match
+# cat("Genes sin match:\n")
+# print(length(genes_sin_match))
+# 
+# # 6. Eliminar los genes sin match del assay RNA
+# genes_con_match <- rn_upper[!is.na(idx)]
+# dc_seurat[["RNA"]] <- dc_seurat[["RNA"]][genes_con_match, ]
+# 
+# # 7. Rehacer idx solo con los que tienen match
+# idx2 <- match(rownames(dc_seurat[["RNA"]]), gene_annot$gene_upper)
+# 
+# # 8. Crear nuevos nombres (SYMBOL)
+# new_names <- gene_annot$SYMBOL[idx2]
+# 
+# # 9. Asignar nombres SYMBOL al objeto Seurat (ya sin genes sin match)
+# rownames(dc_seurat[["RNA"]]) <- new_names
+
+
+# 5. Asignar los nuevos rownames al assay RNA del objeto Seurat
+rownames(dc_seurat[["RNA"]]) <- new_names
+
+
+head(rownames(dc_seurat[["RNA"]]))
+
+```
+
+```{r}
+saveRDS(dc_seurat, "dc_seurat_genes_corregidos.rds")
+
+# Guardar en un archivo RData
+save(genes_sin_match, file = "genes_sin_match.RData")
+
+# Guardar en formato texto (CSV)
+write.csv(genes_sin_match, file = "genes_sin_match.csv", row.names = FALSE)
+
+# # Para volver a cargarlo en otra sesión
+# load("genes_sin_match.RData")
+
+
+```
+

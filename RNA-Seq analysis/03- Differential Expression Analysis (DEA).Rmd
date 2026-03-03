@@ -1,0 +1,215 @@
+---
+title: "03-Differential Expression Analysis (DEA)"
+author: "Tania Gonzalo Santana"
+date: "2025-08-31"
+output: html_document
+---
+
+# Importar datos
+
+ - lcpmTMM_biomart: Matriz de counts normalizados
+ - sampleMetadata
+ - limma_results.txt: Resultados DE de limma
+ - edegR_results
+
+# Cargar resultados de edgeR
+
+### cDC1
+```{r}
+# Tabla de resultados
+results_miR503b.cDC1.edgeR
+results_miR100.cDC1.edgeR 
+results_miR184.cDC1.edgeR 
+results_miR187.cDC1.edgeR 
+
+# SampleMetadata
+samplesMetadata.cDC1s
+```
+
+#### Volcano plot
+
+```{r, fig.width=10, fig.height=4}
+## miR-503b
+DEGs.filt1.miR503b.cDC1.edgeR <- subset(results_miR503b.cDC1.edgeR, FDR < 0.05 & abs(logFC) > 1)
+
+volcano_miR503b.cDC1 <- ggplot(results_miR503b.cDC1.edgeR, aes(x = logFC, y = -log10(FDR))) +
+  geom_point(aes(color = ifelse(FDR < 0.05 & abs(logFC) > 1, "sig", "ns")),
+             alpha = 0.6) +
+  scale_color_manual(values = c("gray", "red")) +
+  geom_hline(yintercept = -log10(0.05), linetype = "dashed") +
+  geom_vline(xintercept = c(-1, 1), linetype = "dashed") +
+  labs(title = "cDC1: EV vs miR-503b (batch edgeR)",
+       x = "log2 Fold Change",
+       y = "-log10(FDR)") +
+  theme_classic()
+
+volcano_miR503b.cDC1
+
+
+## miR-100
+DEGs.filt1.miR100.cDC1.edgeR <- subset(results_miR100.cDC1.edgeR, FDR < 0.05 & abs(logFC) > 1)
+
+volcano_miR100.cDC1 <- ggplot(results_miR100.cDC1.edgeR, aes(x = logFC, y = -log10(FDR))) +
+  geom_point(aes(color = ifelse(FDR < 0.05 & abs(logFC) > 1, "sig", "ns")),
+             alpha = 0.6) +
+  scale_color_manual(values = c("gray", "red")) +
+  geom_hline(yintercept = -log10(0.05), linetype = "dashed") +
+  geom_vline(xintercept = c(-1, 1), linetype = "dashed") +
+  labs(title = "cDC1: EV vs miR-100 (batch edgeR)",
+       x = "log2 Fold Change",
+       y = "-log10(FDR)") +
+  theme_classic()
+
+volcano_miR100.cDC1
+
+
+## miR-184
+DEGs.filt1.miR184.cDC1.edgeR <- subset(results_miR184.cDC1.edgeR, FDR < 0.05 & abs(logFC) > 1)
+
+volcano_miR184.cDC1 <- ggplot(results_miR184.cDC1.edgeR, aes(x = logFC, y = -log10(FDR))) +
+  geom_point(aes(color = ifelse(FDR < 0.05 & abs(logFC) > 1, "sig", "ns")),
+             alpha = 0.6) +
+  scale_color_manual(values = c("gray", "red")) +
+  geom_hline(yintercept = -log10(0.05), linetype = "dashed") +
+  geom_vline(xintercept = c(-1, 1), linetype = "dashed") +
+  labs(title = "cDC1: EV vs miR-184 (batch edgeR)",
+       x = "log2 Fold Change",
+       y = "-log10(FDR)") +
+  theme_classic()
+
+volcano_miR184.cDC1
+
+
+## miR-187
+DEGs.filt1.miR187.cDC1.edgeR <- subset(results_miR187.cDC1.edgeR, FDR < 0.05 & abs(logFC) > 1)
+
+volcano_miR187.cDC1 <- ggplot(results_miR187.cDC1.edgeR, aes(x = logFC, y = -log10(FDR))) +
+  geom_point(aes(color = ifelse(FDR < 0.05 & abs(logFC) > 1, "sig", "ns")),
+             alpha = 0.6) +
+  scale_color_manual(values = c("gray", "red")) +
+  geom_hline(yintercept = -log10(0.05), linetype = "dashed") +
+  geom_vline(xintercept = c(-1, 1), linetype = "dashed") +
+  labs(title = "cDC1: EV vs miR-187 (batch edgeR)",
+       x = "log2 Fold Change",
+       y = "-log10(FDR)") +
+  theme_classic()
+
+volcano_miR187.cDC1
+
+```
+
+```{r}
+## miR-503b
+results_miR503b.cDC1.edgeR$Gene <- rownames(results_miR503b.cDC1.edgeR)
+
+volcano_miR503b.cDC1 <- ggplot(results_miR503b.cDC1.edgeR, aes(x = logFC, y = -log10(FDR))) +
+  geom_point(aes(color = ifelse(FDR < 0.05 & abs(logFC) > 2, "sig", "ns")),
+             alpha = 0.6, size = 2) +
+  scale_color_manual(values = c("gray", "red"),
+                     labels = c("ns" = "No Significant", "sig" = "Significant"),
+                     name = NULL) +
+  geom_hline(yintercept = -log10(0.05), linetype = "dashed", color = "darkgray") +
+  geom_vline(xintercept = c(-2, 2), linetype = "dashed", color = "darkgray") +
+  ggrepel::geom_text_repel(
+    data = subset(results_miR503b.cDC1.edgeR, FDR < 0.05 & abs(logFC) > 2),
+    aes(label = Gene),
+    size = 3,
+    max.overlaps = 20,
+    box.padding = 0.5,
+    color = "black"
+  ) +
+  labs(title = "cDC1: EV vs miR-503b (batch edgeR)",
+       x = "log2 Fold Change",
+       y = "-log10(FDR)") +
+  theme_classic() +
+  theme(legend.position = "top")
+
+volcano_miR503b.cDC1
+
+
+## miR-100
+results_miR100.cDC1.edgeR$Gene <- rownames(results_miR100.cDC1.edgeR)
+
+volcano_miR100.cDC1 <- ggplot(results_miR100.cDC1.edgeR, aes(x = logFC, y = -log10(FDR))) +
+  geom_point(aes(color = ifelse(FDR < 0.05 & abs(logFC) > 2, "sig", "ns")), 
+             alpha = 0.6, size = 2) +
+  scale_color_manual(values = c("gray", "red"),
+                     labels = c("ns" = "No Significant", "sig" = "Significant"),
+                     name = NULL) +
+  geom_hline(yintercept = -log10(0.05), linetype = "dashed", color = "darkgray") +
+  geom_vline(xintercept = c(-2, 2), linetype = "dashed", color = "darkgray") +
+  ggrepel::geom_text_repel(
+    data = subset(results_miR100.cDC1.edgeR, FDR < 0.05 & abs(logFC) > 2),
+    aes(label = Gene),
+    size = 3,
+    max.overlaps = 20,
+    box.padding = 0.5,
+    color = "black"
+  ) +
+  labs(title = "cDC1: EV vs miR-100 (batch edgeR)",
+       x = "log2 Fold Change",
+       y = "-log10(FDR)") +
+  theme_classic() +
+  theme(legend.position = "top")
+
+volcano_miR100.cDC1
+
+
+## miR-184
+results_miR184.cDC1.edgeR$Gene <- rownames(results_miR184.cDC1.edgeR)
+
+volcano_miR184.cDC1 <- ggplot(results_miR184.cDC1.edgeR, aes(x = logFC, y = -log10(FDR))) +
+  geom_point(aes(color = ifelse(FDR < 0.05 & abs(logFC) > 2, "sig", "ns")), 
+             alpha = 0.6, size = 2) +
+  scale_color_manual(values = c("gray", "red"),
+                     labels = c("ns" = "No Significant", "sig" = "Significant"),
+                     name = NULL) +
+  geom_hline(yintercept = -log10(0.05), linetype = "dashed", color = "darkgray") +
+  geom_vline(xintercept = c(-2, 2), linetype = "dashed", color = "darkgray") +
+  ggrepel::geom_text_repel(
+    data = subset(results_miR184.cDC1.edgeR, FDR < 0.05 & abs(logFC) > 2),
+    aes(label = Gene),
+    size = 3,
+    max.overlaps = 20,
+    box.padding = 0.5,
+    color = "black"
+  ) +
+  labs(title = "cDC1: EV vs miR-184 (batch edgeR)",
+       x = "log2 Fold Change",
+       y = "-log10(FDR)") +
+  theme_classic() +
+  theme(legend.position = "top")
+
+volcano_miR184.cDC1
+
+
+## miR-187
+results_miR187.cDC1.edgeR$Gene <- rownames(results_miR187.cDC1.edgeR)
+
+volcano_miR187.cDC1 <- ggplot(results_miR187.cDC1.edgeR, aes(x = logFC, y = -log10(FDR))) +
+  geom_point(aes(color = ifelse(FDR < 0.05 & abs(logFC) > 2, "sig", "ns")), 
+             alpha = 0.6, size = 2) +
+  scale_color_manual(values = c("gray", "red"),
+                     labels = c("ns" = "No Significant", "sig" = "Significant"),
+                     name = NULL) +
+  geom_hline(yintercept = -log10(0.05), linetype = "dashed", color = "darkgray") +
+  geom_vline(xintercept = c(-2, 2), linetype = "dashed", color = "darkgray") +
+  ggrepel::geom_text_repel(
+    data = subset(results_miR187.cDC1.edgeR, FDR < 0.05 & abs(logFC) > 2),
+    aes(label = Gene),
+    size = 3,
+    max.overlaps = 20,
+    box.padding = 0.5,
+    color = "black"
+  ) +
+  labs(title = "cDC1: EV vs miR-187 (batch edgeR)",
+       x = "log2 Fold Change",
+       y = "-log10(FDR)") +
+  theme_classic() +
+  theme(legend.position = "top")
+
+volcano_miR187.cDC1
+
+```
+
+

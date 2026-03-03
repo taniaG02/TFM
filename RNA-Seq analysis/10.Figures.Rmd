@@ -1,0 +1,982 @@
+---
+title: "10.Figures"
+author: "Tania Gonzalo Santana"
+date: "2025-10-26"
+output: html_document
+---
+# Librerías
+```{r}
+
+
+```
+
+# Definición de paths
+```{r setup, include=FALSE}
+## paths
+projectPath <- here::here()
+dataPath <- here::here("data")
+metadataPath <- here::here("metadata")
+sourceCode <- here::here("src")
+objectsPath <- here::here("objects/10.Figures")
+reportsPath <- here::here("reports/10.Figures")
+prefix <- "10.Figures"
+prefix.prev <- "01.4.removeBathEffect"
+objectsPath.prev <- here::here("objects", "01.4.removeBathEffect")
+prefix.prev1 <- "01.Preprocessing.without42.clean"
+objectsPath.prev1 <- here::here("objects", "01.1.Preprocessing.without42.clean")
+```
+
+# Rmarkdown configuration and global options
+```{r setup, include=FALSE}
+## scr code
+source(file.path(sourceCode, "helperFunctions.R"))
+
+## rmarkdown settings
+knitr::opts_chunk$set(
+  echo = FALSE,
+  fig.align = "center",
+  fig.path = file.path(reportsPath, "plots/"),
+  fig.pos = "H",
+  message = FALSE,
+  warning = FALSE,
+  comment = NA,
+  dev = c("png"),
+  dpi = 300
+)
+
+## global options
+options(encoding = 'UTF-8')
+```
+
+
+# Carga de datos
+```{r}
+# # Cargar el objeto .rds guardado
+results_list <- readRDS(
+  file.path(objectsPath.prev, paste0(prefix.prev, ".results_list.limma.NOT_PAIRED_removeBatchEffect.rds"))
+)
+
+
+colorsConditions <- readRDS(
+  file.path(objectsPath.prev1, paste0(prefix.prev1, ".colorsConditions.rds"))
+)
+
+lcpmTMM_biomart <- readRDS(file.path(objectsPath.prev1, "lcpmTMM_biomart.rds"))
+                           
+cpmTMM_biomart <- readRDS(file.path(objectsPath.prev1, "cpmTMM_biomart.rds"))
+
+samplesMetadata <- readRDS(file.path(objectsPath.prev1, paste0(prefix.prev1, ".samplesMetadata.rds")))
+```
+
+
+```{r}
+# ==============================================================================
+# FIGURE 4: UPSET PLOT - DEGs ACROSS CONTRASTS (limma version)
+# ==============================================================================
+
+library(UpSetR)
+
+# Crear lista de genes upregulated y downregulated por contraste
+deg_list_up <- lapply(results_list, function(res) {
+  tt <- res$topTable
+  rownames(tt[tt$logFC >= 0 & tt$adj.P.Val <= 0.05, ])
+})
+
+deg_list_down <- lapply(results_list, function(res) {
+  tt <- res$topTable
+  rownames(tt[tt$logFC <= 0 & tt$adj.P.Val <= 0.05, ])
+})
+
+# Asignar nombres de contraste (importante para que se muestren en el gráfico)
+names(deg_list_up) <- sapply(results_list, function(x) x$contrast_name)
+names(deg_list_down) <- sapply(results_list, function(x) x$contrast_name)
+
+# --- 3️⃣ Crear UpSet plot para genes upregulados
+pdf("Figure4A_UpSet_Upregulated_logFC0_p.adj.0.05.pdf", width = 12, height = 8)
+upset(fromList(deg_list_up),
+      nsets = length(deg_list_up),
+      order.by = "freq",
+      main.bar.color = "red",
+      sets.bar.color = "red",
+      text.scale = 1.5,
+      point.size = 3,
+      mainbar.y.label = "Genes upregulated comunes",
+      sets.x.label = "Genes upregulated por contraste")
+dev.off()
+
+# --- 4️⃣ Crear UpSet plot para genes downregulados
+pdf("Figure4B_UpSet_Downregulated_logFC0_p.adj.0.05.pdf.pdf", width = 12, height = 8)
+upset(fromList(deg_list_down),
+      nsets = length(deg_list_down),
+      order.by = "freq",
+      main.bar.color = "blue",
+      sets.bar.color = "blue",
+      text.scale = 1.5,
+      point.size = 3,
+      mainbar.y.label = "Genes downregulated comunes",
+      sets.x.label = "Genes downregulated por contraste")
+dev.off()
+
+```
+
+```{r}
+# ==============================================================================
+# FIGURE 4: UPSET PLOT - DEGs ACROSS CONTRASTS (limma + separación cDC1/cDC2)
+# ==============================================================================
+
+library(UpSetR)
+
+# --- 1️⃣ Crear listas de genes diferencialmente expresados por contraste
+deg_list_up <- lapply(results_list, function(res) {
+  tt <- res$topTable
+  rownames(tt[tt$logFC >= 0 & tt$adj.P.Val <= 0.05, ])
+})
+
+deg_list_down <- lapply(results_list, function(res) {
+  tt <- res$topTable
+  rownames(tt[tt$logFC <= 0 & tt$adj.P.Val <= 0.05, ])
+})
+
+# --- 2️⃣ Asignar nombres de contraste y prefijos por tipo celular
+# (asumiendo que los 4 primeros son cDC1 y los 5 últimos son cDC2)
+n_contrasts <- length(results_list)
+cell_type <- c(rep("cDC1", 4), rep("cDC2", n_contrasts - 4))
+
+names(deg_list_up) <- paste0(cell_type, "_", sapply(results_list, function(x) x$contrast_name))
+names(deg_list_down) <- paste0(cell_type, "_", sapply(results_list, function(x) x$contrast_name))
+
+# --- 3️⃣ Combinar las listas (up y down) si quieres todo junto en un solo gráfico
+# Si prefieres sólo los up o sólo los down, comenta una de las dos líneas siguientes.
+deg_list_combined <- c(
+  setNames(deg_list_up, paste0(names(deg_list_up), "_Up")),
+  setNames(deg_list_down, paste0(names(deg_list_down), "_Down"))
+)
+
+# --- 4️⃣ Crear el UpSet plot con todo junto
+pdf("Figure4_UpSet_All_DEGs_logFC1_p.adj.0.05.pdf", width = 14, height = 9)
+upset(fromList(deg_list_combined),
+      nsets = length(deg_list_combined),
+      order.by = "freq",
+      main.bar.color = "darkgrey",
+      sets.bar.color = "steelblue",
+      text.scale = 1.3,
+      point.size = 3,
+      mainbar.y.label = "Genes comunes entre contrastes",
+      sets.x.label = "Genes DEGs por contraste (Up/Down, cDC1/cDC2)")
+dev.off()
+
+```
+
+
+
+
+
+
+```{r}
+# ==============================================================================
+# FIGURE 4: UPSET PLOTS POR CELULA (cDC1 vs cDC2)
+# ==============================================================================
+
+library(UpSetR)
+library(gridExtra)
+library(grid)
+
+# --- 1️⃣ Crear listas de DEGs por contraste
+deg_list_up <- lapply(results_list, function(res) {
+  tt <- res$topTable
+  rownames(tt[tt$logFC >= 0 & tt$adj.P.Val <= 0.05, ])
+})
+
+deg_list_down <- lapply(results_list, function(res) {
+  tt <- res$topTable
+  rownames(tt[tt$logFC <= 0 & tt$adj.P.Val <= 0.05, ])
+})
+
+# --- 2️⃣ Separar por tipo celular
+# 4 primeros contrastes = cDC1, 5 últimos = cDC2
+deg_list_up_cDC1 <- deg_list_up[1:4]
+deg_list_up_cDC2 <- deg_list_up[5:9]
+
+deg_list_down_cDC1 <- deg_list_down[1:4]
+deg_list_down_cDC2 <- deg_list_down[5:9]
+
+# --- 3️⃣ Renombrar los sets para mayor claridad
+# names(deg_list_up_cDC1) <- paste0("cDC1_", names(deg_list_up_cDC1), "_Up")
+# names(deg_list_up_cDC2) <- paste0("cDC2_", names(deg_list_up_cDC2), "_Up")
+# 
+# names(deg_list_down_cDC1) <- paste0("cDC1_", names(deg_list_down_cDC1), "_Down")
+# names(deg_list_down_cDC2) <- paste0("cDC2_", names(deg_list_down_cDC2), "_Down")
+
+names(deg_list_up_cDC1)   <- clean_names(names(deg_list_up_cDC1))
+names(deg_list_down_cDC1) <- clean_names(names(deg_list_down_cDC1))
+
+names(deg_list_up_cDC2)   <- clean_names(names(deg_list_up_cDC2))
+names(deg_list_down_cDC2) <- clean_names(names(deg_list_down_cDC2))
+
+
+# --- 4️⃣ Función para generar el UpSet plot como grob (para grid.arrange)
+upset_grob <- function(deg_list, main_title) {
+  # Se usa capture.output para evitar que se imprima en consola
+  grid::grid.draw(capture.output(
+    upset(fromList(deg_list),
+          nsets = length(deg_list),
+          order.by = "freq",
+          main.bar.color = "darkgrey",
+          sets.bar.color = "steelblue",
+          text.scale = 1.2,
+          point.size = 3,
+          mainbar.y.label = "Genes comunes entre contrastes",
+          sets.x.label = "Genes DEGs por contraste")
+  ))
+}
+
+# --- 5️⃣ Crear PDF con ambos plots lado a lado
+pdf("Figure4_UpSet_cDC1_cDC2_logFC0_p.adj.0.05.pdf", width = 16, height = 8)
+
+grid.newpage()
+pushViewport(viewport(layout = grid.layout(1, 2))) # 1 fila, 2 columnas
+
+# cDC1 plot
+pushViewport(viewport(layout.pos.col = 1))
+upset(fromList(c(deg_list_up_cDC1, deg_list_down_cDC1)),
+      nsets = length(c(deg_list_up_cDC1, deg_list_down_cDC1)),
+      order.by = "freq",
+      main.bar.color = "lightpink",
+      sets.bar.color = "lightpink",
+      text.scale = 1.2,
+      point.size = 3,
+      mainbar.y.label = "Comun genes per contrast (cDC1)",
+      sets.x.label = "DEGs cDC1 (Up/Down)")
+popViewport()
+
+# cDC2 plot
+pushViewport(viewport(layout.pos.col = 2))
+upset(fromList(c(deg_list_up_cDC2, deg_list_down_cDC2)),
+      nsets = length(c(deg_list_up_cDC2, deg_list_down_cDC2)),
+      order.by = "freq",
+      main.bar.color = "purple",
+      sets.bar.color = "purple",
+      text.scale = 1.2,
+      point.size = 3,
+      mainbar.y.label = "Genes comunes entre contrastes (cDC2)",
+      sets.x.label = "DEGs cDC2 (Up/Down)")
+popViewport()
+
+dev.off()
+
+```
+```{r}
+clean_names <- function(x) {
+  x <- gsub(".*miR", "miR", x)   # elimina todo antes de miR
+  x <- gsub("_Up$", "_Up", x)
+  x <- gsub("_Down$", "_Down", x)
+  return(x)
+}
+
+```
+
+
+```{r}
+# ==============================================================================
+# FIGURE 4: UPSET PLOTS POR CELULA (cDC1 vs cDC2)
+# ==============================================================================
+
+library(UpSetR)
+library(gridExtra)
+library(grid)
+
+# --- 1️⃣ Crear listas de DEGs por contraste
+deg_list_up <- lapply(results_list, function(res) {
+  tt <- res$topTable
+  rownames(tt[tt$logFC >= 0 & tt$adj.P.Val <= 0.05, ])
+})
+
+deg_list_down <- lapply(results_list, function(res) {
+  tt <- res$topTable
+  rownames(tt[tt$logFC <= 0 & tt$adj.P.Val <= 0.05, ])
+})
+
+# --- 2️⃣ Separar por tipo celular
+deg_list_up_cDC1   <- deg_list_up[1:4]
+deg_list_up_cDC2   <- deg_list_up[5:9]
+
+deg_list_down_cDC1 <- deg_list_down[1:4]
+deg_list_down_cDC2 <- deg_list_down[5:9]
+
+# --- 3️⃣ Renombrar los sets
+clean_names <- function(x) {
+  gsub(".*miR", "miR", x)
+}
+
+names(deg_list_up_cDC1)   <- clean_names(names(deg_list_up_cDC1))
+names(deg_list_up_cDC1) <- paste0(names(deg_list_up_cDC1), "_Up")
+
+names(deg_list_up_cDC2)   <- clean_names(names(deg_list_up_cDC2))
+names(deg_list_up_cDC2) <- paste0(names(deg_list_up_cDC2), "_Up")
+
+names(deg_list_down_cDC1) <- clean_names(names(deg_list_down_cDC1))
+names(deg_list_down_cDC1) <- paste0(names(deg_list_down_cDC1), "_Down")
+
+names(deg_list_down_cDC2) <- clean_names(names(deg_list_down_cDC2))
+names(deg_list_down_cDC2) <- paste0(names(deg_list_down_cDC2), "_Down")
+
+
+# --- 4️⃣ PDF
+pdf("Figure4_UpSet_cDC1_cDC2_logFC0_p.adj.0.05_RENAMED.pdf",
+    width = 16, height = 8)
+
+grid.newpage()
+pushViewport(viewport(layout = grid.layout(1, 2)))
+
+# cDC1
+pushViewport(viewport(layout.pos.col = 1))
+UpSetR::upset(
+  fromList(c(deg_list_up_cDC1, deg_list_down_cDC1)),
+  nsets = length(c(deg_list_up_cDC1, deg_list_down_cDC1)),
+  order.by = "freq",
+  main.bar.color = "salmon",
+  sets.bar.color = "salmon",
+  text.scale = 1.2,
+  point.size = 3,
+  mainbar.y.label = "Common genes per contrast (cDC1)",
+  sets.x.label = "DEGs cDC1 (Up/Down)"
+)
+popViewport()
+
+# cDC2
+pushViewport(viewport(layout.pos.col = 2))
+UpSetR::upset(
+  fromList(c(deg_list_up_cDC2, deg_list_down_cDC2)),
+  nsets = length(c(deg_list_up_cDC2, deg_list_down_cDC2)),
+  order.by = "freq",
+  main.bar.color = "purple",
+  sets.bar.color = "purple",
+  text.scale = 1.2,
+  point.size = 3,
+  mainbar.y.label = "Common genes per contrast (cDC2)",
+  sets.x.label = "DEGs cDC2 (Up/Down)"
+)
+popViewport()
+
+dev.off()
+
+
+```
+
+```{r}
+# ==============================================================================
+# FIGURE 4: UPSET PLOTS POR CELULA (cDC1 vs cDC2) SIN SEPARAR UP/DOWN
+# ==============================================================================
+
+library(UpSetR)
+library(gridExtra)
+library(grid)
+
+# --- 1️⃣ Crear listas de DEGs por contraste (todos juntos)
+deg_list_all <- lapply(results_list, function(res) {
+  tt <- res$topTable
+  rownames(tt[tt$adj.P.Val <= 0.05, ])  # Solo filtro p-adj, sin mirar logFC
+})
+
+# --- 2️⃣ Separar por tipo celular
+deg_list_cDC1 <- deg_list_all[1:4]
+deg_list_cDC2 <- deg_list_all[5:9]
+
+# --- 3️⃣ Limpiar nombres
+clean_names <- function(x) {
+  x <- as.character(x)
+  gsub(".*miR", "miR", x)
+}
+
+names(deg_list_cDC1) <- clean_names(names(deg_list_cDC1))
+names(deg_list_cDC2) <- clean_names(names(deg_list_cDC2))
+
+# --- 4️⃣ Crear PDF
+pdf("Figure4_UpSet_cDC1_cDC2_NO_UPDOWN.pdf", width = 16, height = 8)
+
+grid.newpage()
+pushViewport(viewport(layout = grid.layout(1, 2)))
+
+# ---- cDC1 ----
+pushViewport(viewport(layout.pos.col = 1))
+UpSetR::upset(
+  fromList(deg_list_cDC1),
+  nsets = length(deg_list_cDC1),
+  order.by = "freq",
+  main.bar.color = "salmon",
+  sets.bar.color = "salmon",
+  text.scale = 1.2,
+  point.size = 3,
+  mainbar.y.label = "Common genes per contrast (cDC2)",
+  sets.x.label = "DEGs cDC1"
+)
+popViewport()
+
+# ---- cDC2 ----
+pushViewport(viewport(layout.pos.col = 2))
+UpSetR::upset(
+  fromList(deg_list_cDC2),
+  nsets = length(deg_list_cDC2),
+  order.by = "freq",
+  main.bar.color = "purple",
+  sets.bar.color = "purple",
+  text.scale = 1.2,
+  point.size = 3,
+  mainbar.y.label = "Common genes per contrast (cDC2)",
+  sets.x.label = "DEGs cDC2"
+)
+popViewport()
+
+dev.off()
+
+```
+
+
+```{r}
+# ==============================================================================
+# FIGURE 4: UPSET PLOTS POR CELULA (cDC1 vs cDC2)
+# ==============================================================================
+
+library(UpSetR)
+library(gridExtra)
+library(grid)
+
+# --- 1️⃣ Crear listas de DEGs por contraste
+deg_list_up <- lapply(results_list, function(res) {
+  tt <- res$topTable
+  rownames(tt[tt$logFC >= 0 & tt$adj.P.Val <= 0.05, ])
+})
+
+deg_list_down <- lapply(results_list, function(res) {
+  tt <- res$topTable
+  rownames(tt[tt$logFC <= 0 & tt$adj.P.Val <= 0.05, ])
+})
+
+# --- 2️⃣ Separar por tipo celular
+deg_list_up_cDC1   <- deg_list_up[1:4]
+deg_list_up_cDC2   <- deg_list_up[5:9]
+
+deg_list_down_cDC1 <- deg_list_down[1:4]
+deg_list_down_cDC2 <- deg_list_down[5:9]
+
+# --- 3️⃣ Limpiar nombres
+clean_names <- function(x) {
+  gsub(".*miR", "miR", x)
+}
+
+names(deg_list_up_cDC1)   <- clean_names(names(deg_list_up_cDC1))
+names(deg_list_up_cDC2)   <- clean_names(names(deg_list_up_cDC2))
+names(deg_list_down_cDC1) <- clean_names(names(deg_list_down_cDC1))
+names(deg_list_down_cDC2) <- clean_names(names(deg_list_down_cDC2))
+
+# --- 4️⃣ Ordenar: Down arriba / Up abajo
+order_down_up <- function(deg_list) {
+  down <- deg_list[grepl("_Down$", names(deg_list))]
+  up   <- deg_list[grepl("_Up$",   names(deg_list))]
+  c(down, up)
+}
+
+deg_list_cDC1_ordered <- order_down_up(
+  c(deg_list_up_cDC1, deg_list_down_cDC1)
+)
+
+deg_list_cDC2_ordered <- order_down_up(
+  c(deg_list_up_cDC2, deg_list_down_cDC2)
+)
+
+# --- 5️⃣ Crear PDF con ambos plots lado a lado
+pdf("Figure4_UpSet_cDC1_cDC2_RENAMED_ORDERED.pdf",
+    width = 16, height = 8)
+
+grid.newpage()
+pushViewport(viewport(layout = grid.layout(1, 2)))
+
+# ---- cDC1 ----
+pushViewport(viewport(layout.pos.col = 1))
+UpSetR::upset(
+  fromList(deg_list_cDC1_ordered),
+  nsets = length(deg_list_cDC1_ordered),
+  order.by = "freq",
+  main.bar.color = "lightpink",
+  sets.bar.color = "lightpink",
+  text.scale = 1.2,
+  point.size = 3,
+  mainbar.y.label = "Common genes per contrast (cDC1)",
+  sets.x.label = "DEGs cDC1 (Down/Up)"
+)
+popViewport()
+
+# ---- cDC2 ----
+pushViewport(viewport(layout.pos.col = 2))
+UpSetR::upset(
+  fromList(deg_list_cDC2_ordered),
+  nsets = length(deg_list_cDC2_ordered),
+  order.by = "freq",
+  main.bar.color = "purple",
+  sets.bar.color = "purple",
+  text.scale = 1.2,
+  point.size = 3,
+  mainbar.y.label = "Common genes per contrast (cDC2)",
+  sets.x.label = "DEGs cDC2 (Down/Up)"
+)
+popViewport()
+
+dev.off()
+
+```
+
+
+
+```{r}
+# ===================================================================
+# GENERAR deg_summary: RESUMEN DE DEGs POR CONTRASTE
+# ===================================================================
+
+# Supongamos que tienes listas de DEGs up y down:
+# deg_list_up  -> lista de genes up por contraste
+# deg_list_down -> lista de genes down por contraste
+
+# Obtener nombres de contrastes
+contrasts <- names(deg_list_up)
+
+# Crear data frame resumen
+deg_summary <- data.frame(
+  Contrast = contrasts,
+  Upregulated = sapply(deg_list_up, length),
+  Downregulated = sapply(deg_list_down, length)
+)
+
+# Ver el resultado
+deg_summary
+
+# Supongamos que tu dataframe se llama df
+# Primero modificamos los rownames
+rownames(deg_summary) <- sub(".*?(cDC2\\..+)", "\\1", rownames(deg_summary))
+
+# Ahora modificamos la columna 'contrast' de la misma forma
+deg_summary$Contrast <- sub(".*?(cDC2\\..+)", "\\1", deg_summary$Contrast)
+deg_summary$Contrast <- sub(".*?(cDC1\\..+)", "\\1", deg_summary$Contrast)
+
+saveRDS(deg_summary, file = file.path(objectsPath, "deg_summary_logFC0_p.adj.0.05.rds"))
+```
+
+
+```{r}
+# Extraer cell_type (por ejemplo: cDC1, cDC2, pDC)
+deg_summary$cell_type <- sub(".*?(cDC[12]|pDC).*", "\\1", deg_summary$Contrast)
+
+
+# Extraer microRNA
+deg_summary$microRNA <- sub(".*?(miR-[0-9a-zA-Z]+).*", "\\1", deg_summary$Contrast)
+
+```
+
+
+```{r}
+deg_summary <- readRDS(file.path(objectsPath, "deg_summary_logFC0_p.adj.0.05.rds"))
+```
+
+
+```{r}
+# ==============================================================================
+# FIGURE 5: BAR PLOT - NUMBER OF DEGs PER CONTRAST (cDC1 vs cDC2)
+# ==============================================================================
+
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+
+# # --- 1️⃣ Añadir información de tipo celular
+# deg_summary$Cell_Type <- ifelse(1:nrow(deg_summary) <= 4, "cDC1", "cDC2")
+# 
+# # --- 2️⃣ Extraer miRNA del nombre del contraste
+# deg_summary$miRNA <- gsub(".*_(miR\\d+)", "\\1", deg_summary$Contrast)
+
+# --- 3️⃣ Transformar a formato largo para ggplot
+deg_summary_long <- deg_summary %>%
+  select(Contrast, cell_type, microRNA, Upregulated, Downregulated) %>%
+  pivot_longer(cols = c(Upregulated, Downregulated),
+               names_to = "Direction",
+               values_to = "Count")
+
+# --- 4️⃣ Hacer negativos los Downregulated para visualización
+deg_summary_long$Count[deg_summary_long$Direction == "Downregulated"] <- 
+  -deg_summary_long$Count[deg_summary_long$Direction == "Downregulated"]
+
+# --- 5️⃣ Crear bar plot
+bar_plot <- ggplot(deg_summary_long, 
+                   aes(x = microRNA, y = Count, fill = Direction)) +
+  geom_bar(stat = "identity", position = "identity") +
+  facet_wrap(~cell_type, scales = "free_x") +
+  scale_fill_manual(values = c("Upregulated" = "red", 
+                               "Downregulated" = "blue")) +
+  labs(title = "Number of DEGs per miRNA overexpression",
+       x = "microRNA",
+       y = "Number of DEGs") +
+  theme_classic(base_size = 14) +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold"),
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    strip.background = element_rect(fill = "lightgrey"),
+    strip.text = element_text(face = "bold")
+  ) +
+  geom_hline(yintercept = 0, linetype = "solid")
+
+# --- 6️⃣ Guardar figura
+ggsave("Figure5_DEG_Counts_Barplot_def2logFC0_p.adj.0.05_3.pdf", bar_plot, width = 10, height = 6)
+
+```
+
+
+```{r}
+# ==============================================================================
+# FIGURE 3: HEATMAP OF TOP DEGs (adaptado a limma y colorsConditions)
+# ==============================================================================
+
+# 1. Extraer todos los DEGs significativos de todos los contrastes
+# all_degs <- unique(unlist(lapply(results_list, function(res) {
+#   rownames(res)[abs(res$logFC) >= 0 & res$adj.P.Val <= 0.05]
+# })))
+
+all_degs <- unique(unlist(lapply(results_list, function(res) {
+  tt <- res$topTable  # Extraer el topTable
+  rownames(tt)[abs(tt$logFC) >= 1 & tt$adj.P.Val <= 0.05]  # Filtrar DEGs
+})))
+
+
+# 2. Obtener los counts normalizados para estos genes
+# norm_counts <- assay(cpmTMM_biomart)[all_degs, ]  # cpmTMM_biomart: objeto con datos normalizados
+
+norm_counts <- cpmTMM_biomart[all_degs, ]
+
+
+# 3. Escalar por fila (z-score)
+norm_counts_scaled <- t(scale(t(norm_counts)))
+
+# 4. Crear la anotación de columnas
+meta_df <- my_metadata  # supongamos que tu objeto original era `my_metadata`
+col_annotation <- data.frame(
+  CellType = meta_df$cell_type,
+  Condition = meta_df$condition,
+  row.names = rownames(meta_df)
+)
+
+
+
+col_annotation <- data.frame(
+  CellType = c$cell_type,
+  Condition = metadata$condition,
+  row.names = rownames(metadata)
+)
+
+# 5. Crear la lista de colores usando tu objeto colorsConditions
+annotation_colors <- list(
+  CellType = colorsConditions$CellType,
+  Condition = colorsConditions$Condition
+)
+
+# 6. Crear el heatmap
+pdf("Figure3_Heatmap_Top_DEGs_logFG0_p.adj.0.05.pdf", width = 12, height = 20)
+pheatmap(norm_counts_scaled,
+         annotation_col = col_annotation,
+         annotation_colors = annotation_colors,
+         show_rownames = FALSE,
+         show_colnames = FALSE,
+         cluster_rows = TRUE,
+         cluster_cols = TRUE,
+         clustering_distance_rows = "correlation",
+         clustering_distance_cols = "correlation",
+         color = colorRampPalette(c("blue", "white", "red"))(100),
+         breaks = seq(-2, 2, length.out = 101),
+         main = "Heatmap of Top DEGs across all conditions")
+dev.off()
+
+```
+
+
+```{r}
+# ==============================================================================
+# FIGURE 3: HEATMAP OF TOP DEGs
+# ==============================================================================
+
+library(pheatmap)
+
+# ------------------------------
+# 1. Extract top DEGs from all contrasts
+# ------------------------------
+all_degs <- unique(unlist(lapply(results_list, function(res) {
+  rownames(res$topTable)[abs(res$topTable$logFC) >= 1 & res$topTable$adj.P.Val <= 0.05]
+})))
+
+# ------------------------------
+# 2. Get normalized counts for these genes
+# ------------------------------
+norm_counts <- cpmTMM_biomart[all_degs, ]
+
+# ------------------------------
+# 3. Scale by row (z-score)
+# ------------------------------
+norm_counts_scaled <- t(scale(t(norm_counts)))
+
+# ------------------------------
+# 4. Create annotation for columns
+# ------------------------------
+col_annotation <- data.frame(
+  CellType = samplesMetadata$Cell_type,
+  Condition = samplesMetadata$Condition,
+  row.names = rownames(samplesMetadata)
+)
+
+# ------------------------------
+# 5. Define annotation colors
+# ------------------------------
+annotation_colors <- list(
+  CellType = colorsConditions$CellType,
+  Condition = colorsConditions$Condition, 
+  microRNA = colorsConditions$microRNA
+)
+
+# ------------------------------
+# 6. Create heatmap
+# ------------------------------
+pdf("Figure3_Heatmap_Top_DEGs_mod_9.pdf", width = 5, height = 15)  # Aumenta tamaño del PDF
+pheatmap(norm_counts_scaled,
+         annotation_col = col_annotation,
+         # annotation_colors = annotation_colors,
+         top_annotation = annotation_colors,
+         show_rownames = TRUE,  # Puedes mostrar nombres si hay pocos genes
+         show_colnames = TRUE,  # Muestra nombres de muestras si no son muchos
+         cluster_rows = TRUE,
+         cluster_cols = TRUE,
+         fontsize_row = 6,      # Reduce tamaño de texto si hay muchos genes
+         fontsize_col = 8,      # Reduce tamaño de texto si hay muchas muestras
+         clustering_distance_rows = "correlation",
+         clustering_distance_cols = "correlation",
+         color = colorRampPalette(c("blue", "white", "red"))(100),
+         breaks = seq(-2, 2, length.out = 101),
+         main = "Heatmap of Top DEGs across all conditions")
+dev.off()
+
+```
+
+```{r}
+# ==============================================================================
+# FIGURE 3: HEATMAP OF TOP DEGs con ComplexHeatmap
+# ==============================================================================
+
+library(ComplexHeatmap)
+library(circlize)
+library(grid)
+library(dplyr)
+
+# ------------------------------
+# 1. Extract top DEGs from all contrasts
+# ------------------------------
+all_degs <- unique(unlist(lapply(results_list, function(res) {
+  rownames(res$topTable)[abs(res$topTable$logFC) >= 1 & res$topTable$adj.P.Val <= 0.05]
+})))
+
+# ------------------------------
+# 2. Get normalized counts for these genes
+# ------------------------------
+matrix.expr <- cpmTMM_biomart[all_degs, ]
+
+# ------------------------------
+# 3. Scale by row (z-score)
+# ------------------------------
+matrix.expr <- t(scale(t(matrix.expr)))
+
+# ------------------------------
+# 4. Prepare column annotation
+# ------------------------------
+col_anno_df <- samplesMetadata %>% select(Cell_type, Condition)
+colnames(col_anno_df) <- c("CellType", "Condition")  # nombres consistentes
+
+# ------------------------------
+# 5. Prepare annotation colors
+# ------------------------------
+annotation_colors <- list(
+  CellType = setNames(colorsConditions$CellType, names(colorsConditions$CellType)),
+  Condition = setNames(colorsConditions$Condition, names(colorsConditions$Condition))
+)
+
+# ------------------------------
+# 6. Top annotation (ComplexHeatmap)
+# ------------------------------
+ha <- HeatmapAnnotation(
+  df = col_anno_df,
+  col = annotation_colors,
+  annotation_name_gp = gpar(fontsize = 10)
+)
+
+# ------------------------------
+# 7. Optional: row annotation (ejemplo con topics si tuvieras)
+# ------------------------------
+# hl <- rowAnnotation(
+#   Topic = anno_block(
+#     gp = gpar(fill = topic_colors[topics_labels]),
+#     labels = topics_labels,
+#     labels_gp = gpar(col = "white", fontsize = 10)
+#   )
+# )
+
+# ------------------------------
+# 8. Create heatmap
+# ------------------------------
+hh_expr <- tryCatch({
+  Heatmap(
+    matrix.expr,
+    name = "Z-score",
+    top_annotation = ha,
+    # left_annotation = hl,  # descomentar si quieres rowAnnotation
+    cluster_rows = TRUE,
+    cluster_columns = TRUE,
+    show_row_names = TRUE,
+    show_column_names = TRUE,
+    row_names_gp = gpar(fontsize = 6),
+    column_names_gp = gpar(fontsize = 8),
+    column_title = "Heatmap of Top DEGs across all conditions",
+    column_title_gp = gpar(fontface = "bold"),
+    border = TRUE,
+    column_split = col_anno_df$CellType,  # opcional: dividir por CellType
+    heatmap_legend_param = list(
+      legend_height = unit(4, "cm"),
+      legend_width = unit(2, "mm"),
+      border = "black"
+    ),
+    col = colorRamp2(c(-2, 0, 2), c("blue", "white", "red"))  # colores
+  )
+}, error = function(e) {
+  message("Error en Heatmap DEGs: ", e$message)
+  NULL
+})
+
+# ------------------------------
+# 9. Dibujar heatmap
+# ------------------------------
+if (!is.null(hh_expr)) {
+  pdf("Figure3_Heatmap_Top_DEGs_ComplexHeatmap.pdf", width = 8, height = 17)
+  grid.newpage()
+  draw(hh_expr, merge_legend = TRUE)
+  dev.off()
+} else {
+  cat("⚠️  No se pudo generar el heatmap de DEGs\n")
+}
+
+```
+```{r}
+# ------------------------------
+# 9. Dibujar heatmap en PNG
+# ------------------------------
+if (!is.null(hh_expr)) {
+  png("Figure3_Heatmap_Top_DEGs_ComplexHeatmap_3.png",
+      width = 2000, height = 2000, res = 300)
+
+  grid.newpage()
+  draw(hh_expr, merge_legend = TRUE)
+
+  dev.off()
+} else {
+  cat("⚠️  No se pudo generar el heatmap de DEGs\n")
+}
+
+```
+
+
+```{r}
+# ==============================================================================
+# FIGURE 3: HEATMAP OF TOP DEGs
+# ==============================================================================
+
+library(pheatmap)
+
+# ------------------------------
+# 1. Extract top DEGs from all contrasts
+# ------------------------------
+all_degs <- unique(unlist(lapply(results_list, function(res) {
+  rownames(res$topTable)[
+    abs(res$topTable$logFC) >= 1 &
+    res$topTable$adj.P.Val <= 0.05
+  ]
+})))
+
+# ------------------------------
+# 2. Get normalized counts (solo genes presentes)
+# ------------------------------
+all_degs <- intersect(all_degs, rownames(cpmTMM_biomart))
+norm_counts <- cpmTMM_biomart[all_degs, ]
+
+# ------------------------------
+# 3. Scale by row (z-score) + fix NA
+# ------------------------------
+norm_counts_scaled <- t(scale(t(norm_counts)))
+norm_counts_scaled[is.na(norm_counts_scaled)] <- 0
+
+# ------------------------------
+# 4. Column annotation (FORZAR FACTORES)
+# ------------------------------
+col_annotation <- data.frame(
+  CellType  = factor(samplesMetadata$Cell_type),
+  Condition = factor(samplesMetadata$Condition)
+)
+
+rownames(col_annotation) <- samplesMetadata$Samples.ID
+
+# Alinear anotación con la matriz
+col_annotation <- col_annotation[colnames(norm_counts_scaled), , drop = FALSE]
+
+# ------------------------------
+# 5. Annotation colors (SOLO las usadas)
+# ------------------------------
+annotation_colors <- list(
+  CellType  = colorsConditions$CellType,
+  Condition = colorsConditions$Condition
+)
+
+# ------------------------------
+# 6. Heatmap (fix leyenda + anotaciones)
+# ------------------------------
+pdf(
+  "Figure3_Heatmap_Top_DEGs_mod_8.pdf",
+  width  = 13,   # 🔑 más ancho para la leyenda
+  height = 14
+)
+
+pheatmap(
+  mat = norm_counts_scaled,
+
+  # anotaciones
+  annotation_col = col_annotation,
+  annotation_colors = annotation_colors,
+  annotation_legend = TRUE,
+
+  # visibilidad
+  show_rownames = TRUE,
+  show_colnames = TRUE,
+
+  # clustering
+  cluster_rows = TRUE,
+  cluster_cols = TRUE,
+  clustering_distance_rows = "correlation",
+  clustering_distance_cols = "correlation",
+
+  # texto
+  fontsize_row = 6,
+  fontsize_col = 8,
+  fontsize_legend = 9,
+
+  # colores
+  color = colorRampPalette(c("blue", "white", "red"))(100),
+  breaks = seq(-2, 2, length.out = 101),
+
+  # layout fixes
+  border_color = NA,
+  annotation_names_col = TRUE,
+
+  main = "Heatmap of Top DEGs across all conditions"
+)
+
+dev.off()
+
+```
+

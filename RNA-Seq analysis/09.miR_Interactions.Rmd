@@ -1,0 +1,247 @@
+---
+title: "09.miRs_Interacions"
+author: "Tania Gonzalo Santana"
+date: "2025-10-24"
+output: html_document
+---
+
+# Librerías
+```{r}
+# Instalar y cargar
+# if (!requireNamespace("BiocManager", quietly = TRUE))
+#     install.packages("BiocManager")
+# BiocManager::install("multiMiR")
+
+library(multiMiR)
+
+
+
+```
+
+# Definición de paths
+```{r setup, include=FALSE}
+## paths
+projectPath <- here::here()
+dataPath <- here::here("data")
+metadataPath <- here::here("metadata")
+sourceCode <- here::here("src")
+objectsPath <- here::here("objects/09.miRs_Interacions")
+reportsPath <- here::here("reports/09.miRs_Interacions")
+prefix <- "09.miRs_Interacions"
+prefix.prev <- "01.4.removeBathEffect"
+objectsPath.prev <- here::here("objects", "01.4.removeBathEffect")
+# prefix.prev1 <- "01.Preprocessing.without42.clean"
+# objectsPath.prev1 <- here::here("objects", "01.1.Preprocessing.without42.clean")
+```
+
+# Rmarkdown configuration and global options
+```{r setup, include=FALSE}
+## scr code
+source(file.path(sourceCode, "helperFunctions.R"))
+
+## rmarkdown settings
+knitr::opts_chunk$set(
+  echo = FALSE,
+  fig.align = "center",
+  fig.path = file.path(reportsPath, "plots/"),
+  fig.pos = "H",
+  message = FALSE,
+  warning = FALSE,
+  comment = NA,
+  dev = c("png"),
+  dpi = 300
+)
+
+## global options
+options(encoding = 'UTF-8')
+```
+
+
+# Carga de datos
+```{r}
+# Cargar el objeto .rds guardado
+results_list <- readRDS(
+  file.path(objectsPath.prev, paste0(prefix.prev, ".results_list.limma.NOT_PAIRED_removeBatchEffect.rds"))
+)
+
+
+# rawCountsFGA_biomart <- readRDS(file = file.path(objectsPath.prev1, paste0(prefix.prev1, ".rawCountsFGA_biomart.rds")))
+# 
+# samplesMetadata <- readRDS(file.path(objectsPath.prev1, paste0(prefix.prev1, ".samplesMetadata.rds")))
+# # Creamos una nueva columna batch basada en Experiment
+# samplesMetadata$batch <- gsub("5th replicate", "4th replicate", 
+#                               samplesMetadata$Experiment)
+# 
+# colorsConditions <- readRDS(
+#   file.path(objectsPath.prev1, paste0(prefix.prev1, ".colorsConditions.rds"))
+# )
+```
+
+
+```{r}
+# Extraer nombres de los contrastes
+contrast_names <- names(results_list)
+
+# Revisar los nombres (para verificar estructura)
+print(contrast_names)
+
+# Crear una lista con los topTables de cada contraste
+topTables_list <- lapply(results_list, function(x) {
+  tt <- x$topTable
+  tt$contrast <- x$contrast_name  # agregar columna con el contraste
+  return(tt)
+})
+
+# Combinar todos los topTables en un solo data.frame
+all_topTables <- do.call(rbind, topTables_list)
+
+# Ordenar columnas y filtrar si quieres significativos
+all_topTables <- all_topTables[, c("contrast", "logFC", "AveExpr", "t", "P.Value", "adj.P.Val", "B")]
+
+# Ejemplo: Filtrar genes diferencialmente expresados (FDR < 0.05 y |logFC| > 1)
+DEGs_all <- subset(all_topTables, adj.P.Val < 0.05 & abs(logFC) > 0)
+
+# Mostrar resumen
+summary(DEGs_all)
+head(DEGs_all)
+
+```
+
+
+```{r}
+# Primero, crear una nueva columna 'gene' con el nombre limpio
+all_topTables$gene <- sub(".*\\.", "", rownames(all_topTables))
+
+# Opcional: quitar los rownames (así evitas duplicados)
+rownames(all_topTables) <- NULL
+
+# Reordenar las columnas para que 'gene' quede al principio
+all_topTables <- all_topTables[, c("gene", "contrast", "logFC", "AveExpr", "t", "P.Value", "adj.P.Val", "B")]
+
+# Si también tienes el objeto filtrado:
+DEGs_all$gene <- sub(".*\\.", "", rownames(DEGs_all))
+rownames(DEGs_all) <- NULL
+DEGs_all <- DEGs_all[, c("gene", "contrast", "logFC", "AveExpr", "t", "P.Value", "adj.P.Val", "B")]
+
+# Guardar en CSV sin problemas de duplicados
+write.csv(all_topTables, "All_topTables_cDC_murino.csv", row.names = FALSE)
+write.csv(DEGs_all, "DEGs_filtered_cDC_murino.csv", row.names = FALSE)
+
+```
+
+
+```{r}
+# Supongo que 'results_list' contiene varios objetos con $contrast_name y $topTable
+# Ejemplo de estructura:
+# results_list[[1]]$contrast_name
+# results_list[[1]]$topTable
+
+# Crear un data.frame por contraste
+for (i in seq_along(results_list)) {
+  contrast <- results_list[[i]]$contrast_name
+  tt <- results_list[[i]]$topTable
+  
+  # Limpiar los nombres de los genes
+  tt$gene <- sub(".*\\.", "", rownames(tt))
+  rownames(tt) <- NULL
+  
+  # Reordenar columnas
+  tt <- tt[, c("gene", "logFC", "AveExpr", "t", "P.Value", "adj.P.Val", "B")]
+  
+  # Asignar el objeto con nombre dinámico (según el contraste)
+  assign(paste0("DEG_", contrast), tt)
+}
+
+# Resultado:
+# Tendrás objetos en el entorno con nombres como:
+# DEG_cDC1.miR-100_vsEmpty
+# DEG_cDC1.miR-184_vsEmpty
+# DEG_cDC1.miR-503_vsEmpty
+# DEG_cDC2.miR-486_vsEmpty
+
+```
+
+## Obtener genes diana de cada uno de los microRNAs
+
+```{r}
+# Buscar targets de miR-100
+mir100_targets_val <- get_multimir(mirna = "mmu-miR-100-5p",
+                               table = "validated", 
+                               summary = TRUE)
+
+mir100_targets_pred <- get_multimir(mirna = "mmu-miR-100-5p",
+                               table = "predicted",
+                               summary = TRUE)
+```
+
+### Automatizar para todos los microRNAs
+
+```{r}
+# Lista de tus miRNAs murinos
+mirnas <- c("mmu-miR-100-5p", "mmu-miR-184-3p", "mmu-miR-187-3p", "mmu-miR-486-5p", "mmu-miR-503-5p")
+
+# Crear listas vacías para almacenar resultados
+targets_validated <- list()
+targets_predicted <- list()
+
+# Bucle para obtener targets validados y predichos para cada miRNA
+for (mir in mirnas) {
+  cat("Procesando", mir, "...\n")
+  
+  # Targets validados
+  val <- get_multimir(mirna = mir, table = "validated")
+  targets_validated[[mir]] <- val@data
+  
+  # Targets predichos
+  pred <- get_multimir(mirna = mir, table = "predicted")
+  targets_predicted[[mir]] <- pred@data
+}
+
+# Verificar contenido
+names(targets_validated)
+names(targets_predicted)
+```
+
+```{r}
+# Ejemplo de acceso:
+targets_validated[["mmu-miR-100-5p"]]
+targets_predicted[["mmu-miR-486-5p"]]
+```
+
+
+
+##  Cruzar con los genes DEGs obtenidos
+
+```{r}
+# Tus DEGs
+degs <- read.csv("DEGs_cDC1_miR100_vs_Empty.csv")
+degs <- `DEG_miR.100 - Empty`
+
+# Genes diana conocidos del miRNA
+targets <- mir100_targets@data$target_symbol
+
+# Intersección
+overlap <- intersect(degs$gene, targets)
+
+# Ver cuántos DEGs son posibles targets
+length(overlap)
+
+```
+
+Puedes hacer un enrichment test (Fisher’s exact test) para ver si los DEGs están enriquecidos en genes diana del miRNA.
+
+### Visualización / interpretación
+
+Genera una red miRNA–target–pathway (por ejemplo con igraph o Cytoscape).
+
+Puedes hacer un ORA o GSEA sobre los genes targets (o los genes que cambian significativamente) para ver qué rutas están afectadas por el miRNA.
+
+(Opcional) Comparar cDC1 vs cDC2
+
+Si los mismos miRNAs fueron sobreexpresados en ambos tipos celulares, compara:
+
+Cuáles genes targets están regulados en ambas.
+
+Qué vías se comparten o difieren.
+
+Esto puede mostrar efectos dependientes del tipo celular.

@@ -1,0 +1,469 @@
+---
+title: "05.Contrast_resume"
+author: "Tania Gonzalo Santana"
+date: "2025-09-11"
+output: html_document
+---
+# Librerías
+```{r}
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+library(stringr)
+library(ggnewscale)
+library(plotly)
+```
+
+# Definición de paths
+```{r setup, include=FALSE}
+## paths
+projectPath <- here::here()
+dataPath <- here::here("data")
+metadataPath <- here::here("metadata")
+sourceCode <- here::here("src")
+objectsPath <- here::here("objects/05.Contrast_resume")
+reportsPath <- here::here("reports/05.Contrast_resume")
+prefix <- "05.Contrast_resume"
+prefix.prev <- "01.2.Combat_seq"
+objectsPath.prev <- here::here("objects", "01.2.Combat_seq")
+prefix.prev2 <- "01.3.Combat"
+objectsPath.prev2 <- here::here("objects", "01.3.Combat")
+prefix.prev3 <- "01.4.removeBathEffect"
+objectsPath.prev3 <- here::here("objects", "01.4.removeBathEffect")
+```
+
+## Carga de datos
+```{r}
+# De archivos anterior (con Experiment)
+# df_all <- readRDS(file = file.path(objectsPath.prev, paste0(prefix.prev, ".df_all.rds")))
+
+# Limpio para gráficos
+df_all <- readRDS(file = file.path(objectsPath, paste0(prefix, ".df_all_mod.rds")))
+
+
+df_all_removeBatchEffect <- readRDS(file = file.path(objectsPath.prev3, paste0(prefix.prev3, ".df_all_removeBatchEffect.rds")))
+```
+
+# Limpiar df
+```{r}
+# df_all <- df_all %>%
+#   mutate(
+#     Contraste = Contraste %>%
+#       str_replace("^miR([0-9]+)", "miR.\\1") %>%   
+#       str_replace("miR([0-9]+)([a-zA-Z]*)", "miR.\\1\\2") %>%  
+#       str_replace("(_vs_|vs_|-vs-).*", " - Empty") %>%  
+#       str_squish()                                
+#   )
+```
+
+
+```{r}
+# # Seleccionar los que pone Experiment
+# df_experiment <- df_all %>%
+#   filter(grepl("Experiment", Formula, ignore.case = TRUE))
+
+# Modificar Experiment
+# df_all %>%
+#   mutate(
+#     Contraste = ifelse(
+#       Separacion == "cell_type, microRNA" & grepl("Experiment", Contraste, ignore.case = TRUE),
+#       gsub("Experiment", "batch", Contraste, ignore.case = TRUE),
+#       Contraste
+#     )
+#   )
+
+# # Guardar
+# saveRDS(df_all, file.path(objectsPath, paste0(prefix, ".df_all_mod.rds")))
+
+# # Filas donde 'contraste' NO contiene "Experiment"
+# df_no_experiment <- df_all %>%
+#   filter(!grepl("Experiment", Formula, ignore.case = TRUE))
+
+# # Convertimos todo a carácter para evitar problemas con factores
+# df_all <- df_all %>% mutate(across(everything(), as.character))
+# 
+# # 1. Eliminar filas 104 a 108
+# df_all <- df_all[-(104:108), ]
+# 
+# # 2. Reemplazar "Experiment" por "batch" solo en las columnas que contengan "0 ~ microRNA +"
+# cols_to_replace <- names(df_all)  # si quieres todas las columnas
+# # Reemplazo seguro en todas las columnas
+# df_all <- df_all %>%
+#   mutate(across(all_of(cols_to_replace), ~ gsub("0 ~ microRNA + Experiment", "0 ~ microRNA + batch", ., fixed = TRUE)))
+
+```
+
+# Gráficos: BAR PLOTS
+
+## Separado por tipo celular
+```{r}
+df_cell_type <- df_all %>%
+  filter(
+    Separacion == "cell_type",
+    !grepl("Experiment", Formula, ignore.case = TRUE)
+  )
+
+# Convertir DEGs a numérico
+df_cell_type$DEGs <- as.numeric(df_cell_type$DEGs)
+
+# Crear gráfico
+ggplot(df_cell_type, aes(x = Contraste, y = DEGs, fill = CellType)) +
+  geom_bar(stat = "identity", position = position_dodge(width = 0.8)) +
+  facet_wrap(~Metodo, scales = "fixed") +
+  labs(
+    title = "Separación por tipo celular",
+    x = "Contrast",
+    y = "Number of DEGs",
+    fill = "Cell type"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    strip.text = element_text(face = "bold")
+  )
+
+```
+## Separado por tipo celular y microRNA
+```{r}
+df_cell_type_microRNA <- df_all %>%
+  filter(
+    Separacion %in% c("cell_type, microRNA"),
+    !grepl("Experiment", Formula, ignore.case = TRUE)
+  )
+
+# Convertir DEGs a numérico
+df_cell_type_microRNA$DEGs <- as.numeric(df_cell_type_microRNA$DEGs)
+
+# Crear gráfico
+ggplot(df_cell_type_microRNA, aes(x = Contraste, y = DEGs, fill = CellType)) +
+  geom_bar(stat = "identity", position = position_dodge(width = 0.8)) +
+  facet_wrap(~Metodo, scales = "fixed") +
+  labs(
+    title = "Separación por tipo celular y microRNA",
+    x = "Contrast",
+    y = "Number of DEGs",
+    fill = "Cell type"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    strip.text = element_text(face = "bold")
+  )
+
+```
+
+
+```{r}
+# Convertir DEGs a numérico
+df_all$DEGs <- as.numeric(df_all$DEGs)
+
+# Gráfico de barras separando por Método y Tipo Celular
+ggplot(df_all, aes(x = Contraste, y = DEGs, fill = CellType)) +
+  geom_bar(stat = "identity", position = position_dodge(width = 0.8)) +
+  facet_grid(Metodo ~ ., scales = "free_y") + 
+  labs(
+    title = "Número de DEGs por Contraste, Tipo Celular y Método",
+    x = "Contraste",
+    y = "Número de DEGs",
+    fill = "Tipo Celular"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    strip.text = element_text(face = "bold")
+  )
+```
+
+```{r}
+# Gráfico completo
+ggplot(df_all, aes(x = Contraste, y = as.numeric(DEGs), fill = CellType)) +
+  geom_bar(stat = "identity", position = position_dodge(width = 0.8)) +
+  facet_grid(Metodo ~ Preprocessing, scales = "free_y") +
+  labs(
+    title = "Número de DEGs por Contraste, Tipo Celular, Método y Preprocesamiento",
+    x = "Contraste",
+    y = "Número de DEGs",
+    fill = "Tipo Celular"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    strip.text = element_text(face = "bold")
+  )
+
+
+```
+
+```{r, fig.height=7, fig.width=10}
+# Preparar datos
+df_plot <- df_all %>%
+  mutate(
+    DEGs = as.numeric(DEGs),       # Asegurar que sea numérico
+    Formula = as.factor(Formula)   # Para facetear correctamente
+  )
+
+# Determinar el rango máximo de DEGs para fijar el eje Y
+max_DEGs <- max(df_plot$DEGs, na.rm = TRUE)
+
+# Gráfico con escala Y uniforme
+ggplot(df_plot, aes(x = Contraste, y = DEGs, fill = CellType)) +
+  geom_bar(stat = "identity", position = position_dodge(width = 0.8)) +
+  facet_grid(Metodo + Formula ~ Preprocessing, scales = "fixed") +
+  labs(
+    title = "Número de DEGs por contraste, tipo Celular, método, fórmula y preprocesamiento",
+    x = "Contraste",
+    y = "Número de DEGs",
+    fill = "Tipo Celular"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    strip.text = element_text(face = "bold")
+  ) +
+  # Fijar eje Y desde 0 hasta el máximo
+  expand_limits(y = 0) +
+  coord_cartesian(ylim = c(0, max_DEGs))
+
+```
+
+# Gráficos: Heatmap
+
+```{r, fig.height=7, fig.width=10}
+# Preparar datos
+df_heat <- df_all %>%
+  mutate(
+    DEGs = as.numeric(DEGs),       # Asegurar que sea numérico
+    CellType = as.factor(CellType),
+    Contraste = as.factor(Contraste),
+    Metodo = as.factor(Metodo),
+    Preprocessing = as.factor(Preprocessing)
+  )
+
+# Determinar máximo para la escala de colores
+max_DEGs <- max(df_heat$DEGs, na.rm = TRUE)
+
+# Heatmap corregido
+ggplot(df_heat, aes(x = Contraste, y = CellType, fill = DEGs)) +
+  geom_tile(color = "white") +
+  facet_grid(Metodo ~ Preprocessing, scales = "fixed") +
+  scale_fill_gradient(low = "white", high = "red", limits = c(0, max_DEGs)) +
+  labs(
+    title = "Heatmap del número de DEGs",
+    x = "Contraste",
+    y = "Tipo Celular",
+    fill = "DEGs"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    strip.text = element_text(face = "bold")
+  )
+```
+```{r, fig.height=9, fig.width=10}
+ggplot(df_heat, aes(x = Contraste, y = CellType, fill = DEGs)) +
+  geom_tile(color = "white") +
+  facet_grid(Metodo + Formula ~ Preprocessing, scales = "fixed") +
+  scale_fill_gradient(low = "white", high = "red", limits = c(0, max(df_heat$DEGs, na.rm = TRUE))) +
+  labs(
+    title = "Heatmap del número de DEGs",
+    x = "Contraste",
+    y = "Tipo Celular",
+    fill = "DEGs"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    strip.text = element_text(face = "bold")
+  )
+
+```
+```{r, fig.height=9, fig.width=10}
+# Preparar datos
+df_heat <- df_heat %>%
+  mutate(
+    DEGs = as.numeric(DEGs),
+    CellType = factor(CellType, levels = c("cDC1", "cDC2")),
+    Formula = factor(Formula),
+    Metodo = factor(Metodo),
+    Preprocessing = factor(Preprocessing)
+  )
+
+# Colores base por tipo celular
+cell_colors <- c("cDC1" = "blue", "cDC2" = "red")
+
+# Heatmap con alpha
+ggplot(df_heat, aes(x = Contraste, y = CellType)) +
+  geom_tile(aes(fill = CellType, alpha = DEGs), color = "white") +
+  scale_fill_manual(values = cell_colors, name = "Tipo Celular") +
+  scale_alpha(range = c(0.3, 1), name = "DEGs") +  # intensidad según DEGs
+  facet_grid(Metodo + Formula ~ Preprocessing, scales = "fixed") +
+  labs(
+    title = "Heatmap de DEGs por Tipo Celular",
+    x = "Contraste",
+    y = "Tipo Celular"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    strip.text = element_text(face = "bold")
+  )
+
+
+```
+
+```{r, fig.height=7, fig.width=10}
+ggplot(df_heat, aes(x = Contraste, y = CellType)) +
+  geom_tile(aes(fill = CellType, alpha = log1p(DEGs)), color = "white") +
+  scale_fill_manual(values = c("cDC1" = "blue", "cDC2" = "red"), name = "Tipo Celular") +
+  scale_alpha(range = c(0.2, 1), name = "DEGs (log scale)") +
+  facet_grid(Metodo + Formula ~ Preprocessing, scales = "fixed") +
+  labs(
+    title = "Heatmap de DEGs por Tipo Celular",
+    x = "Contraste",
+    y = "Tipo Celular"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    strip.text = element_text(face = "bold")
+  )
+
+```
+# Gráficos: Dot plots / bubble plots
+
+```{r, fig.height=7, fig.width=7}
+ggplot(df_heat, aes(x = Contraste, y = CellType)) +
+  geom_point(aes(size = DEGs, color = CellType)) +
+  facet_grid(Metodo + Formula ~ Preprocessing) +
+  scale_color_manual(values = c("cDC1" = "blue", "cDC2" = "red")) +
+  labs(size = "DEGs", color = "Tipo Celular") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+```
+
+```{r, fig.height=7, fig.width=7}
+library(plotly)
+
+p <- ggplot(df_plot, aes(x = Contraste, y = CellType, size = DEGs, color = CellType,
+                         text = paste("DEGs:", DEGs,
+                                      "<br>Metodo:", Metodo,
+                                      "<br>Formula:", Formula,
+                                      "<br>Preprocessing:", Preprocessing))) +
+  geom_point() +
+  facet_grid(Metodo + Formula ~ Preprocessing) +
+  scale_color_manual(values = c("cDC1" = "blue", "cDC2" = "red")) +
+  theme_minimal()
+
+ggplotly(p, tooltip = "text")
+
+```
+
+### Graficos COMBAT classic
+
+```{r}
+# df_all_combat <- readRDS(file = file.path(objectsPath.prev2, paste0(prefix.prev2, ".df_all_combat.rds")))
+
+# Datos limpios
+df_all_combat <- readRDS(file = file.path(objectsPath, paste0(prefix, ".df_all_combat_mod.rds")))
+```
+
+
+```{r}
+# # Quitar "- Empty" si ya está, y volver a añadirlo
+# df_all_combat$Contraste <- gsub(" - Empty$", "", df_all_combat$Contraste)
+# df_all_combat$Contraste <- paste0(df_all_combat$Contraste, " - Empty")
+# 
+# saveRDS(df_all, file.path(objectsPath, paste0(prefix, ".df_all_combat_mod.rds")))
+
+```
+
+
+```{r}
+# Gráfico completo
+ggplot(df_all_combat, aes(x = Contraste, y = as.numeric(DEGs), fill = CellType)) +
+  geom_bar(stat = "identity", position = position_dodge(width = 0.8)) +
+  facet_grid(Metodo + Formula ~ Preprocessing, scales = "free_y") +
+  labs(
+    title = "Número de DEGs por Contraste, Tipo Celular, Método y Preprocesamiento",
+    x = "Contraste",
+    y = "Número de DEGs",
+    fill = "Tipo Celular"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    strip.text = element_text(face = "bold")
+  )
+
+
+```
+
+
+## Comparacion con los de Manuel
+
+```{r}
+# Crear nuevas filas
+nuevas_filas <- data.frame(
+  Preprocessing = rep("Manuel", 9),
+  Metodo = rep("limma", 9),
+  Intercepto = rep("-", 9),
+  Formula = rep("0 ~ microRNA + batch", 9),
+  CellType = c("cDC1","cDC1","cDC1","cDC1","cDC2","cDC2","cDC2","cDC2","cDC2"), 
+  Contraste = c("miR.100 - Empty","miR.184 - Empty","miR.187 - Empty",
+                "miR.503b - Empty","miR.100 - Empty","miR.184 - Empty",
+                "miR.187 - Empty","miR.486 - Empty","miR.503b - Empty"),
+  DEGs = c(1017,270,537,63,62,242,0,317,11),  
+  Separacion = rep("cell_type, microRNA", 9),
+  stringsAsFactors = FALSE
+)
+
+# Añadir las nuevas filas al dataframe original
+df_all_combat_Manu <- rbind(df_all_combat, nuevas_filas)
+
+```
+
+
+```{r}
+# Gráfico completo
+ggplot(df_all_combat_Manu, aes(x = Contraste, y = as.numeric(DEGs), fill = CellType)) +
+  geom_bar(stat = "identity", position = position_dodge(width = 0.8)) +
+  facet_grid(Metodo + Formula ~ Preprocessing, scales = "free_y") +
+  labs(
+    title = "Número de DEGs por Contraste, Tipo Celular, Método y Preprocesamiento",
+    x = "Contraste",
+    y = "Número de DEGs",
+    fill = "Tipo Celular"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    strip.text = element_text(face = "bold")
+  )
+
+```
+
+
+```{r}
+df_filtrado <- subset(df_all_combat_Manu, Preprocessing %in% c("Manuel", "No sample 42, sva::ComBat"))
+
+# Asegurarse de que DEGs sea numérico
+df_filtrado$DEGs <- as.numeric(df_filtrado$DEGs)
+
+# Gráfico de barras con eje y igual en ambos paneles
+ggplot(df_filtrado, aes(x = Contraste, y = DEGs, fill = CellType)) +
+  geom_bar(stat = "identity", position = position_dodge(width = 0.8)) +
+  facet_wrap(~ Preprocessing) +  # ahora eje y igual
+  labs(
+    title = "Número de DEGs por contraste y tipo celular, separado por procesamiento",
+    x = "Contraste",
+    y = "Número de DEGs",
+    fill = "Tipo Celular"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    strip.text = element_text(face = "bold")
+  )
+```
+

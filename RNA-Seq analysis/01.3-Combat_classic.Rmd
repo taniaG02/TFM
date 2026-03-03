@@ -1,0 +1,2959 @@
+---
+title: "01.2-Batch_correction"
+author: "Tania Gonzalo Santana"
+date: "2025-09-03"
+output: html_document
+---
+
+# Librerías
+```{r}
+library(edgeR)
+library(sva)
+library(limma)
+library(ggplot2)
+library(ggpubr)
+library(openxlsx)
+library(ggrepel)
+library(gridExtra)
+```
+
+# Definición de paths
+```{r setup, include=FALSE}
+## paths
+projectPath <- here::here()
+dataPath <- here::here("data")
+metadataPath <- here::here("metadata")
+sourceCode <- here::here("src")
+objectsPath <- here::here("objects/01.3.Combat")
+reportsPath <- here::here("reports/01.3.Combat")
+prefix <- "01.3.Combat"
+prefix.prev <- "01.Preprocessing.without42.clean"
+objectsPath.prev <- here::here("objects", "01.1.Preprocessing.without42.clean")
+
+```
+
+# Rmarkdown configuration and global options
+```{r setup, include=FALSE}
+## scr code
+source(file.path(sourceCode, "helperFunctions.R"))
+
+## rmarkdown settings
+knitr::opts_chunk$set(
+  echo = FALSE,
+  fig.align = "center",
+  fig.path = file.path(reportsPath, "plots/"),
+  fig.pos = "H",
+  message = FALSE,
+  warning = FALSE,
+  comment = NA,
+  dev = c("png"),
+  dpi = 300
+)
+
+## global options
+options(encoding = 'UTF-8')
+```
+
+
+# Carga de datos
+```{r}
+rawCountsFGA_biomart <- readRDS(file = file.path(objectsPath.prev, paste0(prefix.prev, ".rawCountsFGA_biomart.rds")))
+
+# DGEfiltData <- readRDS(file.path(objectsPath.prev, paste0(prefix.prev, ".DGEfiltData.rds"))
+# )
+
+cpmTMM_biomart <- readRDS(file.path(objectsPath.prev, paste0(prefix.prev, ".cpmTMM_biomart.rds")))
+lcpmTMM_biomart <- readRDS(file.path(objectsPath.prev, paste0(prefix.prev, ".lcpmTMM_biomart.rds")))
+
+cpm_biomart <- readRDS(file.path(objectsPath.prev, paste0(prefix.prev, ".cpm_biomart.rds")))
+lcpm_biomart <- readRDS(file.path(objectsPath.prev, paste0(prefix.prev, ".lcpm_biomart.rds")))
+
+
+```
+
+# Carga metadatos
+```{r}
+samplesMetadata <- readRDS(file.path(objectsPath.prev, paste0(prefix.prev, ".samplesMetadata.rds")))
+```
+
+## ComBat clásico con datos transformados
+ComBat no funciona sobre cuentas crudas de RNA-Seq porque asume valores continuos.
+
+Lo que debes hacer es transformar tus conteos con voom (limma) o con una transformación logaritmo + normalización antes de pasarlos a ComBat.
+
+```{r, eval=FALSE}
+counts <- rawCountsFGA_biomart
+
+# Filtrar genes poco expresados
+keep <- filterByExpr(counts, group=samplesMetadata$Condition)
+counts <- counts[keep,]
+
+# Normalizar con CPM log2
+DGEfilt <- DGEList(counts=counts)
+DGEfilt <- calcNormFactors(DGEfilt)
+logCPM <- cpm(DGEfilt, log=TRUE)
+
+# Aplicar ComBat clásico
+batch <- samplesMetadata$Experiment
+mod <- model.matrix(~ Condition, data=samplesMetadata)
+
+# rawCountsFGA_biomart.combat <- ComBat(dat=logCPM, batch=batch, mod=mod, par.prior=TRUE, prior.plots=TRUE)
+
+lcpm_biomart.combat <- ComBat(dat=logCPM, batch=batch, mod=mod, par.prior=TRUE, prior.plots=F)
+```
+
+
+
+# Combat clásico
+En el conjunto de datos original se eliminó una muestra defectuosa (sample 42), lo que generó un desequilibrio en el número de réplicas biológicas para una de las condiciones. Para mantener la comparabilidad entre todas las condiciones experimentales, se añadió una réplica adicional de manera que el total se ajustara a cuatro en cada condición. Con el fin de reflejar esta corrección en la anotación de metadatos, se renombra la etiqueta "5th replicate" como "4th replicate" en la columna Experiment. Este ajuste asegura consistencia en el diseño experimental y evita sesgos en los pasos posteriores de normalización y corrección de batch effect, como ComBat_seq y el ComBat clásico.
+
+```{r}
+# Creamos una nueva columna batch basada en Experiment
+samplesMetadata$batch <- gsub("5th replicate", "4th replicate", 
+                              samplesMetadata$Experiment)
+
+table(samplesMetadata$batch)
+```
+
+
+- ComBat_seq: pensado para conteos crudos (RNA-seq counts) y trabaja directamente sobre enteros.
+- ComBat clásico: trabaja sobre datos transformados, normalmente log2 CPM o log2(FPKM+1), no sobre conteos crudos.
+
+Por lo tanto, para usar ComBat clásico, no puedes pasarle directamente rawCountsFGA_biomart. Debes primero transformar los conteos.
+
+```{r}
+# lcpmTMM_biomart
+
+combat_lcpm <- sva::ComBat(
+  dat = lcpmTMM_biomart,                 # matriz log2(CPM)
+  batch = samplesMetadata$batch, # factor de batch
+  mod = NULL,                     
+  par.prior = TRUE,               # ajuste empírico Bayes
+  prior.plots = FALSE
+)
+
+combat_lcpm <- as.data.frame(combat_lcpm)
+```
+
+### Guardar datos combat
+```{r}
+# saveRDS(combat_lcpm, file.path(objectsPath, paste0(prefix, ".combat_lcpm.rds")))
+
+combat_lcpm <- readRDS(
+  file.path(objectsPath, paste0(prefix, ".combat_lcpm.rds"))
+)
+```
+
+
+```{r, fig.width=14, fig.height=6}
+diff_mat <- combat_lcpm - lcpmTMM_biomart
+
+summary(as.vector(diff_mat))
+boxplot(as.data.frame(diff_mat),
+        las = 2, outline = FALSE,
+        main = "Distribución de diferencias por muestra",
+        ylab = "ComBat - CPM log2")
+
+```
+
+## Preprocesamiento
+
+### Density plot
+
+```{r, fig.width=12, fig.height=4}
+# Density plot para microRNA
+par(mfrow = c(1, 2), mar = c(4.1, 4.1, 1.4, 1.8), mgp = c(2.1, 1, 0))
+
+plotDensities2(
+  lcpmTMMnon, title = "A. log-CPMs before filtering", ylim = 0.60,
+  xlab = "log-CPM", cols = colorsConditions$microRNA[samplesMetadata$microRNA]
+)
+
+plotDensities2(
+  combat_lcpm, title = "B. log-CPMs after filtering",
+  xlab = "log-CPM", cols = colorsConditions$microRNA[samplesMetadata$microRNA]
+)
+
+legend("topright", legend = names(colorsConditions$microRNA),
+       fill = colorsConditions$microRNA, cex=0.8)
+```
+
+### PCA conjunto
+biomart combat
+```{r, eval=FLASE, fig.width=14, fig.height=9.5}
+## using correlations instead of covariance: si escalado y no centrado
+PCAall <- prcomp(scale(t(combat_lcpm)), scale. = FALSE, center = FALSE)
+
+p1 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$Condition),
+  palette = colorsConditions$Condition, 
+  legend.col = "Condition",
+  title = "PCA by condition", 
+  point.size = 5
+)
+p2 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$microRNA),
+  palette = colorsConditions$microRNA, 
+  legend.col = "microRNA",
+  title = "PCA by microRNA",
+  point.size = 5
+)
+p3 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$Cell_type),
+  # shape.points = as.factor(samplesMetadataInt$Time),
+  palette = colorsConditions$CellType, 
+  legend.col = "Cell type",
+  title = "PCA by cell type",
+  point.size = 5
+)
+p4 <- plotPCA2(
+PCAall, col.points = as.factor(samplesMetadata$batch),
+  palette = colorsConditions$Experiment, 
+  legend.col = "Batch",
+  title = "PCA by batch",
+point.size = 3
+)
+pt <- ggarrange(
+  plotlist = list(p1, p2, p3, p4), 
+  labels = LETTERS[1:4],
+  ncol = 2, nrow = 2
+)
+
+annotate_figure(
+  pt, 
+  top = text_grob("Using correlation matrix (with scaling)", face = "bold", size = 14)
+)
+```
+Las principales diferencias ahora son por tipo celular y no tanto por batch. 
+NO difrencias por miroRNAs
+
+```{r, fig.width=14, fig.height=9.5}
+## using correlations instead of covariance
+PCAall <- prcomp(t(combat_lcpm), scale. = TRUE, center = TRUE) ## IMPORTANTE EL ESCALADO!!
+
+p1 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$Condition),
+  palette = colorsConditions$Condition, 
+  legend.col = "Condition",
+  title = "PCA by condition"
+)
+p2 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$microRNA),
+  palette = colorsConditions$microRNA, 
+  legend.col = "microRNA",
+  title = "PCA by microRNA"
+)
+p3 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$Cell_type),
+  # shape.points = as.factor(samplesMetadataInt$Time),
+  palette = colorsConditions$CellType, 
+  legend.col = "Cell type",
+  title = "PCA by cell type"
+)
+p4 <- plotPCA2(
+PCAall, col.points = as.factor(samplesMetadata$batch),
+  palette = colorsConditions$Experiment, 
+  legend.col = "Batch",
+  title = "PCA by batch"
+)
+pt <- ggarrange(
+  plotlist = list(p1, p2, p3, p4), 
+  labels = LETTERS[1:4],
+  ncol = 2, nrow = 2
+)
+
+annotate_figure(
+  pt, 
+  top = text_grob("Using correlation matrix (with scaling)", face = "bold", size = 14)
+)
+```
+
+```{r, fig.width=14, fig.height=9.5}
+## using correlations instead of covariance
+PCAall <- prcomp(t(combat_lcpm), scale. = TRUE, center = TRUE) # scale es importante, sobre todo en sc-RNA
+
+p1 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$Samples.ID),
+  palette = colorsConditions$Sample, 
+  legend.col = "Sample",
+  title = "PCA by sample"
+)
+p2 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$microRNA),
+  palette = colorsConditions$microRNA, 
+  legend.col = "miCroRNA",
+  title = "PCA by microRNA"
+)
+p3 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$Cell_type),
+  # shape.points = as.factor(samplesMetadataInt$Time),
+  palette = colorsConditions$CellType, 
+  legend.col = "Cell type",
+  title = "PCA by cell type"
+)
+p4 <- plotPCA2(
+PCAall, col.points = as.factor(samplesMetadata$batch),
+  palette = colorsConditions$Experiment, 
+  legend.col = "Batch",
+  title = "PCA by batch"
+)
+pt <- ggarrange(
+  plotlist = list(p1, p2, p3, p4), 
+  labels = LETTERS[1:4],
+  ncol = 2, nrow = 2
+)
+
+aa <- annotate_figure(
+  pt, 
+  top = text_grob("Using correlation matrix (with scaling)", face = "bold", size = 14)
+)
+aa
+```
+
+
+```{r, eval = FALSE}
+# ggsave(filename = file.path(reportsPath, "pca.cond.without42sample_biomart.combat.png"), plot = aa, width = 12, height = 7.5)
+```
+
+
+```{r, fig.width=14, fig.height=9.5}
+## using correlations instead of covariance
+PCAall <- prcomp(t(combat_lcpm), scale. = TRUE, center = TRUE)
+
+p1 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$Condition),
+  palette = colorsConditions$Condition, pcs = c(1, 3),
+  legend.col = "Condition",
+  title = "PCA by condition"
+)
+p2 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$microRNA),
+  palette = colorsConditions$microRNA, pcs = c(1, 3),
+  legend.col = "microRNA",
+  title = "PCA by microRNA"
+)
+p3 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$Cell_type),
+  # shape.points = as.factor(samplesMetadataInt$Time),
+  palette = colorsConditions$CellType, pcs = c(1, 3),
+  legend.col = "Cell type",
+  title = "PCA by cell type"
+)
+p4 <- plotPCA2(
+PCAall, col.points = as.factor(samplesMetadata$batch),
+  palette = colorsConditions$Experiment, pcs = c(1, 3),
+  legend.col = "Batch",
+  title = "PCA by batch"
+)
+pt <- ggarrange(
+  plotlist = list(p1, p2, p3, p4), 
+  labels = LETTERS[1:4],
+  ncol = 2, nrow = 2
+)
+
+aa <- annotate_figure(
+  pt, 
+  top = text_grob("Using correlation matrix (with scaling)", face = "bold", size = 14)
+)
+aa
+```
+
+
+```{r, fig.width=14, fig.height=9.5}
+## using correlations instead of covariance
+PCAall <- prcomp(t(combat_lcpm), scale. = TRUE, center = TRUE)
+
+p1 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$Condition),
+  palette = colorsConditions$Condition, pcs = c(2, 3),
+  legend.col = "Condition",
+  title = "PCA by condition"
+)
+p2 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$microRNA),
+  palette = colorsConditions$microRNA, pcs = c(2, 3),
+  legend.col = "microRNA",
+  title = "PCA by microRNA"
+)
+p3 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$Cell_type),
+  # shape.points = as.factor(samplesMetadataInt$Time),
+  palette = colorsConditions$CellType, pcs = c(2, 3),
+  legend.col = "Cell type",
+  title = "PCA by cell type"
+)
+p4 <- plotPCA2(
+PCAall, col.points = as.factor(samplesMetadata$batch),
+  palette = colorsConditions$Experiment, pcs = c(2, 3),
+  legend.col = "Batch",
+  title = "PCA by batch"
+)
+pt <- ggarrange(
+  plotlist = list(p1, p2, p3, p4), 
+  labels = LETTERS[1:4],
+  ncol = 2, nrow = 2
+)
+
+aa <- annotate_figure(
+  pt, 
+  top = text_grob("Using correlation matrix (with scaling)", face = "bold", size = 14)
+)
+aa
+```
+
+
+
+```{r, eval = FALSE}
+ggsave(filename = file.path(reportsPath, "pca.cond.2.3.without42sample_biomart.combat.png"), plot = aa, width = 12, height = 7.5)
+```
+
+```{r, fig.width=14, fig.height=9.5}
+## using correlations instead of covariance
+PCAall <- prcomp(t(combat_lcpm), scale. = TRUE, center = TRUE)
+
+p1 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$Samples.ID),
+  palette = colorsConditions$Sample, pcs = c(1, 4),
+  legend.col = "Sample",
+  title = "PCA by sample"
+)
+p2 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$microRNA),
+  palette = colorsConditions$microRNA, pcs = c(1, 4),
+  legend.col = "microRNA",
+  title = "PCA by microRNA"
+)
+p3 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$Cell_type),
+  # shape.points = as.factor(samplesMetadataInt$Time),
+  palette = colorsConditions$CellType, pcs = c(1, 4),
+  legend.col = "Cell type",
+  title = "PCA by cell type"
+)
+p4 <- plotPCA2(
+PCAall, col.points = as.factor(samplesMetadata$batch),
+  palette = colorsConditions$Experiment, pcs = c(1, 4),
+  legend.col = "Batch",
+  title = "PCA by batch"
+)
+pt <- ggarrange(
+  plotlist = list(p1, p2, p3, p4), 
+  labels = LETTERS[1:4],
+  ncol = 2, nrow = 2
+)
+
+aa <- annotate_figure(
+  pt, 
+  top = text_grob("Using correlation matrix (with scaling)", face = "bold", size = 14)
+)
+aa
+```
+
+
+```{r, fig.width=12, fig.height=8}
+factoextra::fviz_eig(PCAall) + ggtitle("Explained variance") + 
+  theme(plot.title = element_text(face = "bold"))
+```
+
+
+```{r, eval=FALSE, fig.width=14, fig.height=9.5}
+## using covariance: no scaling
+PCAall <- prcomp(t(combat_lcpm), scale. = FALSE) ## siempre escalar!!
+
+p1 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$Condition),
+  palette = colorsConditions$Condition, 
+  legend.col = "Condition",
+  title = "PCA by condition"
+)
+p2 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$microRNA),
+  palette = colorsConditions$microRNA, 
+  legend.col = "microRNA",
+  title = "PCA by microRNA"
+)
+p3 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$Cell_type),
+  # shape.points = as.factor(samplesMetadataInt$Time),
+  palette = colorsConditions$CellType, 
+  legend.col = "Cell type",
+  title = "PCA by cell type"
+)
+p4 <- plotPCA2(
+PCAall, col.points = as.factor(samplesMetadata$batch),
+  palette = colorsConditions$Experiment, 
+  legend.col = "Batch",
+  title = "PCA by batch"
+)
+pt <- ggarrange(
+  plotlist = list(p1, p2, p3, p4), 
+  labels = LETTERS[1:4],
+  ncol = 2, nrow = 2
+)
+
+annotate_figure(
+  pt, 
+  top = text_grob("Using correlation matrix (with no scaling)", face = "bold", size = 14)
+)
+```
+
+```{r, fig.width=12, fig.height=8}
+factoextra::fviz_eig(PCAall) + ggtitle("Explained variance") + 
+  theme(plot.title = element_text(face = "bold"))
+```
+
+### PCA por subconjuntos
+
+Hasta ahora hemos hecho el análisis del PCA con todas las muestras juntas (cDC1 + cDC2), pero quieres repetirlo separando por tipo celular y analizar cada grupo por separado.
+Ya tenemos los logcpmTMM y samplemetada con CellType.
+Por ello, procedemos de la siguiente manera:
+
+Crear subconjuntos de datos por tipo celular
+```{r}
+samplesMetadata$cols_lcpmTMM <- paste(
+  gsub("-", "_", samplesMetadata$Samples.ID),      # reemplaza - por _
+  gsub("-", "_", samplesMetadata$microRNA),       # reemplaza - por _
+  sep = "_"
+)
+#Comporbar
+all(samplesMetadata$cols_lcpmTMM %in% colnames(combat_lcpm))
+```
+
+```{r}
+# Subconjunto cDC1
+samples_cDC1 <- samplesMetadata$cols_lcpmTMM[samplesMetadata$Cell_type == "cDC1"]
+lcpmTMM_cDC1.combat <- combat_lcpm[, samples_cDC1]
+metadata_cDC1 <- samplesMetadata[samplesMetadata$Cell_type == "cDC1", ]
+
+# Subconjunto cDC2
+samples_cDC2 <- samplesMetadata$cols_lcpmTMM[samplesMetadata$Cell_type == "cDC2"]
+lcpmTMM_cDC2.combat <- combat_lcpm[, samples_cDC2]
+metadata_cDC2 <- samplesMetadata[samplesMetadata$Cell_type == "cDC2", ]
+```
+
+
+#### cDC1
+
+```{r, fig.width=14, fig.height=9.5}
+## using correlations instead of covariance
+PCAall <- prcomp(t(lcpmTMM_cDC1.combat), scale. = TRUE) ## IMPORTANTE EL ESCALADO!!
+
+p1 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC1$Condition),
+  palette = colorsConditions$Condition, 
+  legend.col = "Condition",
+  title = "PCA by condition"
+)
+p2 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC1$microRNA),
+  palette = colorsConditions$microRNA, 
+  legend.col = "microRNA",
+  title = "PCA by microRNA"
+)
+p3 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC1$Cell_type),
+  # shape.points = as.factor(samplesMetadataInt$Time),
+  palette = colorsConditions$CellType, 
+  legend.col = "Cell type",
+  title = "PCA by cell type"
+)
+p4 <- plotPCA2(
+PCAall, col.points = as.factor(metadata_cDC1$batch),
+  palette = colorsConditions$Experiment, 
+  legend.col = "Batch",
+  title = "PCA by batch"
+)
+pt <- ggarrange(
+  plotlist = list(p1, p2, p3, p4), 
+  labels = LETTERS[1:4],
+  ncol = 2, nrow = 2
+)
+
+annotate_figure(
+  pt, 
+  top = text_grob("Using correlation matrix (with scaling)", face = "bold", size = 14)
+)
+```
+
+```{r, fig.width=14, fig.height=9.5}
+## using correlations instead of covariance
+PCAall <- prcomp(t(lcpmTMM_cDC1.combat), scale. = TRUE, center = TRUE) ## IMPORTANTE EL ESCALADO!!
+
+p1 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC1$Condition),
+  palette = colorsConditions$Condition, 
+  legend.col = "Condition",
+  title = "PCA by condition"
+)
+p2 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC1$microRNA),
+  palette = colorsConditions$microRNA, 
+  legend.col = "microRNA",
+  title = "PCA by microRNA"
+)
+p3 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC1$Cell_type),
+  # shape.points = as.factor(samplesMetadataInt$Time),
+  palette = colorsConditions$CellType, 
+  legend.col = "Cell type",
+  title = "PCA by cell type"
+)
+p4 <- plotPCA2(
+PCAall, col.points = as.factor(metadata_cDC1$batch),
+  palette = colorsConditions$Experiment, 
+  legend.col = "Batch",
+  title = "PCA by batch"
+)
+pt <- ggarrange(
+  plotlist = list(p1, p2, p3, p4), 
+  labels = LETTERS[1:4],
+  ncol = 2, nrow = 2
+)
+
+annotate_figure(
+  pt, 
+  top = text_grob("cDC1: Using correlation matrix (with scaling)", face = "bold", size = 14)
+)
+```
+
+```{r, eval = FALSE}
+# ggsave(filename = file.path(reportsPath, "pca.cond.without42sample_CDC1.png"), plot = aa, width = 12, height = 7.5)
+```
+
+
+```{r, fig.width=14, fig.height=9.5}
+## using correlations instead of covariance
+PCAall <- prcomp(t(lcpmTMM_cDC1.combat), scale. = TRUE)
+
+p1 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC1$Condition),
+  palette = colorsConditions$Condition, pcs = c(1, 3),
+  legend.col = "Condition",
+  title = "PCA by condition"
+)
+p2 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC1$microRNA),
+  palette = colorsConditions$microRNA, pcs = c(1, 3),
+  legend.col = "microRNA",
+  title = "PCA by microRNA"
+)
+p3 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC1$Cell_type),
+  # shape.points = as.factor(samplesMetadataInt$Time),
+  palette = colorsConditions$CellType, pcs = c(1, 3),
+  legend.col = "Cell type",
+  title = "PCA by cell type"
+)
+p4 <- plotPCA2(
+PCAall, col.points = as.factor(metadata_cDC1$batch),
+  palette = colorsConditions$Experiment, pcs = c(1, 3),
+  legend.col = "Batch",
+  title = "PCA by batch"
+)
+pt <- ggarrange(
+  plotlist = list(p1, p2, p3, p4), 
+  labels = LETTERS[1:4],
+  ncol = 2, nrow = 2
+)
+
+aa <- annotate_figure(
+  pt, 
+  top = text_grob("cDC1: Using correlation matrix (with scaling)", face = "bold", size = 14)
+)
+aa
+```
+
+
+```{r, fig.width=14, fig.height=9.5}
+## using correlations instead of covariance
+PCAall <- prcomp(t(lcpmTMM_cDC1.combat), scale. = TRUE)
+
+p1 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC1$Condition),
+  palette = colorsConditions$Condition, pcs = c(2, 3),
+  legend.col = "Condition",
+  title = "PCA by condition"
+)
+p2 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC1$microRNA),
+  palette = colorsConditions$microRNA, pcs = c(2, 3),
+  legend.col = "microRNA",
+  title = "PCA by microRNA"
+)
+p3 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC1$Cell_type),
+  # shape.points = as.factor(samplesMetadataInt$Time),
+  palette = colorsConditions$CellType, pcs = c(2, 3),
+  legend.col = "Cell type",
+  title = "PCA by cell type"
+)
+p4 <- plotPCA2(
+PCAall, col.points = as.factor(metadata_cDC1$batch),
+  palette = colorsConditions$Experiment, pcs = c(2, 3),
+  legend.col = "Batch",
+  title = "PCA by batch"
+)
+pt <- ggarrange(
+  plotlist = list(p1, p2, p3, p4), 
+  labels = LETTERS[1:4],
+  ncol = 2, nrow = 2
+)
+
+aa <- annotate_figure(
+  pt, 
+  top = text_grob("cDC1: Using correlation matrix (with scaling)", face = "bold", size = 14)
+)
+aa
+```
+
+
+
+```{r, eval = FALSE}
+ggsave(filename = file.path(reportsPath, "pca.cond.2.3.without42sample_cDC1.combat.png"), plot = aa, width = 12, height = 7.5)
+```
+
+```{r, fig.width=14, fig.height=9.5}
+## using correlations instead of covariance
+PCAall <- prcomp(t(lcpmTMM_cDC1.combat), scale. = TRUE)
+
+p1 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC1$Samples.ID),
+  palette = colorsConditions$Sample, pcs = c(1, 4),
+  legend.col = "Sample",
+  title = "PCA by sample"
+)
+p2 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC1$microRNA),
+  palette = colorsConditions$microRNA, pcs = c(1, 4),
+  legend.col = "microRNA",
+  title = "PCA by microRNA"
+)
+p3 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC1$Cell_type),
+  # shape.points = as.factor(samplesMetadataInt$Time),
+  palette = colorsConditions$CellType, pcs = c(1, 4),
+  legend.col = "Cell type",
+  title = "PCA by cell type"
+)
+p4 <- plotPCA2(
+PCAall, col.points = as.factor(metadata_cDC1$batch),
+  palette = colorsConditions$Experiment, pcs = c(1, 4),
+  legend.col = "Batch",
+  title = "PCA by batch"
+)
+pt <- ggarrange(
+  plotlist = list(p1, p2, p3, p4), 
+  labels = LETTERS[1:4],
+  ncol = 2, nrow = 2
+)
+
+aa <- annotate_figure(
+  pt, 
+  top = text_grob("cDC1: Using correlation matrix (with scaling)", face = "bold", size = 14)
+)
+aa
+```
+
+
+```{r, fig.width=12, fig.height=8}
+factoextra::fviz_eig(PCAall) + ggtitle("Explained variance") + 
+  theme(plot.title = element_text(face = "bold"))
+```
+
+
+```{r, eval=FALSE, fig.width=14, fig.height=9.5}
+## using covariance: no scaling
+PCAall <- prcomp(t(lcpmTMM_cDC1.combat), scale. = FALSE) ## siempre escalar!!
+
+p1 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC1$Condition),
+  palette = colorsConditions$Condition, 
+  legend.col = "Condition",
+  title = "PCA by condition"
+)
+p2 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC1$microRNA),
+  palette = colorsConditions$microRNA, 
+  legend.col = "microRNA",
+  title = "PCA by microRNA"
+)
+p3 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC1$Cell_type),
+  # shape.points = as.factor(samplesMetadataInt$Time),
+  palette = colorsConditions$CellType, 
+  legend.col = "Cell type",
+  title = "PCA by cell type"
+)
+p4 <- plotPCA2(
+PCAall, col.points = as.factor(metadata_cDC1$batch),
+  palette = colorsConditions$Experiment, 
+  legend.col = "Batch",
+  title = "PCA by batch"
+)
+pt <- ggarrange(
+  plotlist = list(p1, p2, p3, p4), 
+  labels = LETTERS[1:4],
+  ncol = 2, nrow = 2
+)
+
+annotate_figure(
+  pt, 
+  top = text_grob("cDC1: Using correlation matrix (with no scaling)", face = "bold", size = 14)
+)
+```
+
+```{r, fig.width=12, fig.height=8}
+factoextra::fviz_eig(PCAall) + ggtitle("Explained variance") + 
+  theme(plot.title = element_text(face = "bold"))
+```
+#### cDC2
+
+```{r, fig.width=14, fig.height=9.5}
+## using correlations instead of covariance
+PCAall <- prcomp(t(lcpmTMM_cDC2.combat), scale. = TRUE) ## IMPORTANTE EL ESCALADO!!
+
+p1 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC2$Condition),
+  palette = colorsConditions$Condition, 
+  legend.col = "Condition",
+  title = "PCA by condition"
+)
+p2 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC2$microRNA),
+  palette = colorsConditions$microRNA, 
+  legend.col = "microRNA",
+  title = "PCA by microRNA"
+)
+p3 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC2$Cell_type),
+  # shape.points = as.factor(samplesMetadataInt$Time),
+  palette = colorsConditions$CellType, 
+  legend.col = "Cell type",
+  title = "PCA by cell type"
+)
+p4 <- plotPCA2(
+PCAall, col.points = as.factor(metadata_cDC2$batch),
+  palette = colorsConditions$Experiment, 
+  legend.col = "Batch",
+  title = "PCA by batch"
+)
+pt <- ggarrange(
+  plotlist = list(p1, p2, p3, p4), 
+  labels = LETTERS[1:4],
+  ncol = 2, nrow = 2
+)
+
+annotate_figure(
+  pt, 
+  top = text_grob("cDC2: Using correlation matrix (with scaling)", face = "bold", size = 14)
+)
+```
+
+```{r, fig.width=14, fig.height=9.5}
+## using correlations instead of covariance
+PCAall <- prcomp(t(lcpmTMM_cDC2.combat), scale. = TRUE, center = TRUE) ## IMPORTANTE EL ESCALADO!!
+
+p1 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC2$Condition),
+  palette = colorsConditions$Condition, 
+  legend.col = "Condition",
+  title = "PCA by condition"
+)
+p2 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC2$microRNA),
+  palette = colorsConditions$microRNA, 
+  legend.col = "microRNA",
+  title = "PCA by microRNA"
+)
+p3 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC2$Cell_type),
+  # shape.points = as.factor(samplesMetadataInt$Time),
+  palette = colorsConditions$CellType, 
+  legend.col = "Cell type",
+  title = "PCA by cell type"
+)
+p4 <- plotPCA2(
+PCAall, col.points = as.factor(metadata_cDC2$batch),
+  palette = colorsConditions$Experiment, 
+  legend.col = "Batch",
+  title = "PCA by batch"
+)
+pt <- ggarrange(
+  plotlist = list(p1, p2, p3, p4), 
+  labels = LETTERS[1:4],
+  ncol = 2, nrow = 2
+)
+
+annotate_figure(
+  pt, 
+  top = text_grob("cDC2: Using correlation matrix (with scaling)", face = "bold", size = 14)
+)
+```
+
+```{r, fig.width=14, fig.height=9.5}
+## using correlations instead of covariance
+PCAall <- prcomp(t(lcpmTMM_cDC2.combat), scale. = TRUE, center = TRUE) ## IMPORTANTE EL ESCALADO!!
+
+p1 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC2$Condition),
+  palette = colorsConditions$Condition, 
+  legend.col = "Condition",
+  title = "PCA by condition"
+)
+p2 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC2$microRNA),
+  palette = colorsConditions$microRNA, 
+  legend.col = "microRNA",
+  title = "PCA by microRNA"
+)
+p3 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC2$Cell_type),
+  # shape.points = as.factor(samplesMetadataInt$Time),
+  palette = colorsConditions$CellType, 
+  legend.col = "Cell type",
+  title = "PCA by cell type"
+)
+p4 <- plotPCA2(
+PCAall, col.points = as.factor(metadata_cDC2$Experiment),
+  palette = colorsConditions$Experiment, 
+  legend.col = "Batch",
+  title = "PCA by batch"
+)
+pt <- ggarrange(
+  plotlist = list(p1, p2, p3, p4), 
+  labels = LETTERS[1:4],
+  ncol = 2, nrow = 2
+)
+
+annotate_figure(
+  pt, 
+  top = text_grob("cDC2: Using correlation matrix (with scaling)", face = "bold", size = 14)
+)
+```
+
+```{r, eval = FALSE}
+# ggsave(filename = file.path(reportsPath, "pca.cond.without42sample_CDC2combat.png"), plot = aa, width = 12, height = 7.5)
+```
+
+
+```{r, fig.width=14, fig.height=9.5}
+## using correlations instead of covariance
+PCAall <- prcomp(t(lcpmTMM_cDC2.combat), scale. = TRUE)
+
+p1 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC2$Condition),
+  palette = colorsConditions$Condition, pcs = c(1, 3),
+  legend.col = "Condition",
+  title = "PCA by condition"
+)
+p2 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC2$microRNA),
+  palette = colorsConditions$microRNA, pcs = c(1, 3),
+  legend.col = "microRNA",
+  title = "PCA by microRNA"
+)
+p3 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC2$Cell_type),
+  # shape.points = as.factor(samplesMetadataInt$Time),
+  palette = colorsConditions$CellType, pcs = c(1, 3),
+  legend.col = "Cell type",
+  title = "PCA by cell type"
+)
+p4 <- plotPCA2(
+PCAall, col.points = as.factor(metadata_cDC2$batch),
+  palette = colorsConditions$Experiment, pcs = c(1, 3),
+  legend.col = "Batch",
+  title = "PCA by batch"
+)
+pt <- ggarrange(
+  plotlist = list(p1, p2, p3, p4), 
+  labels = LETTERS[1:4],
+  ncol = 2, nrow = 2
+)
+
+aa <- annotate_figure(
+  pt, 
+  top = text_grob("cDC2: Using correlation matrix (with scaling)", face = "bold", size = 14)
+)
+aa
+```
+
+
+```{r, fig.width=14, fig.height=9.5}
+## using correlations instead of covariance
+PCAall <- prcomp(t(lcpmTMM_cDC2.combat), scale. = TRUE)
+
+p1 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC2$Condition),
+  palette = colorsConditions$Condition, pcs = c(2, 3),
+  legend.col = "Condition",
+  title = "PCA by condition"
+)
+p2 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC2$microRNA),
+  palette = colorsConditions$microRNA, pcs = c(2, 3),
+  legend.col = "microRNA",
+  title = "PCA by microRNA"
+)
+p3 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC2$Cell_type),
+  # shape.points = as.factor(samplesMetadataInt$Time),
+  palette = colorsConditions$CellType, pcs = c(2, 3),
+  legend.col = "Cell type",
+  title = "PCA by cell type"
+)
+p4 <- plotPCA2(
+PCAall, col.points = as.factor(metadata_cDC2$batch),
+  palette = colorsConditions$Experiment, pcs = c(2, 3),
+  legend.col = "Batch",
+  title = "PCA by batch"
+)
+pt <- ggarrange(
+  plotlist = list(p1, p2, p3, p4), 
+  labels = LETTERS[1:4],
+  ncol = 2, nrow = 2
+)
+
+aa <- annotate_figure(
+  pt, 
+  top = text_grob("cDC2: Using correlation matrix (with scaling)", face = "bold", size = 14)
+)
+aa
+```
+
+
+
+```{r, eval = FALSE}
+ggsave(filename = file.path(reportsPath, "pca.cond.2.3.without42sample_cDC2.png"), plot = aa, width = 12, height = 7.5)
+```
+
+```{r, fig.width=14, fig.height=9.5}
+## using correlations instead of covariance
+PCAall <- prcomp(t(lcpmTMM_cDC2.combat), scale. = TRUE)
+
+p1 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC2$Samples.ID),
+  palette = colorsConditions$Sample, pcs = c(1, 4),
+  legend.col = "Sample",
+  title = "PCA by sample"
+)
+p2 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC2$microRNA),
+  palette = colorsConditions$microRNA, pcs = c(1, 4),
+  legend.col = "microRNA",
+  title = "PCA by microRNA"
+)
+p3 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC2$Cell_type),
+  # shape.points = as.factor(samplesMetadataInt$Time),
+  palette = colorsConditions$CellType, pcs = c(1, 4),
+  legend.col = "Cell type",
+  title = "PCA by cell type"
+)
+p4 <- plotPCA2(
+PCAall, col.points = as.factor(metadata_cDC2$batch),
+  palette = colorsConditions$Experiment, pcs = c(1, 4),
+  legend.col = "Batch",
+  title = "PCA by batch"
+)
+pt <- ggarrange(
+  plotlist = list(p1, p2, p3, p4), 
+  labels = LETTERS[1:4],
+  ncol = 2, nrow = 2
+)
+
+aa <- annotate_figure(
+  pt, 
+  top = text_grob("cDC2: Using correlation matrix (with scaling)", face = "bold", size = 14)
+)
+aa
+```
+
+
+```{r, fig.width=12, fig.height=8}
+factoextra::fviz_eig(PCAall) + ggtitle("Explained variance") + 
+  theme(plot.title = element_text(face = "bold"))
+```
+
+
+```{r, eval=FALSE, fig.width=14, fig.height=9.5}
+## using covariance: no scaling
+PCAall <- prcomp(t(lcpmTMM_cDC2.combat), scale. = FALSE) ## siempre escalar!!
+
+p1 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC2$Condition),
+  palette = colorsConditions$Condition, 
+  legend.col = "Condition",
+  title = "PCA by condition"
+)
+p2 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC2$microRNA),
+  palette = colorsConditions$microRNA, 
+  legend.col = "microRNA",
+  title = "PCA by microRNA"
+)
+p3 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC2$Cell_type),
+  # shape.points = as.factor(samplesMetadataInt$Time),
+  palette = colorsConditions$CellType, 
+  legend.col = "Cell type",
+  title = "PCA by cell type"
+)
+p4 <- plotPCA2(
+PCAall, col.points = as.factor(metadata_cDC2$batch),
+  palette = colorsConditions$Experiment, 
+  legend.col = "Batch",
+  title = "PCA by batch"
+)
+pt <- ggarrange(
+  plotlist = list(p1, p2, p3, p4), 
+  labels = LETTERS[1:4],
+  ncol = 2, nrow = 2
+)
+
+annotate_figure(
+  pt, 
+  top = text_grob("cDC2: Using correlation matrix (with no scaling)", face = "bold", size = 14)
+)
+```
+
+```{r, fig.width=12, fig.height=8}
+factoextra::fviz_eig(PCAall) + ggtitle("Explained variance") + 
+  theme(plot.title = element_text(face = "bold"))
+```
+
+## Contraste de hipótesis
+
+### Subset metadata
+
+```{r}
+get_matched_counts <- function(raw_counts, sample_metadata, sample_id_col = "Samples.ID") {
+  matched_samples <- sapply(sample_metadata[[sample_id_col]], function(id) {
+    match <- grep(paste0("^", id, "_"), colnames(raw_counts), value = TRUE)
+    if (length(match) == 1) {
+      return(match)
+    } else {
+      warning(paste("No match or multiple matches found for sample:", id))
+      return(NA)
+    }
+  })
+  
+  # Filtrar NAs
+  matched_samples <- matched_samples[!is.na(matched_samples)]
+  
+  # Alinear metadatos
+  aligned_metadata <- sample_metadata[
+    sample_metadata[[sample_id_col]] %in% sub("_.*", "", matched_samples),
+  ]
+  
+  # Asegurarse de que el orden de muestras coincide
+  aligned_metadata <- aligned_metadata[match(sub("_.*", "", matched_samples), aligned_metadata[[sample_id_col]]), ]
+  
+  # Devolver lista con datos listos
+  list(
+    counts = raw_counts[, matched_samples],
+    metadata = aligned_metadata
+  )
+}
+
+```
+
+```{r}
+## cDC1
+samplesMetadata.cDC1s <- samplesMetadata %>% filter(Cell_type == "cDC1")
+
+# Obtener counts y metadata alineados
+alignedData.cDC1 <- get_matched_counts(rawCountsFGA_biomart, samplesMetadata.cDC1s)
+
+# Crear DGEList
+DGEfiltData.cDC1s <- DGEList(
+  counts = alignedData.cDC1$counts,
+  samples = alignedData.cDC1$metadata,
+  group = alignedData.cDC1$metadata$microRNA
+)
+DGEfiltData.cDC1s <- calcNormFactors(DGEfiltData.cDC1s, method = "TMM")
+```
+
+
+```{r}
+# cDC2
+samplesMetadata.cDC2s <- samplesMetadata %>% filter(Cell_type == "cDC2")
+
+
+alignedData.cDC2 <- get_matched_counts(rawCountsFGA_biomart, samplesMetadata.cDC2s)
+
+
+DGEfiltData.cDC2s <- DGEList(
+  counts = alignedData.cDC2$counts,
+  samples = alignedData.cDC2$metadata,
+  group = alignedData.cDC2$metadata$microRNA
+)
+
+DGEfiltData.cDC2s <- calcNormFactors(DGEfiltData.cDC2s, method = "TMM")
+```
+
+### limma + voom
+
+#### SIN INTERCEPTO
+Primero se realiza un diseño sin intercepto.
+Esto genera una matriz de diseño que tiene una columna por cada condición (microRNA), sin intercepto. Es decir, permite comparar directamente cualquier combinación de condiciones (manual o automáticamente).
+
+##### cDC1
+###### Ajuste del modelo
+```{r, fig.width=14, fig.height=9.5}
+# Normalización de los datos
+samplesMetadata.cDC1s$batch <- as.factor(samplesMetadata.cDC1s$batch)
+samplesMetadata.cDC1s$microRNA <- droplevels(samplesMetadata.cDC1s$microRNA)
+levels(samplesMetadata.cDC1s$microRNA) <- make.names(levels(samplesMetadata.cDC1s$microRNA))
+
+#  Diseño sin intercepto
+mDesign.cDC1.noInt <- model.matrix(~ 0 + microRNA, data = samplesMetadata.cDC1s)
+colnames(mDesign.cDC1.noInt) <- levels(samplesMetadata.cDC1s$microRNA)
+
+# 3. Voom
+DGEfiltData.cDC1s.noInt.Voom <- voom(DGEfiltData.cDC1s, mDesign.cDC1.noInt, plot = TRUE)
+
+# 4. Correcion batch con combat
+voom.combat.cDC1s <- ComBat(
+  dat   = DGEfiltData.cDC1s.noInt.Voom$E, 
+  batch = samplesMetadata.cDC1s$batch, 
+  mod   = NULL  # samplesMetadata.cDC1s$microRNA salen más genes
+)
+
+# Sustituir la matriz corregida en el objeto voom
+DGEfiltData.cDC1s.noInt.Voom$E <- voom.combat.cDC1s
+
+### 5. Ajuste lineal con limma
+fit.cDC1.noInt.combat <- lmFit(DGEfiltData.cDC1s.noInt.Voom, mDesign.cDC1.noInt)
+```
+
+```{r}
+plotPCA(DGEfiltData.cDC1s.noInt.Voom$E, batch = samplesMetadata.cDC1s$batch)
+
+
+pr <- prcomp(t(DGEfiltData.cDC1s.noInt.Voom$E))
+plot(pr$x[,1], pr$x[,2],
+     col = samplesMetadata.cDC1s$batch,
+     pch = 19,
+     xlab = "PC1", ylab = "PC2")
+
+```
+
+
+Guardar plot
+```{r}
+# png("voom_plot_cDC1.png", width = 800, height = 600)
+# DGEfiltData.cDC1s.noInt.Voom <- voom(DGEfiltData.cDC1s, mDesign.cDC1.noInt, plot = TRUE)
+# dev.off()
+```
+
+```{r}
+# Definicion de constrastes
+comparisons.cDC1s.noInt.combat <- makeContrasts(
+  miR100_vs_EV   = miR.100   - Empty,
+  miR184_vs_EV   = miR.184   - Empty,
+  miR187_vs_EV   = miR.187   - Empty,
+  miR503b_vs_EV  = miR.503b  - Empty,
+  levels = mDesign.cDC1.noInt
+)
+
+```
+
+Aqui como estamos en un modelo sin intercepto, podríamos hacer los contrastes que quisiéramos, incluso miR100 vs miR187 si nos interesase (no es el caso).
+
+```{r}
+# Constraste + ebayes
+resList.cDC1s.noInt.combat <- contrasts.fit(fit.cDC1.noInt.combat, contrasts = comparisons.cDC1s.noInt.combat)
+
+resList.cDC1s.noInt.combat <- eBayes(resList.cDC1s.noInt.combat)
+
+summary(decideTests(resList.cDC1s.noInt.combat))
+```
+
+###### Resultados
+
+```{r}
+topTable(resList.cDC1s.noInt.combat, coef = "miR100_vs_EV", number = 20)
+topTable(resList.cDC1s.noInt.combat)
+
+# Genes DEG para miR.100 es lo mismo que con funcion decideTests
+sum(topTable(resList.cDC1s.noInt.combat, coef = "miR100_vs_EV", number = Inf)$adj.P.Val < 0.05)
+sum(topTable(resList.cDC1s.noInt.combat, coef = "miR184_vs_EV", number = Inf)$adj.P.Val < 0.05)
+sum(topTable(resList.cDC1s.noInt.combat, coef = "miR187_vs_EV", number = Inf)$adj.P.Val < 0.05)
+sum(topTable(resList.cDC1s.noInt.combat, coef = "miR503b_vs_EV", number = Inf)$adj.P.Val < 0.05)
+```
+
+```{r}
+# Lista de contrastes que quieres analizar
+contrastes <- c("miR100_vs_EV", "miR184_vs_EV", "miR187_vs_EV", "miR503b_vs_EV")
+
+# Bucle para contar y mostrar los DEGs en cada contraste
+for (c in contrastes) {
+  tt <- topTable(resList.cDC1s.noInt.combat, coef = c, number = Inf)
+  nDEG <- sum(tt$adj.P.Val < 0.05)
+  cat(c, ": ", nDEG, " genes significativos (adj.P.Val < 0.05)\n", sep = "")
+}
+```
+
+###### Guardar reultados
+
+```{r}
+# write.csv(topTable(resList.cDC1s.noInt.combat, coef = "miR100_vs_EV", number = Inf),
+#           file = "DEGs_miR100_vs_EV.csv")
+
+```
+
+
+##### cDC2
+###### Ajuste del modelo
+```{r, fig.width=14, fig.height=9.5}
+# Normalización de los datos
+samplesMetadata.cDC2s$batch <- as.factor(samplesMetadata.cDC2s$batch)
+samplesMetadata.cDC2s$microRNA <- droplevels(samplesMetadata.cDC2s$microRNA)
+levels(samplesMetadata.cDC2s$microRNA) <- make.names(levels(samplesMetadata.cDC2s$microRNA))
+
+#  Diseño sin intercepto
+mDesign.cDC2.noInt <- model.matrix(~ 0 + microRNA, data = samplesMetadata.cDC2s)
+colnames(mDesign.cDC2.noInt) <- levels(samplesMetadata.cDC2s$microRNA)
+
+# 3. Voom
+DGEfiltData.cDC2s.noInt.Voom <- voom(DGEfiltData.cDC2s, mDesign.cDC2.noInt, plot = TRUE)
+
+# 4. Correcion batch con combat
+voom.combat.cDC2s <- ComBat(
+  dat   = DGEfiltData.cDC2s.noInt.Voom$E, 
+  batch = samplesMetadata.cDC2s$batch, 
+  mod   = NULL # samplesMetadata.cDC2s$microRNA salen más genes
+)
+
+# Sustituir la matriz corregida en el objeto voom
+DGEfiltData.cDC2s.noInt.Voom$E <- voom.combat.cDC2s
+
+### 5. Ajuste lineal con limma
+fit.cDC2.noInt.combat <- lmFit(DGEfiltData.cDC2s.noInt.Voom, mDesign.cDC2.noInt)
+```
+
+```{r}
+plotPCA(DGEfiltData.cDC2s.noInt.Voom$E, batch = samplesMetadata.cDC2s$batch)
+
+
+pr <- prcomp(t(DGEfiltData.cDC2s.noInt.Voom$E))
+plot(pr$x[,1], pr$x[,2],
+     col = samplesMetadata.cDC2s$batch,
+     pch = 19,
+     xlab = "PC1", ylab = "PC2")
+
+```
+
+
+Guardar plot
+```{r}
+# png("voom_plot_cDC2.png", width = 800, height = 600)
+# DGEfiltData.cDC1s.noInt.Voom <- voom(DGEfiltData.cDC2s, mDesign.cDC2.noInt, plot = TRUE)
+# dev.off()
+```
+
+```{r}
+# Definicion de constrastes
+comparisons.cDC2s.noInt.combat <- makeContrasts(
+  miR100_vs_EV   = miR.100   - Empty,
+  miR184_vs_EV   = miR.184   - Empty,
+  miR187_vs_EV   = miR.187   - Empty,
+  miR486_vs_EV  = miR.486  - Empty,
+  miR503b_vs_EV  = miR.503b  - Empty,
+  levels = mDesign.cDC2.noInt
+)
+
+```
+
+Aqui como estamos en un modelo sin intercepto, podríamos hacer los contrastes que quisiéramos, incluso miR100 vs miR187 si nos interesase (no es el caso).
+
+```{r}
+# Constraste + ebayes
+resList.cDC2s.noInt.combat <- contrasts.fit(fit.cDC2.noInt.combat, contrasts = comparisons.cDC2s.noInt.combat)
+
+resList.cDC2s.noInt.combat <- eBayes(resList.cDC2s.noInt.combat)
+
+summary(decideTests(resList.cDC2s.noInt.combat))
+```
+
+###### Resultados
+
+```{r}
+topTable(resList.cDC2s.noInt.combat, coef = "miR100_vs_EV", number = 20)
+topTable(resList.cDC2s.noInt.combat)
+
+# Genes DEG para miR.100 es lo mismo que con funcion decideTests
+sum(topTable(resList.cDC2s.noInt.combat, coef = "miR100_vs_EV", number = Inf)$adj.P.Val < 0.05)
+sum(topTable(resList.cDC2s.noInt.combat, coef = "miR184_vs_EV", number = Inf)$adj.P.Val < 0.05)
+sum(topTable(resList.cDC2s.noInt.combat, coef = "miR187_vs_EV", number = Inf)$adj.P.Val < 0.05)
+sum(topTable(resList.cDC2s.noInt.combat, coef = "miR503b_vs_EV", number = Inf)$adj.P.Val < 0.05)
+```
+
+```{r}
+# Lista de contrastes que quieres analizar
+contrastes <- c("miR100_vs_EV", "miR184_vs_EV", "miR187_vs_EV", "miR486_vs_EV", "miR503b_vs_EV")
+
+# Bucle para contar y mostrar los DEGs en cada contraste
+for (c in contrastes) {
+  tt <- topTable(resList.cDC2s.noInt.combat, coef = c, number = Inf)
+  nDEG <- sum(tt$adj.P.Val < 0.05)
+  cat(c, ": ", nDEG, " genes significativos (adj.P.Val < 0.05)\n", sep = "")
+}
+```
+
+###### Guardar reultados
+
+```{r}
+# write.csv(topTable(resList.cDC2s.noInt.combat, coef = "miR100_vs_EV", number = Inf),
+#           file = "DEGs_miR100_vs_EV.csv")
+
+```
+
+
+#### SIN INTERCEPTO + covariable (batch)
+
+##### cDC1
+###### Ajuste del modelo
+```{r, fig.width=14, fig.height=9.5}
+# Normalización de los datos
+samplesMetadata.cDC1s$batch <- as.factor(samplesMetadata.cDC1s$batch)
+samplesMetadata.cDC1s$microRNA <- droplevels(samplesMetadata.cDC1s$microRNA)
+levels(samplesMetadata.cDC1s$microRNA) <- make.names(levels(samplesMetadata.cDC1s$microRNA))
+
+#  Diseño sin intercepto
+mDesign.cDC1.noInt.batch <- model.matrix(~ 0 + microRNA + batch, data = samplesMetadata.cDC1s)
+colnames(mDesign.cDC1.noInt) <- levels(samplesMetadata.cDC1s$microRNA)
+colnames(mDesign.cDC1.noInt.batch) <- make.names(colnames(mDesign.cDC1.noInt.batch))
+
+# 3. Voom
+DGEfiltData.cDC1s.noInt.Voom <- voom(DGEfiltData.cDC1s, mDesign.cDC1.noInt.batch, plot = TRUE)
+
+# 4. Correcion batch con combat
+voom.combat.cDC1s <- ComBat(
+  dat   = DGEfiltData.cDC1s.noInt.Voom$E, 
+  batch = samplesMetadata.cDC1s$batch, 
+  mod   = NULL 
+)
+
+# Sustituir la matriz corregida en el objeto voom
+DGEfiltData.cDC1s.noInt.Voom$E <- voom.combat.cDC1s
+
+### 5. Ajuste lineal con limma
+fit.cDC1.noInt.combat <- lmFit(DGEfiltData.cDC1s.noInt.Voom, mDesign.cDC1.noInt.batch)
+```
+
+Guardar plot
+```{r}
+# png("voom_plot_cDC1.png", width = 800, height = 600)
+# DGEfiltData.cDC1s.noInt.Voom <- voom(DGEfiltData.cDC1s, mDesign.cDC1.noInt, plot = TRUE)
+# dev.off()
+```
+
+```{r}
+# Definicion de constrastes
+comparisons.cDC1s.noInt.combat <- makeContrasts(
+  miR100_vs_EV   = microRNAmiR.100   - microRNAEmpty,
+  miR184_vs_EV   = microRNAmiR.184   - microRNAEmpty,
+  miR187_vs_EV   = microRNAmiR.187   - microRNAEmpty,
+  miR503b_vs_EV  = microRNAmiR.503b  - microRNAEmpty,
+  levels = mDesign.cDC1.noInt.batch
+)
+
+```
+
+```{r}
+# Constraste + ebayes
+resList.cDC1s.noInt.combat.batch <- contrasts.fit(fit.cDC1.noInt.combat, contrasts = comparisons.cDC1s.noInt.combat)
+
+resList.cDC1s.noInt.combat.batch <- eBayes(resList.cDC1s.noInt.combat.batch)
+
+summary(decideTests(resList.cDC1s.noInt.combat.batch))
+```
+
+###### Resultados
+
+```{r}
+topTable(resList.cDC1s.noInt.combat.batch, coef = "miR100_vs_EV", number = 20)
+topTable(resList.cDC1s.noInt.combat.batch)
+
+# Genes DEG para miR.100 es lo mismo que con funcion decideTests
+sum(topTable(resList.cDC1s.noInt.combat.batch, coef = "miR100_vs_EV", number = Inf)$adj.P.Val < 0.05)
+sum(topTable(resList.cDC1s.noInt.combat.batch, coef = "miR184_vs_EV", number = Inf)$adj.P.Val < 0.05)
+sum(topTable(resList.cDC1s.noInt.combat.batch, coef = "miR187_vs_EV", number = Inf)$adj.P.Val < 0.05)
+sum(topTable(resList.cDC1s.noInt.combat.batch, coef = "miR503b_vs_EV", number = Inf)$adj.P.Val < 0.05)
+```
+
+
+```{r}
+# Lista de contrastes que quieres analizar
+contrastes <- c("miR100_vs_EV", "miR184_vs_EV", "miR187_vs_EV", "miR503b_vs_EV")
+
+# Bucle para contar y mostrar los DEGs en cada contraste
+for (c in contrastes) {
+  tt <- topTable(resList.cDC1s.noInt.combat.batch, coef = c, number = Inf)
+  nDEG <- sum(tt$adj.P.Val < 0.05)
+  cat(c, ": ", nDEG, " genes significativos (adj.P.Val < 0.05)\n", sep = "")
+}
+```
+
+##### cDC2
+###### Ajuste del modelo
+```{r, fig.width=14, fig.height=9.5}
+# Normalización de los datos
+samplesMetadata.cDC2s$batch <- as.factor(samplesMetadata.cDC2s$batch)
+samplesMetadata.cDC2s$microRNA <- droplevels(samplesMetadata.cDC2s$microRNA)
+levels(samplesMetadata.cDC2s$microRNA) <- make.names(levels(samplesMetadata.cDC2s$microRNA))
+
+#  Diseño sin intercepto
+mDesign.cDC2.noInt.batch <- model.matrix(~ 0 + microRNA + batch, data = samplesMetadata.cDC2s)
+colnames(mDesign.cDC2.noInt) <- levels(samplesMetadata.cDC2s$microRNA)
+colnames(mDesign.cDC2.noInt.batch) <- make.names(colnames(mDesign.cDC2.noInt.batch))
+
+# 3. Voom
+DGEfiltData.cDC2s.noInt.Voom <- voom(DGEfiltData.cDC2s, mDesign.cDC2.noInt.batch, plot = TRUE)
+
+# 4. Correcion batch con combat
+voom.combat.cDC2s <- ComBat(
+  dat   = DGEfiltData.cDC2s.noInt.Voom$E, 
+  batch = samplesMetadata.cDC2s$batch, 
+  mod   = NULL
+)
+
+# Sustituir la matriz corregida en el objeto voom
+DGEfiltData.cDC2s.noInt.Voom$E <- voom.combat.cDC2s
+
+### 5. Ajuste lineal con limma
+fit.cDC2.noInt.combat <- lmFit(DGEfiltData.cDC2s.noInt.Voom, mDesign.cDC2.noInt.batch)
+```
+
+
+Guardar plot
+```{r}
+# png("voom_plot_cDC2.png", width = 800, height = 600)
+# DGEfiltData.cDC2s.noInt.batch.Voom <- voom(DGEfiltData.cDC2s, mDesign.cDC2.noInt, plot = TRUE)
+# dev.off()
+```
+
+
+```{r}
+# Definicion de constrastes
+comparisons.cDC2s.noInt.combat <- makeContrasts(
+  miR100_vs_EV   = microRNAmiR.100   - microRNAEmpty,
+  miR184_vs_EV   = microRNAmiR.184   - microRNAEmpty,
+  miR187_vs_EV   = microRNAmiR.187   - microRNAEmpty,
+  miR486_vs_EV  = microRNAmiR.486 - microRNAEmpty,
+  miR503b_vs_EV  = microRNAmiR.503b  - microRNAEmpty,
+  levels = mDesign.cDC2.noInt.batch
+)
+
+```
+
+```{r}
+# Constraste + ebayes
+resList.cDC2s.noInt.combat.batch <- contrasts.fit(fit.cDC2.noInt.combat, contrasts = comparisons.cDC2s.noInt.combat)
+
+resList.cDC2s.noInt.combat.batch <- eBayes(resList.cDC2s.noInt.combat.batch)
+
+summary(decideTests(resList.cDC2s.noInt.combat.batch))
+```
+
+
+###### Resultados
+
+```{r}
+topTable(resList.cDC2s.noInt.combat.batch, coef = "miR100_vs_EV", number = 20)
+topTable(resList.cDC2s.noInt.combat.batch)
+
+# Genes DEG para miR.100 es lo mismo que con funcion decideTests
+sum(topTable(resList.cDC2s.noInt.combat.batch, coef = "miR100_vs_EV", number = Inf)$adj.P.Val < 0.05)
+sum(topTable(resList.cDC2s.noInt.combat.batch, coef = "miR184_vs_EV", number = Inf)$adj.P.Val < 0.05)
+sum(topTable(resList.cDC2s.noInt.combat.batch, coef = "miR187_vs_EV", number = Inf)$adj.P.Val < 0.05)
+sum(topTable(resList.cDC2s.noInt.combat.batch, coef = "miR503b_vs_EV", number = Inf)$adj.P.Val < 0.05)
+sum(topTable(resList.cDC2s.noInt.combat.batch, coef = "miR486_vs_EV", number = Inf)$adj.P.Val < 0.05)
+```
+
+```{r}
+# Lista de contrastes que quieres analizar
+contrastes.cDC2 <- c("miR100_vs_EV", "miR184_vs_EV", "miR187_vs_EV", "miR486_vs_EV", "miR503b_vs_EV")
+
+# Bucle para contar y mostrar los DEGs en cada contraste
+for (c in contrastes.cDC2) {
+  tt <- topTable(resList.cDC2s.noInt.combat.batch, coef = c, number = Inf)
+  nDEG <- sum(tt$adj.P.Val < 0.05)
+  cat(c, ": ", nDEG, " genes significativos (adj.P.Val < 0.05)\n", sep = "")
+}
+```
+
+
+## Subset metadata (cDC1 y cDC2 + microRNA)
+
+```{r}
+# Función general: crea un objeto por cada Cell_type × microRNA (incluyendo Empty)
+create_DGE_per_group_with_empty <- function(raw_counts, metadata, 
+                                            cell_col = "Cell_type", 
+                                            mirna_col = "microRNA", 
+                                            sample_id_col = "Samples.ID", 
+                                            prefix, 
+                                            objectsPath) {
+  
+  cell_types <- unique(metadata[[cell_col]])
+  mirnas     <- setdiff(unique(metadata[[mirna_col]]), "Empty") # excluir Empty de la iteración
+  
+  for (ct in cell_types) {
+    for (mir in mirnas) {
+      
+      # Subset: microRNA de interés + Empty
+      subset_metadata <- metadata %>%
+        dplyr::filter(.data[[cell_col]] == ct & 
+                        (.data[[mirna_col]] == mir | .data[[mirna_col]] == "Empty"))
+      
+      if (nrow(subset_metadata) == 0) {
+        message(paste("⚠️ No hay muestras para:", ct, "+", mir, "vs Empty"))
+        next
+      }
+      
+      # Alinear counts con metadata
+      alignedData <- get_matched_counts(raw_counts, subset_metadata, sample_id_col = sample_id_col)
+      
+      # Crear DGEList
+      DGE <- DGEList(
+        counts  = alignedData$counts,
+        samples = alignedData$metadata,
+        group   = alignedData$metadata[[mirna_col]]
+      )
+      DGE <- calcNormFactors(DGE, method = "TMM")
+      
+      # Guardar sampleMetadata alineado
+      saveRDS(alignedData$metadata, 
+              file.path(objectsPath, paste0(prefix, ".samplesMetadata.", ct, ".", mir, "_vsEmpty.rds"))
+      )
+      
+      # Guardar objeto DGEList
+      saveRDS(DGE, 
+              file.path(objectsPath, paste0(prefix, ".DGEfiltData.", ct, ".", mir, "_vsEmpty.rds"))
+      )
+      
+      message(paste("✅ Guardado:", ct, "+", mir, "vs Empty"))
+    }
+  }
+}
+
+```
+
+```{r}
+# create_DGE_per_group_with_empty(
+#   raw_counts   = combat_counts,
+#   metadata     = samplesMetadata,
+#   cell_col     = "Cell_type",
+#   mirna_col    = "microRNA",
+#   sample_id_col = "Samples.ID",
+#   prefix       = "01.3.Combat",
+#   objectsPath  = objectsPath
+# )
+
+
+create_DGE_per_group_with_empty(
+  raw_counts   = rawCountsFGA_biomart,
+  metadata     = samplesMetadata,
+  cell_col     = "Cell_type",
+  mirna_col    = "microRNA",
+  sample_id_col = "Samples.ID",
+  prefix       = "01.3.Combat_rawCounts",
+  objectsPath  = objectsPath
+)
+
+```
+
+## Constrastes globales
+### limma+voom
+```{r}
+# Listar los archivos generados
+dge_files <- list.files(objectsPath, pattern = "DGEfiltData.*\\.rds$", full.names = TRUE)
+meta_files <- list.files(objectsPath, pattern = "samplesMetadata.*\\.rds$", full.names = TRUE)
+
+# Cargar en listas nombradas
+dge_list <- setNames(lapply(dge_files, readRDS), 
+                     gsub("\\.rds$", "", basename(dge_files)))
+meta_list <- setNames(lapply(meta_files, readRDS), 
+                      gsub("\\.rds$", "", basename(meta_files)))
+
+# Revisa lo cargado
+names(dge_list)
+names(meta_list)
+```
+
+#### NOT PAIRED
+```{r, fig.width=14, fig.height=9.5}
+results_list <- list()
+
+for (name in names(dge_list)) {
+  
+  cat("Procesando:", name, "\n")
+  
+  dge  <- dge_list[[name]]
+  meta <- meta_list[[sub("DGEfiltData", "samplesMetadata", name)]]
+  
+  # Asegurar factores
+  meta$microRNA <- factor(meta$microRNA)
+  meta$microRNA <- droplevels(meta$microRNA)
+  levels(meta$microRNA) <- make.names(levels(meta$microRNA))
+  meta$microRNA <- factor(meta$microRNA, levels = c("Empty", setdiff(levels(meta$microRNA), "Empty")))
+  
+  if (length(levels(meta$microRNA)) < 2) {
+    message("Solo hay un nivel en ", name, "- se salta este objeto")
+    next
+  }
+  
+  # Diseño sin intercepto
+  design <- model.matrix(~0 + microRNA, data = meta)
+  colnames(design) <- levels(meta$microRNA)
+  
+  # Voom
+  v <- voom(dge, design, plot = FALSE)
+  
+  # Aplicar ComBat
+  # Definí tu variable de batch en el metadata (ej: meta$batch)
+  if (!"batch" %in% colnames(meta)) {
+    stop(" Falta la columna 'batch' en metadata para aplicar ComBat")
+  }
+  
+  expr_combat <- sva::ComBat(
+    dat = v$E, 
+    batch = meta$batch, 
+    mod   = NULL
+  )
+  
+  # Ajuste lineal usando los datos corregidos
+  fit <- lmFit(expr_combat, design)
+  
+  # Contraste microRNA vs Empty
+  miR_name <- setdiff(colnames(design), "Empty")
+  contrast.matrix <- makeContrasts(contrasts = paste0(miR_name, " - Empty"), levels = design)
+  
+  fit2 <- contrasts.fit(fit, contrast.matrix)
+  fit2 <- eBayes(fit2)
+  
+  coef_name <- colnames(contrast.matrix)
+  
+  # Guardar resultados
+  results_list[[name]] <- list(
+    fit = fit2,
+    contrast_name = coef_name,
+    topTable = topTable(fit2, coef = coef_name, number = Inf)
+  )
+  
+  cat("Finalizado:", name, "\n")
+}
+
+```
+#### Guardar
+```{r}
+# saveRDS(results_list, file.path(objectsPath, paste0(prefix, ".results_list.limma.NOT_PAIRED.rds")))
+
+results_list <- readRDS(
+  file.path(objectsPath, paste0(prefix, ".results_list.limma.NOT_PAIRED.rds"))
+)
+
+```
+
+```{r}
+# Umbral para considerar un gen diferencialmente expresado
+pval_cutoff <- 0.05
+
+# Recorrer todos los resultados
+for (name in names(results_list)) {
+  
+  cat("\n### Contraste:", name, "###\n")
+  
+  tt <- results_list[[name]]$topTable
+  contrast_name <- results_list[[name]]$contrast_name
+  
+  for (c in contrast_name) {
+    nDEG <- sum(tt$adj.P.Val < pval_cutoff)
+    cat(c, ": ", nDEG, " genes significativamente expresados (adj.P.Val <", pval_cutoff, ")\n", sep = "")
+  }
+}
+
+```
+
+##### Guardar para visualizacion
+```{r}
+# # Crear df vacío con las columnas que vas a usar
+# df_all_combat <- data.frame(
+#   Preprocessing = character(),
+#   Metodo        = character(),
+#   Intercepto    = character(),
+#   Formula       = character(),
+#   CellType      = character(),
+#   Contraste     = character(),
+#   DEGs          = integer(),
+#   Separacion    = character(),
+#   stringsAsFactors = FALSE
+# )
+```
+
+
+
+```{r}
+# Umbral para considerar un gen diferencialmente expresado
+pval_cutoff <- 0.05
+
+# Recorrer todos los resultados
+for (name in names(results_list)) {
+  
+  cat("\n### Contraste:", name, "###\n")
+  
+  tt <- results_list[[name]]$topTable
+  contrast_name <- results_list[[name]]$contrast_name
+  
+  for (c in contrast_name) {
+    nDEG <- sum(tt$adj.P.Val < pval_cutoff)
+    cat(c, ": ", nDEG, " genes significativamente expresados (adj.P.Val <", pval_cutoff, ")\n", sep = "")
+    
+    # Crear fila nueva
+    new_row <- data.frame(
+      Preprocessing = "No sample 42, sva::ComBat",  
+      Metodo        = "limma",
+      Intercepto    = "Sin",
+      Formula       = "0 ~ microRNA",     
+      CellType      = name,                 
+      Contraste     = c,                   
+      DEGs          = nDEG,
+      Separacion    = "cell_type, microRNA",
+      stringsAsFactors = FALSE
+    )
+    
+    # Añadir al df_all ya creado
+    df_all_combat <- rbind(df_all_combat, new_row)
+  }
+}
+
+# Ver resultados acumulados
+df_all_combat
+```
+
+#### PCA ComBat
+##### Todas muestras juntas
+###### Guardar matrices antes y después de ComBat
+```{r}
+expr_raw_list  <- list()
+expr_corr_list <- list()
+meta_all_list  <- list()
+
+for (name in names(dge_list)) {
+  
+  cat("Procesando:", name, "\n")
+  
+  dge  <- dge_list[[name]]
+  meta <- meta_list[[sub("DGEfiltData", "samplesMetadata", name)]]
+  
+  # Asegurar factores
+  meta$microRNA <- factor(meta$microRNA)
+  meta$microRNA <- droplevels(meta$microRNA)
+  levels(meta$microRNA) <- make.names(levels(meta$microRNA))
+  meta$microRNA <- factor(meta$microRNA, levels = c("Empty", setdiff(levels(meta$microRNA), "Empty")))
+  
+  if (length(levels(meta$microRNA)) < 2) {
+    message("Solo hay un nivel en ", name, "- se salta este objeto")
+    next
+  }
+  
+  # Diseño sin intercepto
+  design <- model.matrix(~0 + microRNA, data = meta)
+  colnames(design) <- levels(meta$microRNA)
+  
+  # Voom
+  v <- voom(dge, design, plot = FALSE)
+  
+  if (!"batch" %in% colnames(meta)) {
+    stop("Falta la columna 'batch' en metadata para aplicar removeBatchEffect")
+  }
+  
+  ## --- Guardar sin corrección
+  expr_raw_list[[name]] <- v$E
+  meta_all_list[[name]] <- meta
+  
+  ## --- Corrección por batch
+  expr_corr_list[[name]] <- sva::ComBat(
+    dat = v$E, 
+    batch = meta$batch, 
+    mod   = NULL
+  )
+}
+
+```
+
+#### Juntar todos los contrastes
+```{r}
+# Unir matrices de expresión
+expr_raw_all  <- do.call(cbind, expr_raw_list)
+expr_corr_all <- do.call(cbind, expr_corr_list)
+
+# Unir metadata
+samplesMetadata_all <- do.call(rbind, meta_all_list)
+
+
+# Re-map levels para que coincidan con la paleta
+levels(samplesMetadata_all$microRNA) <- c(
+  "EV",       # "Empty" → "EV"
+  "miR-100",  # "miR.100" → "miR-100"
+  "miR-184",  # "miR.184" → "miR-184"
+  "miR-187",  # "miR.187" → "miR-187"
+  "miR-503b", # igual
+  "miR-486"   # igual
+)
+```
+
+#### PCA antes de la corrección
+
+```{r}
+colorsConditions <- readRDS(
+  file.path(objectsPath.prev, paste0(prefix.prev, ".colorsConditions.rds"))
+)
+```
+
+
+```{r, fig.width=14, fig.height=9.5}
+# PCA antes de corrección
+PCA_raw <- prcomp(t(expr_raw_all), scale. = TRUE, center = TRUE)
+
+# Calcular % de varianza explicada
+var_expl_raw <- round(100 * PCA_raw$sdev^2 / sum(PCA_raw$sdev^2), 1)
+
+p1_raw <- plotPCA2(
+  PCA_raw,
+  col.points = as.factor(samplesMetadata_all$Samples.ID),
+  palette = colorsConditions$Sample,
+  legend.col = "Sample",
+  title = paste0("PCA by sample (raw)\nPC1: ", var_expl_raw[1], "%, PC2: ", var_expl_raw[2], "%")
+)
+
+p2_raw <- plotPCA2(
+  PCA_raw,
+  col.points = as.factor(samplesMetadata_all$microRNA),
+  palette = colorsConditions$microRNA,
+  legend.col = "microRNA",
+  title = paste0("PCA by microRNA (raw)\nPC1: ", var_expl_raw[1], "%, PC2: ", var_expl_raw[2], "%")
+)
+
+p3_raw <- plotPCA2(
+  PCA_raw,
+  col.points = as.factor(samplesMetadata_all$Cell_type),
+  palette = colorsConditions$CellType,
+  legend.col = "Cell type",
+  title = paste0("PCA by cell type (raw)\nPC1: ", var_expl_raw[1], "%, PC2: ", var_expl_raw[2], "%")
+)
+
+p4_raw <- plotPCA2(
+  PCA_raw,
+  col.points = as.factor(samplesMetadata_all$Experiment),
+  palette = colorsConditions$Experiment,
+  legend.col = "Batch",
+  title = paste0("PCA by batch (raw)\nPC1: ", var_expl_raw[1], "%, PC2: ", var_expl_raw[2], "%")
+)
+
+pt_raw <- ggarrange(
+  p1_raw, p2_raw, p3_raw, p4_raw,
+  labels = LETTERS[1:4],
+  ncol = 2, nrow = 2
+)
+
+aa_raw <- annotate_figure(pt_raw, top = text_grob("PCA sin corrección de batch", face = "bold", size = 14))
+
+```
+#### PCA después de la corrección
+```{r, fig.width=14, fig.height=9.5}
+# PCA después de corrección
+PCA_corr <- prcomp(t(expr_corr_all), scale. = TRUE, center = TRUE)
+
+# Calcular % de varianza explicada
+var_expl_corr <- round(100 * PCA_corr$sdev^2 / sum(PCA_corr$sdev^2), 1)
+
+p1_corr <- plotPCA2(
+  PCA_corr,
+  col.points = as.factor(samplesMetadata_all$Samples.ID),
+  palette = colorsConditions$Sample,
+  legend.col = "Sample",
+  title = paste0("PCA by sample (corrected)\nPC1: ", var_expl_corr[1], "%, PC2: ", var_expl_corr[2], "%")
+)
+
+p2_corr <- plotPCA2(
+  PCA_corr,
+  col.points = as.factor(samplesMetadata_all$microRNA),
+  palette = colorsConditions$microRNA,
+  legend.col = "microRNA",
+  title = paste0("PCA by microRNA (corrected)\nPC1: ", var_expl_corr[1], "%, PC2: ", var_expl_corr[2], "%")
+)
+
+p3_corr <- plotPCA2(
+  PCA_corr,
+  col.points = as.factor(samplesMetadata_all$Cell_type),
+  palette = colorsConditions$CellType,
+  legend.col = "Cell type",
+  title = paste0("PCA by cell type (corrected)\nPC1: ", var_expl_corr[1], "%, PC2: ", var_expl_corr[2], "%")
+)
+
+p4_corr <- plotPCA2(
+  PCA_corr,
+  col.points = as.factor(samplesMetadata_all$Experiment),
+  palette = colorsConditions$Experiment,
+  legend.col = "Batch",
+  title = paste0("PCA by batch (corrected)\nPC1: ", var_expl_corr[1], "%, PC2: ", var_expl_corr[2], "%")
+)
+
+pt_corr <- ggarrange(
+  p1_corr, p2_corr, p3_corr, p4_corr,
+  labels = LETTERS[1:4],
+  ncol = 2, nrow = 2
+)
+
+aa_corr <- annotate_figure(pt_corr, top = text_grob("PCA tras aplicar ComBat", face = "bold", size = 14))
+
+```
+
+##### Guardar
+```{r}
+# # Guardar en PDF
+# ggsave("PCA_raw.pdf", aa_raw, width = 14, height = 9.5)
+# ggsave("PCA_corrected_ComBat.pdf", aa_corr, width = 14, height = 9.5)
+# 
+# # Guardar en PNG
+# ggsave("PCA_raw.png", aa_raw, width = 14, height = 9.5, dpi = 300)
+# ggsave("PCA_corrected_ComBat.png", aa_corr, width = 14, height = 9.5, dpi = 300)
+
+```
+
+### Separado por tipo celular
+
+```{r, fig.width=14, fig.height=9.5}
+# PCA antes de la corrección
+pca_raw_plots <- list()
+
+for(cell in unique(samplesMetadata_all$Cell_type)){
+  
+  cat("Procesando PCA raw para cell type:", cell, "\n")
+  
+  # Filtrar muestras del tipo celular actual
+  sel_samples <- samplesMetadata_all$Cell_type == cell
+  expr_sub    <- expr_raw_all[, sel_samples, drop = FALSE]
+  meta_sub    <- samplesMetadata_all[sel_samples, , drop = FALSE]
+  
+  # PCA
+  PCA_sub <- prcomp(t(expr_sub), scale. = TRUE, center = TRUE)
+  var_expl_sub <- round(100 * PCA_sub$sdev^2 / sum(PCA_sub$sdev^2), 1)
+  
+  # Crear data.frame para ggplot
+  df_pca <- data.frame(
+    PC1 = PCA_sub$x[,1],
+    PC2 = PCA_sub$x[,2],
+    Sample = meta_sub$Samples.ID,
+    microRNA = meta_sub$microRNA,
+    Batch = meta_sub$Experiment
+  )
+  
+  # Plot por Sample
+  p_sample <- ggplot(df_pca, aes(x = PC1, y = PC2, color = Sample)) +
+    geom_point(size = 3) +
+    scale_color_manual(values = colorsConditions$Sample) +
+    labs(
+      title = paste0("Raw PCA - ", cell, " (Sample)"),
+      x = paste0("PC1: ", var_expl_sub[1], "%"),
+      y = paste0("PC2: ", var_expl_sub[2], "%")
+    ) +
+    theme_bw() +
+    theme(plot.title = element_text(face = "bold", hjust = 0.5))
+  
+  # Plot por microRNA
+  p_miRNA <- ggplot(df_pca, aes(x = PC1, y = PC2, color = microRNA)) +
+    geom_point(size = 3) +
+    scale_color_manual(values = colorsConditions$microRNA) +
+    labs(
+      title = paste0("Raw PCA - ", cell, " (microRNA)"),
+      x = paste0("PC1: ", var_expl_sub[1], "%"),
+      y = paste0("PC2: ", var_expl_sub[2], "%")
+    ) +
+    theme_bw() +
+    theme(plot.title = element_text(face = "bold", hjust = 0.5))
+  
+  # Plot por Batch
+  p_batch <- ggplot(df_pca, aes(x = PC1, y = PC2, color = Batch)) +
+    geom_point(size = 3) +
+    scale_color_manual(values = colorsConditions$Experiment) +
+    labs(
+      title = paste0("Raw PCA - ", cell, " (Batch)"),
+      x = paste0("PC1: ", var_expl_sub[1], "%"),
+      y = paste0("PC2: ", var_expl_sub[2], "%")
+    ) +
+    theme_bw() +
+    theme(plot.title = element_text(face = "bold", hjust = 0.5))
+  
+  # Guardar plots en la lista
+  pca_raw_plots[[paste0(cell, "_Sample")]] <- p_sample
+  pca_raw_plots[[paste0(cell, "_microRNA")]] <- p_miRNA
+  pca_raw_plots[[paste0(cell, "_Batch")]] <- p_batch
+}
+
+# Mostrar todos los PCA raw en un grid
+ncol_grid <- 2
+nrow_grid <- ceiling(length(pca_raw_plots)/ncol_grid)
+do.call(grid.arrange, c(pca_raw_plots, ncol = ncol_grid, nrow = nrow_grid))
+```
+
+```{r, fig.width=14, fig.height=9.5}
+# PCA después de la corrección
+pca_corr_plots <- list()
+
+for(cell in unique(samplesMetadata_all$Cell_type)){
+  
+  cat("Procesando PCA corregido para cell type:", cell, "\n")
+  
+  # Filtrar muestras del tipo celular actual
+  sel_samples <- samplesMetadata_all$Cell_type == cell
+  expr_sub    <- expr_corr_all[, sel_samples, drop = FALSE]
+  meta_sub    <- samplesMetadata_all[sel_samples, , drop = FALSE]
+  
+  # PCA
+  PCA_sub <- prcomp(t(expr_sub), scale. = TRUE, center = TRUE)
+  var_expl_sub <- round(100 * PCA_sub$sdev^2 / sum(PCA_sub$sdev^2), 1)
+  
+  # Crear data.frame para ggplot
+  df_pca <- data.frame(
+    PC1 = PCA_sub$x[,1],
+    PC2 = PCA_sub$x[,2],
+    Sample = meta_sub$Samples.ID,
+    microRNA = meta_sub$microRNA,
+    Batch = meta_sub$Experiment
+  )
+  
+  # Plot por Sample
+  p_sample <- ggplot(df_pca, aes(x = PC1, y = PC2, color = Sample)) +
+    geom_point(size = 3) +
+    scale_color_manual(values = colorsConditions$Sample) +
+    labs(
+      title = paste0("Corrected PCA - ", cell, " (Sample)"),
+      x = paste0("PC1: ", var_expl_sub[1], "%"),
+      y = paste0("PC2: ", var_expl_sub[2], "%")
+    ) +
+    theme_bw() +
+    theme(plot.title = element_text(face = "bold", hjust = 0.5))
+  
+  # Plot por microRNA
+  p_miRNA <- ggplot(df_pca, aes(x = PC1, y = PC2, color = microRNA)) +
+    geom_point(size = 3) +
+    scale_color_manual(values = colorsConditions$microRNA) +
+    labs(
+      title = paste0("Corrected PCA - ", cell, " (microRNA)"),
+      x = paste0("PC1: ", var_expl_sub[1], "%"),
+      y = paste0("PC2: ", var_expl_sub[2], "%")
+    ) +
+    theme_bw() +
+    theme(plot.title = element_text(face = "bold", hjust = 0.5))
+  
+  # Plot por Batch
+  p_batch <- ggplot(df_pca, aes(x = PC1, y = PC2, color = Batch)) +
+    geom_point(size = 3) +
+    scale_color_manual(values = colorsConditions$Experiment) +
+    labs(
+      title = paste0("Corrected PCA - ", cell, " (Batch)"),
+      x = paste0("PC1: ", var_expl_sub[1], "%"),
+      y = paste0("PC2: ", var_expl_sub[2], "%")
+    ) +
+    theme_bw() +
+    theme(plot.title = element_text(face = "bold", hjust = 0.5))
+  
+  # Guardar plots en la lista
+  pca_corr_plots[[paste0(cell, "_Sample")]] <- p_sample
+  pca_corr_plots[[paste0(cell, "_microRNA")]] <- p_miRNA
+  pca_corr_plots[[paste0(cell, "_Batch")]] <- p_batch
+}
+
+# Mostrar todos los PCA corregidos en un grid
+ncol_grid <- 2
+nrow_grid <- ceiling(length(pca_corr_plots)/ncol_grid)
+do.call(grid.arrange, c(pca_corr_plots, ncol = ncol_grid, nrow = nrow_grid))
+
+```
+
+
+
+```{r}
+# pdf("PCA_raw_by_celltype_ComBat.pdf", width = 14, height = 10)
+# do.call(grid.arrange, c(pca_raw_plots, ncol = ncol_grid, nrow = nrow_grid))
+# dev.off()
+# 
+# pdf("PCA_corrected_by_celltype_ComBat.pdf", width = 14, height = 10)
+# do.call(grid.arrange, c(pca_corr_plots, ncol = ncol_grid, nrow = nrow_grid))
+# dev.off()
+
+
+```
+#### Añadimos Contraste en PCA
+```{r}
+# Crear la columna 'Contraste' extrayendo la parte deseada de los rownames
+samplesMetadata_all$Contraste <- sub("^.*\\.(cDC[12]\\.miR-[0-9a-z]+_vsEmpty)\\..*$", "\\1", rownames(samplesMetadata_all))
+```
+
+
+```{r}
+library(RColorBrewer)
+
+# Niveles únicos de contraste
+niveles_contraste <- unique(samplesMetadata_all$Contraste)
+
+# Generar colores (usando la paleta Set3, por ejemplo)
+# Si hay más de 12 niveles, usar rainbow
+if(length(niveles_contraste) <= 12){
+  colores_contraste <- brewer.pal(n = length(niveles_contraste), name = "Set3")
+} else {
+  colores_contraste <- rainbow(length(niveles_contraste))
+}
+
+# Asignar nombres para que ggplot reconozca cada nivel
+names(colores_contraste) <- niveles_contraste
+
+# Añadir a la lista colorsConditions
+colorsConditions$Contraste <- colores_contraste
+```
+
+
+
+```{r, fig.width=14, fig.height=9.5}
+# PCA antes de la corrección
+pca_raw_plots <- list()
+
+for(cell in unique(samplesMetadata_all$Cell_type)){
+  
+  cat("Procesando PCA raw para cell type:", cell, "\n")
+  
+  # Filtrar muestras del tipo celular actual
+  sel_samples <- samplesMetadata_all$Cell_type == cell
+  expr_sub    <- expr_raw_all[, sel_samples, drop = FALSE]
+  meta_sub    <- samplesMetadata_all[sel_samples, , drop = FALSE]
+  
+  # PCA
+  PCA_sub <- prcomp(t(expr_sub), scale. = TRUE, center = TRUE)
+  var_expl_sub <- round(100 * PCA_sub$sdev^2 / sum(PCA_sub$sdev^2), 1)
+  
+  # Crear data.frame para ggplot incluyendo 'Contraste'
+  df_pca <- data.frame(
+    PC1 = PCA_sub$x[,1],
+    PC2 = PCA_sub$x[,2],
+    Sample = meta_sub$Samples.ID,
+    microRNA = meta_sub$microRNA,
+    Batch = meta_sub$Experiment,
+    Contraste = meta_sub$Contraste
+  )
+  
+  # Plot por Sample
+  p_sample <- ggplot(df_pca, aes(x = PC1, y = PC2, color = Sample)) +
+    geom_point(size = 3) +
+    scale_color_manual(values = colorsConditions$Sample) +
+    labs(
+      title = paste0("Raw PCA - ", cell, " (Sample)"),
+      x = paste0("PC1: ", var_expl_sub[1], "%"),
+      y = paste0("PC2: ", var_expl_sub[2], "%")
+    ) +
+    theme_bw() +
+    theme(plot.title = element_text(face = "bold", hjust = 0.5))
+  
+  # Plot por microRNA
+  p_miRNA <- ggplot(df_pca, aes(x = PC1, y = PC2, color = microRNA)) +
+    geom_point(size = 3) +
+    scale_color_manual(values = colorsConditions$microRNA) +
+    labs(
+      title = paste0("Raw PCA - ", cell, " (microRNA)"),
+      x = paste0("PC1: ", var_expl_sub[1], "%"),
+      y = paste0("PC2: ", var_expl_sub[2], "%")
+    ) +
+    theme_bw() +
+    theme(plot.title = element_text(face = "bold", hjust = 0.5))
+  
+  # Plot por Batch
+  p_batch <- ggplot(df_pca, aes(x = PC1, y = PC2, color = Batch)) +
+    geom_point(size = 3) +
+    scale_color_manual(values = colorsConditions$Experiment) +
+    labs(
+      title = paste0("Raw PCA - ", cell, " (Batch)"),
+      x = paste0("PC1: ", var_expl_sub[1], "%"),
+      y = paste0("PC2: ", var_expl_sub[2], "%")
+    ) +
+    theme_bw() +
+    theme(plot.title = element_text(face = "bold", hjust = 0.5))
+  
+  # Plot por Contraste
+  p_contraste <- ggplot(df_pca, aes(x = PC1, y = PC2, color = Contraste)) +
+    geom_point(size = 3) +
+    scale_color_manual(values = colorsConditions$Contraste) +
+    labs(
+      title = paste0("Raw PCA - ", cell, " (Contraste)"),
+      x = paste0("PC1: ", var_expl_sub[1], "%"),
+      y = paste0("PC2: ", var_expl_sub[2], "%")
+    ) +
+    theme_bw() +
+    theme(plot.title = element_text(face = "bold", hjust = 0.5))
+  
+  # Guardar plots en la lista
+  pca_raw_plots[[paste0(cell, "_Sample")]] <- p_sample
+  pca_raw_plots[[paste0(cell, "_microRNA")]] <- p_miRNA
+  pca_raw_plots[[paste0(cell, "_Batch")]] <- p_batch
+  pca_raw_plots[[paste0(cell, "_Contraste")]] <- p_contraste
+}
+
+# Mostrar todos los PCA raw en un grid
+ncol_grid <- 2
+nrow_grid <- ceiling(length(pca_raw_plots)/ncol_grid)
+do.call(grid.arrange, c(pca_raw_plots, ncol = ncol_grid, nrow = nrow_grid))
+
+```
+
+
+```{r, fig.width=14, fig.height=9.5}
+# PCA después de la corrección con Contraste
+pca_corr_plots <- list()
+
+for(cell in unique(samplesMetadata_all$Cell_type)){
+  
+  cat("Procesando PCA corregido para cell type:", cell, "\n")
+  
+  # Filtrar muestras del tipo celular actual
+  sel_samples <- samplesMetadata_all$Cell_type == cell
+  expr_sub    <- expr_corr_all[, sel_samples, drop = FALSE]
+  meta_sub    <- samplesMetadata_all[sel_samples, , drop = FALSE]
+  
+  # PCA
+  PCA_sub <- prcomp(t(expr_sub), scale. = TRUE, center = TRUE)
+  var_expl_sub <- round(100 * PCA_sub$sdev^2 / sum(PCA_sub$sdev^2), 1)
+  
+  # Crear data.frame para ggplot
+  df_pca <- data.frame(
+    PC1 = PCA_sub$x[,1],
+    PC2 = PCA_sub$x[,2],
+    Sample = meta_sub$Samples.ID,
+    microRNA = meta_sub$microRNA,
+    Batch = meta_sub$Experiment,
+    Contraste = meta_sub$Contraste
+  )
+  
+  # Plot por Sample
+  p_sample <- ggplot(df_pca, aes(x = PC1, y = PC2, color = Sample)) +
+    geom_point(size = 3) +
+    scale_color_manual(values = colorsConditions$Sample) +
+    labs(
+      title = paste0("Corrected PCA - ", cell, " (Sample)"),
+      x = paste0("PC1: ", var_expl_sub[1], "%"),
+      y = paste0("PC2: ", var_expl_sub[2], "%")
+    ) +
+    theme_bw() +
+    theme(plot.title = element_text(face = "bold", hjust = 0.5))
+  
+  # Plot por microRNA
+  p_miRNA <- ggplot(df_pca, aes(x = PC1, y = PC2, color = microRNA)) +
+    geom_point(size = 3) +
+    scale_color_manual(values = colorsConditions$microRNA) +
+    labs(
+      title = paste0("Corrected PCA - ", cell, " (microRNA)"),
+      x = paste0("PC1: ", var_expl_sub[1], "%"),
+      y = paste0("PC2: ", var_expl_sub[2], "%")
+    ) +
+    theme_bw() +
+    theme(plot.title = element_text(face = "bold", hjust = 0.5))
+  
+  # Plot por Batch
+  p_batch <- ggplot(df_pca, aes(x = PC1, y = PC2, color = Batch)) +
+    geom_point(size = 3) +
+    scale_color_manual(values = colorsConditions$Experiment) +
+    labs(
+      title = paste0("Corrected PCA - ", cell, " (Batch)"),
+      x = paste0("PC1: ", var_expl_sub[1], "%"),
+      y = paste0("PC2: ", var_expl_sub[2], "%")
+    ) +
+    theme_bw() +
+    theme(plot.title = element_text(face = "bold", hjust = 0.5))
+  
+  # Plot por Contraste
+  p_contraste <- ggplot(df_pca, aes(x = PC1, y = PC2, color = Contraste)) +
+    geom_point(size = 3) +
+    scale_color_manual(values = colorsConditions$Contraste) +
+    labs(
+      title = paste0("Corrected PCA - ", cell, " (Contraste)"),
+      x = paste0("PC1: ", var_expl_sub[1], "%"),
+      y = paste0("PC2: ", var_expl_sub[2], "%")
+    ) +
+    theme_bw() +
+    theme(plot.title = element_text(face = "bold", hjust = 0.5))
+  
+  # Guardar plots en la lista
+  pca_corr_plots[[paste0(cell, "_Sample")]] <- p_sample
+  pca_corr_plots[[paste0(cell, "_microRNA")]] <- p_miRNA
+  pca_corr_plots[[paste0(cell, "_Batch")]] <- p_batch
+  pca_corr_plots[[paste0(cell, "_Contraste")]] <- p_contraste
+}
+
+# Mostrar todos los PCA corregidos en un grid
+ncol_grid <- 2
+nrow_grid <- ceiling(length(pca_corr_plots)/ncol_grid)
+do.call(grid.arrange, c(pca_corr_plots, ncol = ncol_grid, nrow = nrow_grid))
+
+```
+```{r}
+# pdf("PCA_raw_by_celltype_Contrast_ComBat.pdf", width = 14, height = 10)
+# do.call(grid.arrange, c(pca_raw_plots, ncol = ncol_grid, nrow = nrow_grid))
+# dev.off()
+# 
+# pdf("PCA_corrected_by_celltype_Contrast_Combat.pdf", width = 14, height = 10)
+# do.call(grid.arrange, c(pca_corr_plots, ncol = ncol_grid, nrow = nrow_grid))
+# dev.off()
+
+
+```
+## Estadistica descriptiva
+
+### Global
+Volvemos a correr todo desde los objetos dge que nos habiamos creados. Ahora nos guardamos también la estadistica para cada uno de los contrastes. 
+```{r, }
+results_list <- list()
+desc_list <- list()
+
+for (name in names(dge_list)) {
+  
+  cat("Procesando:", name, "\n")
+  
+  dge  <- dge_list[[name]]
+  meta <- meta_list[[sub("DGEfiltData", "samplesMetadata", name)]]
+  
+  # Asegurar factores
+  meta$microRNA <- factor(meta$microRNA)
+  meta$microRNA <- droplevels(meta$microRNA)
+  levels(meta$microRNA) <- make.names(levels(meta$microRNA))
+  meta$microRNA <- factor(meta$microRNA, levels = c("Empty", setdiff(levels(meta$microRNA), "Empty")))
+  
+  if (length(levels(meta$microRNA)) < 2) {
+    message("Solo hay un nivel en ", name, "- se salta este objeto")
+    next
+  }
+  
+  # Diseño sin intercepto
+  design <- model.matrix(~0 + microRNA, data = meta)
+  colnames(design) <- levels(meta$microRNA)
+  
+  # Voom
+  v <- voom(dge, design, plot = FALSE)
+  
+  # Ajustar batch con removeBatchEffect
+  if (!"batch" %in% colnames(meta)) {
+    stop("Falta la columna 'batch' en metadata para aplicar removeBatchEffect")
+  }
+  
+  expr_corrected <- sva::ComBat(
+    dat = v$E, 
+    batch = meta$batch, 
+    mod   = NULL
+  )
+  
+  # Estadística descriptiva
+  # Por genes
+  gene_stats <- data.frame(
+    mean = rowMeans(expr_corrected),
+    median = apply(expr_corrected, 1, median),
+    sd   = apply(expr_corrected, 1, sd),
+    min  = apply(expr_corrected, 1, min),
+    max  = apply(expr_corrected, 1, max)
+  )
+  
+  # Por muestras
+  sample_stats <- data.frame(
+    mean = colMeans(expr_corrected),
+    median = apply(expr_corrected, 2, median),
+    sd   = apply(expr_corrected, 2, sd),
+    min  = apply(expr_corrected, 2, min),
+    max  = apply(expr_corrected, 2, max)
+  )
+  
+  desc_list[[name]] <- list(
+    gene_stats = gene_stats,
+    sample_stats = sample_stats
+  )
+  
+  # Boxplot general por muestra
+  png(filename=paste0("boxplot_", name, ".png"), width=1600, height=900)
+  boxplot(expr_corrected, las=2, main=paste0("Distribución log2-CPM corregida: ", name))
+  dev.off()
+  
+  # PCA para ver efecto de batch
+  pca <- prcomp(t(expr_corrected), scale.=TRUE)
+  pca_df <- data.frame(PC1 = pca$x[,1], PC2 = pca$x[,2], batch = meta$batch)
+  ggplot(pca_df, aes(PC1, PC2, color=batch)) + 
+    geom_point(size=3) + 
+    theme_bw() + 
+    ggtitle(paste0("PCA corregida: ", name))
+  
+  # Ajuste lineal usando los datos corregidos
+  fit <- lmFit(expr_corrected, design)
+  
+  # Contraste microRNA vs Empty
+  miR_name <- setdiff(colnames(design), "Empty")
+  contrast.matrix <- makeContrasts(contrasts = paste0(miR_name, " - Empty"), levels = design)
+  
+  fit2 <- contrasts.fit(fit, contrast.matrix)
+  fit2 <- eBayes(fit2)
+  
+  coef_name <- colnames(contrast.matrix)
+  
+  # Guardar resultados
+  results_list[[name]] <- list(
+    fit = fit2,
+    contrast_name = coef_name,
+    topTable = topTable(fit2, coef = coef_name, number = Inf),
+    expr_corrected = expr_corrected
+  )
+  
+  cat("Finalizado:", name, "\n\n")
+}
+
+```
+
+```{r}
+# Chequear todos los contrastes sin usar función
+for (name in names(results_list)) {
+  cat("\n--- Chequeando NMF para:", name, "---\n")
+  
+  # 1. Extraer la matriz de expresión corregida
+  expr <- results_list[[name]]$expr_corrected
+  
+  # 2. Revisión de valores negativos
+  neg_values <- sum(expr < 0)
+  cat("Número de valores negativos:", neg_values, "\n")
+  
+  if (neg_values > 0) {
+    cat("Hay valores negativos. NMF no se puede aplicar directamente.\n")
+  } else {
+    cat("Todos los valores son ≥ 0. Puedes aplicar NMF directamente.\n")
+  }
+  
+  # 3. Rango de expresión por gen
+  gene_range <- apply(expr, 1, function(x) max(x) - min(x))
+  cat("Rango de expresión por gen (min, mediana, max):",
+      min(gene_range), median(gene_range), max(gene_range), "\n")
+  
+  # 4. Proporción de muestras expresadas por gen
+  # (min_expr = 0 → cuenta cualquier valor >0 como expresado)
+  min_expr <- 0
+  prop_expressed <- rowMeans(expr > min_expr)
+  cat("Proporción de muestras por gen con expresión >", min_expr, "\n")
+  cat("Resumen (min, mediana, max):",
+      min(prop_expressed), median(prop_expressed), max(prop_expressed), "\n")
+}
+
+```
+#### Guardar objeto
+```{r}
+# saveRDS(expr_corrected, file = file.path(objectsPath, paste0(prefix, ".expr_corrected.miR503b_vsEmpty.ComBat.rds"))
+# )
+```
+
+```{r}
+## Cargar objeto:
+expr_corrected <- readRDS(
+  file.path(objectsPath, paste0(prefix, ".expr_corrected.miR503b_vsEmpty.ComBat.rds"))
+)
+```
+### Individual: miR503_vsEmpty
+```{r}
+# expr_corrected es la salida de ComBat
+expr <- expr_corrected
+
+# 1. Resumen básico por genes
+gene_stats <- data.frame(
+  mean = rowMeans(expr),
+  sd   = apply(expr, 1, sd),
+  min  = apply(expr, 1, min),
+  max  = apply(expr, 1, max)
+)
+head(gene_stats)
+
+# 2. Resumen por muestras
+sample_stats <- data.frame(
+  mean = colMeans(expr),
+  sd   = apply(expr, 2, sd),
+  min  = apply(expr, 2, min),
+  max  = apply(expr, 2, max)
+)
+head(sample_stats)
+
+# 3. Boxplot general de distribución por muestra
+boxplot(expr, las=2, main="Distribución log2-CPM corregida por batch")
+
+# 4. Histograma de los valores de expresión
+hist(expr, breaks=100, main="Histograma de log2-CPM corregido", xlab="log2-CPM")
+
+# 5. PCA para ver efecto de batch
+pca <- prcomp(t(expr), scale.=TRUE)
+pca_df <- data.frame(PC1 = pca$x[,1], PC2 = pca$x[,2], batch = meta$batch)
+ggplot(pca_df, aes(PC1, PC2, color=batch)) + geom_point(size=3) + theme_bw()
+
+```
+
+
+```{r}
+# Umbral para considerar un gen diferencialmente expresado
+pval_cutoff <- 0.05
+
+# Recorrer todos los resultados
+for (name in names(results_list)) {
+  
+  cat("\n### Contraste:", name, "###\n")
+  
+  tt <- results_list[[name]]$topTable
+  contrast_name <- results_list[[name]]$contrast_name
+  
+  for (c in contrast_name) {
+    nDEG <- sum(tt$adj.P.Val < pval_cutoff)
+    cat(c, ": ", nDEG, " genes significativamente expresados (adj.P.Val <", pval_cutoff, ")\n", sep = "")
+  }
+}
+
+```
+
+#### Guardar
+```{r}
+# saveRDS(results_list, file.path(objectsPath, paste0(prefix, ".results_list.limma.NOT_PAIRED_removeBatchEffect.rds")))
+
+results_list <- readRDS(
+  file.path(objectsPath, paste0(prefix, ".results_list.limma.NOT_PAIRED_removeBatchEffect.rds"))
+)
+
+```
+
+
+#### PAIRED
+```{r}
+# Listar los archivos generados
+dge_files <- list.files(objectsPath, pattern = "DGEfiltData.*\\.rds$", full.names = TRUE)
+meta_files <- list.files(objectsPath, pattern = "samplesMetadata.*\\.rds$", full.names = TRUE)
+
+# Cargar en listas nombradas
+dge_list <- setNames(lapply(dge_files, readRDS), 
+                     gsub("\\.rds$", "", basename(dge_files)))
+meta_list <- setNames(lapply(meta_files, readRDS), 
+                      gsub("\\.rds$", "", basename(meta_files)))
+
+# Revisa lo cargado
+names(dge_list)
+names(meta_list)
+```
+
+
+```{r, fig.width=14, fig.height=9.5}
+results_list <- list()
+
+for (name in names(dge_list)) {
+  
+  cat("Procesando:", name, "\n")
+  
+  dge  <- dge_list[[name]]
+  meta <- meta_list[[sub("DGEfiltData", "samplesMetadata", name)]]
+  
+  # Asegurar factores
+  meta$microRNA <- factor(meta$microRNA)
+  meta$microRNA <- droplevels(meta$microRNA)
+  levels(meta$microRNA) <- make.names(levels(meta$microRNA))
+  
+  # Poner "Empty" como primer nivel
+  if (!"Empty" %in% levels(meta$microRNA)) {
+    stop("No hay nivel 'Empty' en meta$microRNA")
+  }
+  meta$microRNA <- factor(meta$microRNA, levels = c("Empty", setdiff(levels(meta$microRNA), "Empty")))
+  
+  if (length(levels(meta$microRNA)) < 2) {
+    message("Solo hay un nivel en ", name, "- se salta este objeto")
+    next
+  }
+  
+  # Diseño sin intercepto
+  design <- model.matrix(~0 + microRNA + batch, data = meta)
+  colnames(design) <- make.names(colnames(design))
+  
+  # Obtener niveles de microRNA
+  miR_levels <- levels(meta$microRNA)
+  
+  # Crear contrastes solo frente a "Empty"
+  contrasts_to_test <- setdiff(miR_levels, "Empty")
+
+  contrast_matrix <- matrix(0, nrow = ncol(design), ncol = length(contrasts_to_test))
+  rownames(contrast_matrix) <- colnames(design)
+  colnames(contrast_matrix) <- contrasts_to_test
+
+  for (miR in contrasts_to_test) {
+    # Encontrar el nombre exacto de la columna del diseño correspondiente
+    miR_colname <- paste0("microRNA", miR)
+  
+  # Asignar 1 al microRNA de interés y -1 a Empty
+    contrast_matrix[miR_colname, miR] <- 1
+    contrast_matrix["microRNAEmpty", miR] <- -1
+  }
+  
+  # Voom
+  v <- voom(dge, design, plot = FALSE)
+  
+  # Aplicar ComBat
+  expr_combat <- sva::ComBat(
+    dat = v$E, 
+    batch = meta$batch, 
+    mod   = NULL
+  )
+  
+  # Ajuste lineal usando los datos corregidos
+  fit <- lmFit(expr_combat, design)
+  fit2 <- contrasts.fit(fit, contrast_matrix)
+  fit2 <- eBayes(fit2)
+  
+  coef_name <- colnames(contrast_matrix)
+  
+  # Guardar resultados
+  results_list[[name]] <- list(
+    fit = fit2,
+    contrast_name = coef_name,
+    topTable = topTable(fit2, coef = coef_name, number = Inf)
+  )
+  
+  cat("Finalizado:", name, "\n")
+}
+
+```
+
+```{r}
+# Umbral para considerar un gen diferencialmente expresado
+pval_cutoff <- 0.05
+
+# Recorrer todos los resultados
+for (name in names(results_list)) {
+  
+  cat("\n### Contraste:", name, "###\n")
+  
+  tt <- results_list[[name]]$topTable
+  contrast_name <- results_list[[name]]$contrast_name
+  
+  for (c in contrast_name) {
+    nDEG <- sum(tt$adj.P.Val < pval_cutoff)
+    cat(c, ": ", nDEG, " genes significativamente expresados (adj.P.Val <", pval_cutoff, ")\n", sep = "")
+  }
+}
+
+```
+
+##### Guardar para visualizacion
+```{r}
+# Umbral para considerar un gen diferencialmente expresado
+pval_cutoff <- 0.05
+
+# Recorrer todos los resultados
+for (name in names(results_list)) {
+  
+  cat("\n### Contraste:", name, "###\n")
+  
+  tt <- results_list[[name]]$topTable
+  contrast_name <- results_list[[name]]$contrast_name
+  
+  for (c in contrast_name) {
+    nDEG <- sum(tt$adj.P.Val < pval_cutoff)
+    cat(c, ": ", nDEG, " genes significativamente expresados (adj.P.Val <", pval_cutoff, ")\n", sep = "")
+    
+    # Crear fila nueva
+    new_row <- data.frame(
+      Preprocessing = "No sample 42, sva::ComBat", 
+      Metodo        = "limma",
+      Intercepto    = "Sin",
+      Formula       = "0 ~ microRNA + batch",     
+      CellType      = name,                 
+      Contraste     = c,                    
+      DEGs          = nDEG,
+      stringsAsFactors = FALSE, 
+      Separacion    = "cell_type, microRNA"
+    )
+    
+    # Añadir al df_all ya creado
+    df_all_combat <- rbind(df_all_combat, new_row)
+  }
+}
+
+# # Ver resultados acumulados
+# df_all_combat
+# 
+# # Indices de las últimas 18 filas
+# idx <- (nrow(df_all_combat)-17):nrow(df_all_combat)
+# 
+# # Reemplazar CellType según corresponda
+# df_all_combat$CellType[idx] <- ifelse(grepl("cDC1", df_all_combat$CellType[idx]), "cDC1", "cDC2")
+```
+
+#### Guardar objeto
+```{r}
+df_all_combat
+
+# saveRDS(df_all_combat, file.path(objectsPath, paste0(prefix, ".df_all_combat.rds")))
+```
+
+--------------------------
+## ComBat BIOINFO
+
+```{r}
+source(file.path(sourceCode, "ComBat.original.New.R"))
+```
+
+#### NOT PAIRED
+```{r}
+results_list <- list()
+
+for (name in names(dge_list)) {
+  
+  cat("Procesando:", name, "\n")
+  
+  dge  <- dge_list[[name]]
+  meta <- meta_list[[sub("DGEfiltData", "samplesMetadata", name)]]
+  
+  # Asegurar factores
+  meta$microRNA <- factor(meta$microRNA)
+  meta$microRNA <- droplevels(meta$microRNA)
+  levels(meta$microRNA) <- make.names(levels(meta$microRNA))
+  meta$microRNA <- factor(meta$microRNA, levels = c("Empty", setdiff(levels(meta$microRNA), "Empty")))
+  
+  if (length(levels(meta$microRNA)) < 2) {
+    message("Solo hay un nivel en ", name, "- se salta este objeto")
+    next
+  }
+  
+  # Diseño sin intercepto
+  design <- model.matrix(~0 + microRNA, data = meta)
+  colnames(design) <- levels(meta$microRNA)
+  
+  # Voom
+  v <- voom(dge, design, plot = FALSE)
+  
+  # Aplicar ComBat original (NO sva)
+  if (!"batch" %in% colnames(meta)) {
+    stop(" Falta la columna 'batch' en metadata para aplicar ComBat")
+  }
+  
+  # Construir "targets" en el formato que requiere tu ComBat
+  targets <- data.frame(
+  Array = colnames(v$E),
+  Batch = meta$batch
+  )
+  
+  expr_combat <- ComBat(
+    expression_xls = as.matrix(v$E),
+    targets = targets,
+    type = "txt",      # o "csv" según convenga
+    write = FALSE,     # importante: que devuelva la matriz en vez de escribir archivo
+    covariates = "all",
+    par.prior = TRUE,
+    filter = FALSE,
+    skip = 0,
+    prior.plots = FALSE
+  )
+  
+  # Ajuste lineal usando los datos corregidos
+  fit <- lmFit(expr_combat, design)
+  
+  # Contraste microRNA vs Empty
+  miR_name <- setdiff(colnames(design), "Empty")
+  contrast.matrix <- makeContrasts(contrasts = paste0(miR_name, " - Empty"), levels = design)
+  
+  fit2 <- contrasts.fit(fit, contrast.matrix)
+  fit2 <- eBayes(fit2)
+  
+  coef_name <- colnames(contrast.matrix)
+  
+  # Guardar resultados
+  results_list[[name]] <- list(
+    fit = fit2,
+    contrast_name = coef_name,
+    topTable = topTable(fit2, coef = coef_name, number = Inf)
+  )
+  
+  cat("Finalizado:", name, "\n")
+}
+
+```
+#### Guardar objeto
+```{r}
+saveRDS(results_list, file = file.path(objectsPath, paste0(prefix, ".results_list_bioinfo.rds")))
+```
+
+
+
+```{r}
+# Umbral para considerar un gen diferencialmente expresado
+pval_cutoff <- 0.05
+
+# Recorrer todos los resultados
+for (name in names(results_list)) {
+  
+  cat("\n### Contraste:", name, "###\n")
+  
+  tt <- results_list[[name]]$topTable
+  contrast_name <- results_list[[name]]$contrast_name
+  
+  for (c in contrast_name) {
+    nDEG <- sum(tt$adj.P.Val < pval_cutoff)
+    cat(c, ": ", nDEG, " genes significativamente expresados (adj.P.Val <", pval_cutoff, ")\n", sep = "")
+  }
+}
+
+```
+
+##### Guardar para visualizacion
+
+```{r}
+# Umbral para considerar un gen diferencialmente expresado
+pval_cutoff <- 0.05
+
+# Recorrer todos los resultados
+for (name in names(results_list)) {
+  
+  cat("\n### Contraste:", name, "###\n")
+  
+  tt <- results_list[[name]]$topTable
+  contrast_name <- results_list[[name]]$contrast_name
+  
+  for (c in contrast_name) {
+    nDEG <- sum(tt$adj.P.Val < pval_cutoff)
+    cat(c, ": ", nDEG, " genes significativamente expresados (adj.P.Val <", pval_cutoff, ")\n", sep = "")
+    
+    # Crear fila nueva
+    new_row <- data.frame(
+      Preprocessing = "No sample 42, ComBat.New",  
+      Metodo        = "limma",
+      Intercepto    = "Sin",
+      Formula       = "0 ~ microRNA",     
+      CellType      = name,                 
+      Contraste     = c,                   
+      DEGs          = nDEG,
+      Separacion    = "cell_type, microRNA",
+      stringsAsFactors = FALSE
+    )
+    
+    # Añadir al df_all ya creado
+    df_all_combat <- rbind(df_all_combat, new_row)
+  }
+}
+
+# Ver resultados acumulados
+df_all_combat
+
+
+# Indices de las últimas 18 filas
+idx <- (nrow(df_all_combat)-17):nrow(df_all_combat)
+
+# Reemplazar CellType según corresponda
+df_all_combat$CellType[idx] <- ifelse(grepl("cDC1", df_all_combat$CellType[idx]), "cDC1", "cDC2")
+```
+
+#### Guardar objeto
+```{r}
+df_all_combat
+
+# saveRDS(df_all_combat, file.path(objectsPath, paste0(prefix, ".df_all_combat.rds")))
+```
+

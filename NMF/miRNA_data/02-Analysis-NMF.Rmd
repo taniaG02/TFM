@@ -1,0 +1,6598 @@
+---
+title: "02 - Analysis of definitive NMF model"
+author: "Diego Mañanes"
+documentclass: article
+output:
+  html_document: 
+    number_sections: yes
+    self_contained: no
+    theme: united
+    toc: yes
+    toc_depth: 5  
+    toc_float: true
+    collapsed: no
+  pdf_document:
+    fig_caption: yes
+    keep_tex: yes
+    number_sections: yes
+    toc: yes
+    toc_depth: 4
+urlcolor: blue
+classoption: a4paper
+---
+
+```{r setup, include=FALSE}
+## packages that will be used
+## rna-seq packages
+library("limma")
+library("DESeq2")
+library("edgeR")
+library("tximport")
+library("SummarizedExperiment")
+library("dplyr")
+library("purrr")
+library("Matrix")
+
+## genes
+library("biomaRt")
+library("org.Mm.eg.db")
+
+## visualization
+library("ggplot2")
+library("RColorBrewer")
+library("plotly")
+library("ggpubr")
+library("cowplot")
+library("ComplexHeatmap")
+library("circlize")
+library("ggvenn")
+
+## enrichment analysis
+library("decoupleR")
+library("OmnipathR")
+library("fgsea")
+library("msigdbr")
+library("msigdb")
+library("reactome.db")
+library("clusterProfiler")
+
+## clustering analysis
+library("dendextend")
+library("factoextra")
+library("cluster")
+
+## factor analysis
+library("fastTopics")
+library("NMF")
+library("umap")
+```
+
+```{r setup, include=FALSE}
+## paths
+projectPath <- here::here()
+dataPath <- here::here("data")
+metadataPath <- here::here("metadata")
+sourceCode <- here::here("src")
+objectsPath <- here::here("objects", "02.NMF.Analysis")
+# reportsPath <- here::here("reports/03.NMF.Final.Model.k10")
+prefix <- "02.NMF.Analysis"
+# prefix.prev <- "02.Preprocessing"
+# objectsPath.prev <- here::here("objects", "02.Preprocessing")
+```
+
+```{r setup, include=FALSE}
+## scr code
+source(file.path(sourceCode, "helperFunctions.R"))
+
+## rmarkdown settings
+knitr::opts_chunk$set(
+  echo = FALSE,
+  fig.align = "center",
+  fig.path = file.path(reportsPath, "plots/"),
+  fig.pos = "H",
+  message = FALSE,
+  warning = FALSE,
+  comment = NA,
+  dev = c("png"),
+  dpi = 300
+)
+
+## global options
+options(encoding = 'UTF-8')
+```
+
+
+# Load data
+
+```{r}
+rawCountsFGA_biomart <- readRDS(file = file.path(dataPath, "01.Preprocessing.without42.clean.rawCountsFGA_biomart.rds"))
+
+# DGEfiltData <- readRDS(
+#   file.path(objectsPath.prev, paste0(prefix.prev, ".DGEfiltData.rds"))
+# )
+
+cpmTMM_biomart <- readRDS(file.path(objectsPath, "01.Preprocessing.without42.clean.cpmTMM_biomart.rds"))
+
+lcpmTMM_biomart <- readRDS(file.path(objectsPath, "01.Preprocessing.without42.clean.lcpmTMM_biomart.rds"))
+
+colorsConditions <- readRDS(file = file.path(dataPath, "01.Preprocessing.without42.clean.colorsConditions.rds"))
+
+samplesMetadata <- readRDS(file = file.path(dataPath, "01.Preprocessing.without42.clean.samplesMetadata.rds"))
+
+genesMetadata <- readRDS(file = file.path(dataPath, "01.Preprocessing.without42.clean.genemetadata.rds"))
+```
+
+
+# Differential expression analysis
+
+**Notes:** 
+
+* <https://bioconductor.org/packages/release/workflows/vignettes/RNAseq123/inst/doc/designmatrices.html>
+* <https://combine-australia.github.io/RNAseq-R/slides/Differential_Expression_Analysis.pdf>
+* Very good slides, check them: <https://physiology.med.cornell.edu/faculty/skrabanek/lab/angsd/lecture_notes/08_lecture.pdf>
+* Recommended book to understand DEG and models: <https://genomicsclass.github.io/book/>
+
+The first step is going to consist of using `limma` and doing a basic differential expression analysis. Then, more complicated models could be checked (generalized linear models, generalized mixed linear models, bayesian models, etc.). 
+
+Let's do two models: 
+
+1. Only time per cell type (separately)
+2. Time * CellType 
+3. Rather than using TIme as a factor, use it as a convariate and apply spline regression
+
+## Time per cell type using 0 as intercept
+
+```{r}
+## cDC1s
+samplesMetadata.cDC1s <- samplesMetadata %>% filter(Cell_type == "cDC1")
+DGEfiltData.cDC1s <- DGEList(
+  counts = rawCountsAggFG[, samplesMetadata.cDC1s$Tube_Code_Genomics],
+  samples = samplesMetadata.cDC1s,
+  group = samplesMetadata.cDC1s$Stimulation
+)
+DGEfiltData.cDC1s <- calcNormFactors(DGEfiltData.cDC1s, method = "TMM")
+## cDC2s
+samplesMetadata.cDC2s <- samplesMetadata %>% filter(Cell_type == "cDC2")
+DGEfiltData.cDC2s <- DGEList(
+  counts = rawCountsAggFG[, samplesMetadata.cDC2s$Tube_Code_Genomics],
+  samples = samplesMetadata.cDC2s,
+  group = samplesMetadata.cDC2s$Stimulation
+)
+DGEfiltData.cDC2s <- calcNormFactors(DGEfiltData.cDC2s, method = "TMM")
+```
+
+### cDC1
+
+#### Without intercept: declaring all possible contrasts manually
+
+```{r}
+## matrix design
+mDesign.cDC1.noInt <- with(samplesMetadata.cDC1s, model.matrix(~ 0 + Stimulation))
+colnames(mDesign.cDC1.noInt) <- paste0("Stim", c(0, 1, 3, 6, 16), "h")
+rownames(mDesign.cDC1.noInt) <- samplesMetadata.cDC1s$Tube_Code_Genomics
+## fit model
+DGEfiltData.cDC1s.noInt.Voom <- voom(DGEfiltData.cDC1s, mDesign.cDC1.noInt, plot = T)
+fit.cDC1.noInt <- lmFit(DGEfiltData.cDC1s.noInt.Voom, mDesign.cDC1.noInt)
+
+## comparisons
+comparisons.cDC1s.noInt <- makeContrasts(
+  Unst1h = Stim1h - Stim0h, 
+  Unst3h = Stim3h - Stim0h, 
+  Unst6h = Stim6h - Stim0h, 
+  Unst16h = Stim16h - Stim0h, 
+  levels = mDesign.cDC1.noInt
+)
+
+resList.cDC1s.noInt <- contrasts.fit(fit.cDC1.noInt, contrast = comparisons.cDC1s.noInt)
+resList.cDC1s.noInt <- eBayes(resList.cDC1s.noInt)
+# topTable(resList.cDC1s.noInt, n = Inf)
+# tableTotal <- topTable(resList.cDC1s, sort.by = "F", n = Inf)
+```
+
+```{r}
+cutoff <- 1.5
+topTableSigDC1s <- topTable(resList.cDC1s.noInt, n = Inf) %>% filter(
+  adj.P.Val <= 0.05, 
+  abs(Unst1h) >= cutoff,
+  abs(Unst3h) >= cutoff,
+  abs(Unst6h) >= cutoff,
+  abs(Unst16h) >= cutoff,
+) %>% mutate(SYMBOL = rownames(.))
+```
+
+
+```{r, fig.height=7, fig.width=6}
+genes.plot <- topTableSigDC1s %>% pull(SYMBOL)
+matrix.expr <- t(scale(t(lcpmTMM[genes.plot, ])))
+samplesMetadata.heatmap <- with(samplesMetadata, samplesMetadata[order(Stimulation), ])
+matrix.expr <- matrix.expr[, rownames(samplesMetadata.heatmap)]
+ha <- HeatmapAnnotation(
+  df = samplesMetadata.heatmap %>% select(Stimulation, Cell_type),
+  col = list(
+    Stimulation = colorsConditions$Stimulation,
+    Cell_type = colorsConditions$CellType
+  ),
+  annotation_name_gp = gpar(fontsize = 10)
+)
+Heatmap(
+  matrix.expr, 
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "Z-score",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE, 
+  column_split = samplesMetadata.heatmap[["Cell_type"]],
+  show_row_names = FALSE,
+  show_column_names = FALSE,
+  top_annotation = ha,
+  column_title = paste0("cDC1s: every time point vs 0h (", nrow(topTableSigDC1s), ")"),
+  heatmap_legend_param = list(legend_height = unit(2, "cm"),
+                              legend_width = unit(1, "mm"), border = "black"),
+  border_gp = gpar(col = "black"),
+  row_title = NULL
+)
+```
+
+#### Making all possible comparisons cDC1
+
+```{r}
+## matrix design
+mDesign.cDC1.noInt <- with(samplesMetadata.cDC1s, model.matrix(~ 0 + Stimulation))
+colnames(mDesign.cDC1.noInt) <- paste0("Stim", c(0, 1, 3, 6, 16), "h")
+rownames(mDesign.cDC1.noInt) <- samplesMetadata.cDC1s$Tube_Code_Genomics
+## fit model
+DGEfiltData.cDC1s.noInt.Voom <- voom(DGEfiltData.cDC1s, mDesign.cDC1.noInt, plot = T)
+fit.cDC1.noInt <- lmFit(DGEfiltData.cDC1s.noInt.Voom, mDesign.cDC1.noInt)
+
+comb.levels <- combn(levels(samplesMetadata.cDC1s$Stimulation), 2)
+contrasts.all <- apply(
+  comb.levels, 2, function(x) paste0("Stim", x[2], " - ", "Stim", x[1])
+) %>% setNames(apply(comb.levels, 2, function(x) paste0("C.", x[2], "vs", x[1])))
+
+## comparisons
+myargs <- as.list(contrasts.all)
+myargs$levels <- mDesign.cDC1.noInt
+comparisons.cDC1s.noInt.all <- do.call(makeContrasts, myargs)
+
+resList.cDC1s.noInt.all <- contrasts.fit(fit.cDC1.noInt, contrast = comparisons.cDC1s.noInt.all)
+resList.cDC1s.noInt.all <- eBayes(resList.cDC1s.noInt.all)
+# topTable(resList.cDC1s.noInt.all, n = Inf)
+# tableTotal <- topTable(resList.cDC1s, sort.by = "F", n = Inf)
+```
+
+```{r}
+all.tables.cDC1 <- lapply(
+  names(contrasts.all), function(x) {
+    topTable(resList.cDC1s.noInt.all, coef = x, p.value = 0.05, n = Inf) %>% 
+      mutate(SYMBOL = rownames(.)) %>% filter(abs(logFC) >= 1)
+  }
+) %>% setNames(names(contrasts.all))
+diff.expr.genes.cDC1 <- unique(unlist(sapply(all.tables.cDC1, function(x) x$SYMBOL)))
+length(diff.expr.genes.cDC1)
+```
+
+```{r, eval = FALSE}
+wb <- openxlsx::buildWorkbook(
+  all.tables.cDC1, file = file.path(
+    reportsPath, paste0("dea.cDC1s.all.xlsx")
+  ),
+  col.names = T, row.names = T
+)
+saveWorkbook(wb, file.path(reportsPath, "dea.cDC1s.all.xlsx"), overwrite = TRUE)
+```
+
+
+```{r, fig.height=7, fig.width=6}
+matrix.expr <- t(scale(t(lcpmTMM[diff.expr.genes.cDC1, ])))
+
+samplesMetadata.heatmap <- with(samplesMetadata, samplesMetadata[order(Stimulation), ])
+matrix.expr <- matrix.expr[, rownames(samplesMetadata.heatmap)]
+
+
+ha <- HeatmapAnnotation(
+  df = samplesMetadata.heatmap %>% select(Stimulation, Cell_type),
+  col = list(
+    Stimulation = colorsConditions$Stimulation,
+    Cell_type = colorsConditions$CellType
+  ),
+  annotation_name_gp = gpar(fontsize = 10)
+)
+
+Heatmap(
+  matrix.expr, 
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "Z-score",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE, 
+  column_split = samplesMetadata.heatmap[["Cell_type"]],
+  show_row_names = FALSE,
+  show_column_names = FALSE,
+  top_annotation = ha,
+  column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(legend_height = unit(2, "cm"),
+                              legend_width = unit(1, "mm"), border = "black"),
+  border_gp = gpar(col = "black"),
+  row_title = NULL
+)
+```
+
+
+```{r, fig.height=8, fig.width=8}
+matrix.expr <- t(
+  scale(
+    t(lcpmTMM[diff.expr.genes.cDC1, samplesMetadata$Cell_type == "cDC1"])
+  )
+)
+
+samplesMetadata.cDC1s.heatmap <- with(
+  samplesMetadata.cDC1s, samplesMetadata.cDC1s[order(Stimulation), ]
+)
+matrix.expr <- matrix.expr[, rownames(samplesMetadata.cDC1s.heatmap)]
+
+ha <- HeatmapAnnotation(
+  df = samplesMetadata.cDC1s.heatmap %>% select(Stimulation, Cell_type),
+  col = list(
+    Stimulation = colorsConditions$Stimulation,
+    Cell_type = colorsConditions$CellType
+  ),
+  annotation_name_gp = gpar(fontsize = 10)
+)
+
+Heatmap(
+  matrix.expr, 
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "Z-score",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  show_row_names = FALSE,
+  show_column_names = FALSE,
+  top_annotation = ha,
+  column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(legend_height = unit(2, "cm"),
+                              legend_width = unit(1, "mm"), border = "black"),
+  border_gp = gpar(col = "black"),
+  heatmap_width = unit(100, "mm"),
+  heatmap_height = unit(170, "mm"),
+  row_title = NULL
+)
+```
+
+
+
+<!-- #### With intercept: defining 0 h as baseline -->
+
+<!-- ```{r} -->
+<!-- ## matrix design -->
+<!-- mDesign.cDC1.Int <- with(samplesMetadata.cDC1s, model.matrix(~ Stimulation)) -->
+<!-- colnames(mDesign.cDC1.Int) <- c("Intercept", paste0("Stim", c(1, 3, 6, 16), "h")) -->
+<!-- rownames(mDesign.cDC1.Int) <- samplesMetadata.cDC1s$Tube_Code_Genomics -->
+<!-- ## fit model -->
+<!-- DGEfiltData.cDC1s.Int.Voom <- voom(DGEfiltData.cDC1s, mDesign.cDC1.Int, plot = T) -->
+<!-- fit.cDC1.Int <- lmFit(DGEfiltData.cDC1s.Int.Voom, mDesign.cDC1.Int) -->
+
+<!-- fit.cDC1.Int <- eBayes(fit.cDC1.Int) -->
+<!-- topTableF(fit.cDC1.Int, n = Inf) -->
+<!-- topTableF(fit.cDC1.Int, n = Inf)["Cd40", ] -->
+<!-- # tableTotal <- topTable(resList.cDC1s, sort.by = "F", n = Inf) -->
+<!-- ``` -->
+
+What changes between these two models are the p-values and the F-statistics. Probably the reason is because here F-test is testing coefficients that are different and we have different levels to test: 
+
+* If intercept introduced, intercept is 0h (mean expression at 0h) and I guess it is taken into account?? 
+* When it is not, 0h does not appear in the topTableF output and therefore that condition is not taken into account. 
+
+Ask Fátima about it, I don't know which is the best option. The underlying model is equivalent though. 
+
+
+### cDC2s
+
+#### Without intercept: declaring all possible contrasts manually
+
+```{r}
+## matrix design
+mDesign.cDC2.noInt <- with(samplesMetadata.cDC2s, model.matrix(~ 0 + Stimulation))
+colnames(mDesign.cDC2.noInt) <- paste0("Stim", c(0, 1, 3, 6, 16), "h")
+rownames(mDesign.cDC2.noInt) <- samplesMetadata.cDC2s$Tube_Code_Genomics
+## fit model
+DGEfiltData.cDC2s.noInt.Voom <- voom(DGEfiltData.cDC2s, mDesign.cDC2.noInt, plot = T)
+fit.cDC2.noInt <- lmFit(DGEfiltData.cDC2s.noInt.Voom, mDesign.cDC2.noInt)
+
+## comparisons
+comparisons.cDC2s.noInt <- makeContrasts(
+  Unst1h = Stim1h - Stim0h, 
+  Unst3h = Stim3h - Stim0h, 
+  Unst6h = Stim6h - Stim0h, 
+  Unst16h = Stim16h - Stim0h, 
+  levels = mDesign.cDC2.noInt
+)
+
+resList.cDC2s.noInt <- contrasts.fit(fit.cDC2.noInt, contrast = comparisons.cDC2s.noInt)
+resList.cDC2s.noInt <- eBayes(resList.cDC2s.noInt)
+# topTableF(resList.cDC2s.noInt, n = Inf)
+# tableTotal <- topTable(resList.cDC1s, sort.by = "F", n = Inf)
+```
+
+
+```{r}
+cutoff <- 1.5
+topTableSigDC2s <- topTable(resList.cDC2s.noInt, n = Inf) %>% filter(
+  adj.P.Val <= 0.05, 
+  abs(Unst1h) >= cutoff,
+  abs(Unst3h) >= cutoff,
+  abs(Unst6h) >= cutoff,
+  abs(Unst16h) >= cutoff,
+) %>% mutate(SYMBOL = rownames(.))
+```
+
+```{r, fig.height=7, fig.width=6}
+genes.plot <- topTableSigDC2s %>% pull(SYMBOL)
+matrix.expr <- t(scale(t(lcpmTMM[genes.plot, ])))
+
+samplesMetadata.heatmap <- with(
+  samplesMetadata, samplesMetadata[order(Stimulation), ]
+)
+matrix.expr <- matrix.expr[, rownames(samplesMetadata.heatmap)]
+
+ha <- HeatmapAnnotation(
+  df = samplesMetadata.heatmap %>% select(Stimulation, Cell_type),
+  col = list(
+    Stimulation = colorsConditions$Stimulation,
+    Cell_type = colorsConditions$CellType
+  ),
+  annotation_name_gp = gpar(fontsize = 10)
+)
+
+
+Heatmap(
+  matrix.expr, 
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "Z-score",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE, 
+  column_split = samplesMetadata.heatmap[["Cell_type"]],
+  show_row_names = FALSE,
+  show_column_names = FALSE,
+  top_annotation = ha,
+  column_title = paste0("cDC2s: every time point vs 0h (", nrow(topTableSigDC2s), ")"),
+  heatmap_legend_param = list(legend_height = unit(2, "cm"),
+                              legend_width = unit(1, "mm"), border = "black"),
+  border_gp = gpar(col = "black"),
+  row_title = NULL
+)
+```
+
+
+#### Making all possible comparisons cDC2
+
+```{r}
+## matrix design
+mDesign.cDC2.noInt <- with(samplesMetadata.cDC2s, model.matrix(~ 0 + Stimulation))
+colnames(mDesign.cDC2.noInt) <- paste0("Stim", c(0, 1, 3, 6, 16), "h")
+rownames(mDesign.cDC2.noInt) <- samplesMetadata.cDC2s$Tube_Code_Genomics
+## fit model
+DGEfiltData.cDC2s.noInt.Voom <- voom(DGEfiltData.cDC2s, mDesign.cDC2.noInt, plot = T)
+fit.cDC2.noInt <- lmFit(DGEfiltData.cDC2s.noInt.Voom, mDesign.cDC2.noInt)
+
+comb.levels <- combn(levels(samplesMetadata.cDC2s$Stimulation), 2)
+contrasts.all <- apply(
+  comb.levels, 2, function(x) paste0("Stim", x[2], " - ", "Stim", x[1])
+) %>% setNames(apply(comb.levels, 2, function(x) paste0("C.", x[2], "vs", x[1])))
+
+## comparisons
+myargs <- as.list(contrasts.all)
+myargs$levels <- mDesign.cDC2.noInt
+comparisons.cDC2s.noInt.all <- do.call(makeContrasts, myargs)
+
+resList.cDC2s.noInt.all <- contrasts.fit(fit.cDC2.noInt, contrast = comparisons.cDC2s.noInt.all)
+resList.cDC2s.noInt.all <- eBayes(resList.cDC2s.noInt.all)
+# topTable(resList.cDC2s.noInt.all, n = Inf)
+# tableTotal <- topTable(resList.cDC1s, sort.by = "F", n = Inf)
+```
+
+```{r}
+all.tables.cDC2s <- lapply(
+  names(contrasts.all), function(x) {
+    topTable(resList.cDC2s.noInt.all, coef = x, p.value = 0.05, n = Inf) %>% 
+      mutate(SYMBOL = rownames(.)) %>% filter(abs(logFC) >= 1)
+  }
+) %>% setNames(names(contrasts.all))
+diff.expr.genes.cDC2 <- unique(unlist(sapply(all.tables.cDC2s, function(x) x$SYMBOL)))
+length(diff.expr.genes.cDC2)
+```
+
+```{r}
+lapply(all.tables.cDC2s, dim)
+```
+
+```{r, eval = FALSE}
+wb <- openxlsx::buildWorkbook(
+  all.tables.cDC2s, file = file.path(
+    reportsPath, paste0("dea.cDC2s.all.xlsx")
+  ),
+  col.names = T, row.names = T
+)
+saveWorkbook(wb, file.path(reportsPath, "dea.cDC2s.all.xlsx"), overwrite = TRUE)
+```
+
+
+
+
+```{r, fig.height=7, fig.width=6}
+matrix.expr <- t(scale(t(lcpmTMM[diff.expr.genes.cDC2, ])))
+
+samplesMetadata.heatmap <- with(
+  samplesMetadata, samplesMetadata[order(Stimulation), ]
+)
+matrix.expr <- matrix.expr[, rownames(samplesMetadata.heatmap)]
+
+ha <- HeatmapAnnotation(
+  df = samplesMetadata.heatmap %>% select(Stimulation, Cell_type),
+  col = list(
+    Stimulation = colorsConditions$Stimulation,
+    Cell_type = colorsConditions$CellType
+  ),
+  annotation_name_gp = gpar(fontsize = 10)
+)
+
+Heatmap(
+  matrix.expr, 
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "Z-score",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE, 
+  column_split = samplesMetadata.heatmap[["Cell_type"]],
+  show_row_names = FALSE,
+  show_column_names = FALSE,
+  top_annotation = ha,
+  column_title = paste0("cDC2s: all significant genes between any time (", length(diff.expr.genes.cDC2), " genes)"),
+  heatmap_legend_param = list(legend_height = unit(2, "cm"),
+                              legend_width = unit(1, "mm"), border = "black"),
+  border_gp = gpar(col = "black"),
+  row_title = NULL
+)
+```
+
+
+```{r, fig.height=8, fig.width=8}
+matrix.expr <- t(
+  scale(
+    t(lcpmTMM[diff.expr.genes.cDC2, samplesMetadata$Cell_type == "cDC2"])
+  )
+)
+samplesMetadata.cDC2s.heatmap <- with(samplesMetadata.cDC2s, samplesMetadata.cDC2s[order(Stimulation), ])
+matrix.expr <- matrix.expr[, rownames(samplesMetadata.cDC2s.heatmap)]
+
+ha <- HeatmapAnnotation(
+  df = samplesMetadata.cDC2s.heatmap %>% select(Stimulation, Cell_type),
+  col = list(
+    Stimulation = colorsConditions$Stimulation,
+    Cell_type = colorsConditions$CellType
+  ),
+  annotation_name_gp = gpar(fontsize = 10)
+)
+Heatmap(
+  matrix.expr, 
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "Z-score",
+  column_title_gp = gpar(fontface = "bold"), 
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  show_row_names = FALSE,
+  cluster_columns = FALSE,
+  show_column_names = TRUE, 
+  top_annotation = ha,
+  column_title = paste0("cDC2s: all significant genes between any time (", length(diff.expr.genes.cDC2), " genes)"),
+  heatmap_legend_param = list(legend_height = unit(2, "cm"),
+                              legend_width = unit(1, "mm"), border = "black"),
+  border_gp = gpar(col = "black"),
+  heatmap_width = unit(100, "mm"),
+  heatmap_height = unit(170, "mm"),
+  row_title = NULL
+)
+```
+
+
+```{r, eval = FALSE}
+genes <- grep("^Pcd", rownames(lcpmTMM), ignore.case = T, value = T)
+
+matrix.expr <- t(
+  scale(
+    t(lcpmTMM[genes, ])
+  )
+)
+samplesMetadata.heatmap <- with(samplesMetadata, samplesMetadata[order(Stimulation), ])
+matrix.expr <- matrix.expr[, rownames(samplesMetadata.heatmap)]
+
+ha <- HeatmapAnnotation(
+  df = samplesMetadata.heatmap %>% select(Stimulation, Cell_type),
+  col = list(
+    Stimulation = colorsConditions$Stimulation,
+    Cell_type = colorsConditions$CellType
+  ),
+  annotation_name_gp = gpar(fontsize = 10)
+)
+Heatmap(
+  matrix.expr, 
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "Z-score",
+  column_title_gp = gpar(fontface = "bold"), 
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  show_row_names = FALSE,
+  cluster_columns = FALSE,
+  show_column_names = TRUE, 
+  top_annotation = ha,
+  # column_title = paste0("cDC2s: all significant genes between any time (", length(diff.expr.genes.cDC2), " genes)"),
+  heatmap_legend_param = list(legend_height = unit(2, "cm"),
+                              legend_width = unit(1, "mm"), border = "black"),
+  border_gp = gpar(col = "black"),
+  heatmap_width = unit(100, "mm"),
+  heatmap_height = unit(170, "mm"),
+  row_title = NULL
+)
+```
+
+
+
+
+```{r, fig.height=8, fig.width=8, eval = FALSE}
+matrix.expr <- t(
+  scale(
+    t(lcpmTMM[diff.expr.genes.cDC2, samplesMetadata$Cell_type == "cDC2"])
+  )
+)
+
+samplesMetadata.cDC2s.heatmap <- with(samplesMetadata.cDC2s, samplesMetadata.cDC2s[order(Stimulation), ])
+matrix.expr <- matrix.expr[, rownames(samplesMetadata.cDC2s.heatmap)]
+
+ha <- HeatmapAnnotation(
+  df = samplesMetadata.cDC2s.heatmap %>% select(Stimulation, Cell_type),
+  col = list(
+    Stimulation = colorsConditions$Stimulation,
+    Cell_type = colorsConditions$CellType
+  ),
+  annotation_name_gp = gpar(fontsize = 10)
+)
+# genes.to.show <- all.tables$C.1hvs0h %>% arrange(desc(logFC)) %>% 
+#   head(n = 20) %>% pull(SYMBOL)
+# hr <- rowAnnotation(
+#   link = anno_mark(
+#     at = which(rownames(matrix.expr) %in% genes.to.show),
+#     labels = genes.to.show,
+#     labels_gp = gpar(fontsize = 10),
+#     padding = unit(1, "mm")))
+
+Heatmap(
+  matrix.expr, 
+  # right_annotation = hr,
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "Z-score",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  show_row_names = FALSE,
+  show_column_names = FALSE,
+  top_annotation = ha,
+  column_title = paste0("cDC2s: all significant genes between any time (", length(diff.expr.genes.cDC2), " genes)"),
+  heatmap_legend_param = list(legend_height = unit(2, "cm"),
+                              legend_width = unit(1, "mm"), border = "black"),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(100, "mm"),
+  heatmap_height = unit(170, "mm"),
+)
+```
+
+```{r}
+vennList <- list(
+  cDC1 = diff.expr.genes.cDC1, cDC2 = diff.expr.genes.cDC2
+)
+ggvenn(
+  vennList, c("cDC1", "cDC2"), 
+  fill_color = unname(colorsConditions$CellType)
+)
+```
+
+
+
+```{r}
+cat(
+  ">>> Total unique genes:", 
+  length(unique(c(diff.expr.genes.cDC1, diff.expr.genes.cDC2))), "\n"
+)
+cat(
+  ">>> % shared genes:", 
+  length(intersect(diff.expr.genes.cDC1, diff.expr.genes.cDC2)) / 
+    length(unique(c(diff.expr.genes.cDC1, diff.expr.genes.cDC2))) * 100, "\n"
+)
+```
+
+
+
+```{r, fig.height=9, fig.width=9}
+diff.all <- unique(c(diff.expr.genes.cDC1, diff.expr.genes.cDC2))
+matrix.expr <- t(scale(t(lcpmTMM[diff.all, ])))
+
+samplesMetadata.heatmap <- with(
+  samplesMetadata, samplesMetadata[order(Stimulation), ]
+)
+matrix.expr <- matrix.expr[, rownames(samplesMetadata.heatmap)]
+
+ha <- HeatmapAnnotation(
+  df = samplesMetadata.heatmap %>% select(Stimulation, Cell_type),
+  col = list(
+    Stimulation = colorsConditions$Stimulation,
+    Cell_type = colorsConditions$CellType
+  ),
+  annotation_name_gp = gpar(fontsize = 10)
+)
+
+Heatmap(
+  matrix.expr, 
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "Z-score",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE, 
+  column_split = samplesMetadata.heatmap[["Cell_type"]],
+  show_row_names = FALSE,
+  show_column_names = FALSE,
+  top_annotation = ha,
+  column_title = paste0("All DEGs in cDC1s and cDC2s (", length(diff.all), " genes)"),
+  heatmap_legend_param = list(legend_height = unit(2, "cm"),
+                              legend_width = unit(1, "mm"), border = "black"),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(140, "mm"),
+  heatmap_height = unit(170, "mm")
+)
+```
+
+
+
+<!-- #### With intercept: defining 0 h as baseline -->
+
+<!-- ```{r} -->
+<!-- ## matrix design -->
+<!-- mDesign.cDC2.Int <- with(samplesMetadata.cDC2s, model.matrix(~ Stimulation)) -->
+<!-- colnames(mDesign.cDC2.Int) <- c("Intercept", paste0("Stim", c(1, 3, 6, 16), "h")) -->
+<!-- rownames(mDesign.cDC2.Int) <- samplesMetadata.cDC2s$Tube_Code_Genomics -->
+<!-- ## fit model -->
+<!-- DGEfiltData.cDC2s.Int.Voom <- voom(DGEfiltData.cDC2s, mDesign.cDC2.Int, plot = T) -->
+<!-- fit.cDC2.Int <- lmFit(DGEfiltData.cDC2s.Int.Voom, mDesign.cDC2.Int) -->
+
+<!-- fit.cDC2.Int <- eBayes(fit.cDC2.Int) -->
+<!-- topTableF(fit.cDC2.Int, n = Inf) -->
+<!-- topTableF(fit.cDC2.Int, n = Inf)["Cd83", ] -->
+<!-- # tableTotal <- topTable(resList.cDC1s, sort.by = "F", n = Inf) -->
+<!-- ``` -->
+
+<!-- ## Comparing response at any time point btween cell types -->
+
+```{r, eval = FALSE}
+mDesign.All <- with(samplesMetadata, model.matrix(~ 0 + Stimulation + Cell_type))
+colnames(mDesign.NoInt) <- gsub(pattern = "Stimulation", replacement = "Stim", x = colnames(mDesign.NoInt)) %>%
+  gsub(pattern = "Cell_type", replacement = "", x = .)
+rownames(mDesign.NoInt) <- samplesMetadata$Tube_Code_Genomics
+## fit model
+DGEfiltData.noInt.Voom <- voom(DGEfiltData, mDesign.NoInt, plot = T)
+fit.noInt <- lmFit(DGEfiltData.noInt.Voom, mDesign.NoInt)
+
+## comparisons
+comparisons.NoInt <- makeContrasts(
+  DC1vsDC2 = Stim1h - Stim0h,
+  Unst3h = Stim3h - Stim0h,
+  Unst6h = Stim6h - Stim0h,
+  Unst16h = Stim16h - Stim0h,
+  levels = mDesign.cDC1.noInt
+)
+```
+
+# NMF: final model with K = 10
+
+## Checking the model
+
+Let's run K=10 with the proper number of iterations: 
+
+```{r}
+# cpmTMM <- cpm(DGEfiltData, log = FALSE)
+hist(cpmTMM_biomart, breaks = 100)
+hist(lcpmTMM_biomart, breaks = 100)
+
+dim(cpmTMM_biomart)
+```
+
+
+```{r, eval = FALSE}
+# counts <- t(
+#   as.matrix(
+#     ceiling(
+#       rawCountsAggFG[unique(c(diff.expr.genes.cDC1, diff.expr.genes.cDC2)), ]
+#     )
+#   )
+# )
+```
+
+Instead of running everything again, I am going to take the one was computed in the screening. 
+
+```{r}
+# diff.expr.all <- unique(c(diff.expr.genes.cDC1, diff.expr.genes.cDC2))
+# length(diff.expr.all)
+```
+
+
+```{r, eval = FALSE}
+if (
+  file.exists(
+    file.path(objectsPath, paste(prefix, "final.model.logFC.1.NMF.k.10.cpm-new.rds", sep = "."))
+  )
+) {
+  fit.k.10 <- readRDS(
+    file.path(objectsPath, paste(prefix, "final.model.logFC.1.NMF.k.10.cpm-new.rds", sep = "."))
+  )
+} else {
+  fit.k.10 <- fit_topic_model(
+    t(cpmTMM_biomart[diff.expr.all, ]), k = 10, 
+    numiter.main = 1000, numiter.refine = 1000
+  )
+  saveRDS(
+    fit.k.10, 
+    file.path(objectsPath, paste(prefix, "final.model.logFC.1.NMF.k.10.cpm-new.rds", sep = "."))
+  )
+}
+```
+
+
+```{r}
+objectsPath.NMF <- "/home/dmananesc/data/DM24/DM-01_DCs-Multiomics-RNAseq-Factor-Analysis/Analysis-cDCs-RNA-seq-FactorAnalysis/objects/04.Clustering.NMF"
+```
+
+```{r}
+## script to run fastTopics in the terminal 
+# counts <- readRDS(file.path(objectsPath, "all.counts.ATAC.rds"))
+if (!file.exists(file.path(objectsPath.NMF, "k.grid.search.CPMs.logFC.1.rds"))) {
+  k.grid.search.CPMs.diff.genes.logFC.1 <- lapply(
+    5:20, \(k) {
+      fit_topic_model(
+        t(cpmTMM[diff.expr.all, ]), 
+        k = k, 
+        numiter.main = ifelse(k < 10, 600, 1000), 
+        numiter.refine = ifelse(k < 10, 600, 1000)
+      )
+    }
+  )  
+  saveRDS(
+    k.grid.search.CPMs.diff.genes.logFC.1, 
+    file.path(objectsPath.NMF, "k.grid.search.CPMs.logFC.1.rds")
+  )
+} else {
+  k.grid.search.CPMs.diff.genes.logFC.1 <- readRDS(
+    file.path(objectsPath.NMF, "k.grid.search.CPMs.logFC.1.rds")
+  )
+}
+names(k.grid.search.CPMs.diff.genes.logFC.1) <- paste0("k", 5:20)
+```
+
+```{r}
+df.compare.fits <- compare_fits(fits = k.grid.search.CPMs.diff.genes.logFC.1)
+color <- "#081c2b"
+df.compare.fits %>% ggplot(aes(x = k, y = loglik)) + 
+  geom_point(size = 2, color = color) + 
+  geom_line(size = 1, color = color) + 
+  geom_vline(xintercept = 10, linetype = "dashed", color = "#c41212", size = 0.4) + 
+  scale_x_continuous(breaks = 3:20) + theme_classic() + 
+  labs(x ="K model", y = "Log-likelihood") + 
+  theme(
+    plot.title = element_text(face = "bold"), 
+    text = element_text(family = "Noto Sans")
+  )
+```
+
+
+```{r}
+fit.k.10 <- k.grid.search.CPMs.diff.genes.logFC.1[["k10"]]
+```
+
+
+```{r}
+library("stringr")
+```
+
+
+```{r}
+set.seed(1234)
+topic_colors <- sample(ggthemes::tableau_color_pal("Tableau 20")(10)) %>% 
+  setNames(paste0("k", 1:10))
+ss <- structure_plot(
+  fit.k.10, 
+  colors = topic_colors, 
+  topics = 1:10,
+  # gap = 25,
+  grouping = factor(
+    samplesMetadata$Condition %>% str_replace("_", " "), 
+    levels = levels(samplesMetadata$Condition) %>% str_replace("_", " ")
+  )
+) 
+ss + theme_classic() + 
+  scale_y_continuous(expand = c(0, 0), limits = c(0, 1.05)) +
+  labs(y = "Topic importance", x = "Condition") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+
+```{r}
+ss + theme_classic() + 
+  scale_y_continuous(expand = c(0, 0), limits = c(0, 1.05)) +
+  labs(y = "Topic importance") +
+  theme(
+    axis.text.x = element_blank(),
+    axis.ticks.x = element_blank(),
+    axis.title.x = element_blank(),
+    legend.position = "none",
+    aspect.ratio = 1/3,
+    text = element_text(family = "Noto Sans")
+  )
+```
+
+```{r}
+pp <- plot_progress(
+  fit.k.10, 
+  x = "iter", 
+  add.point.every = 10, colors = "black"
+) 
+pp + labs(x ="Iteration", y = "Distance from best log-likelihood") + 
+  scale_color_manual(values = "#081c2b") + 
+  theme(
+    plot.title = element_text(face = "bold"), 
+    text = element_text(family = "Noto Sans"),
+    legend.position = "none"
+  )
+```
+
+
+```{r}
+loglik <- loglik_multinom_topic_model(t(cpmTMM[diff.expr.all, ]), fit.k.10)
+loglik
+```
+
+```{r}
+pdat <- data.frame(loglik)
+ggplot(pdat,aes(loglik)) +
+  geom_histogram(bins = 64,color = "white",fill = "black",size = 0.25) +
+  labs(y = "number of cells") +
+  theme_cowplot(font_size = 10)
+```
+
+
+```{r}
+# subpop_colors <- c("dodgerblue","forestgreen","darkmagenta","skyblue","gold")
+pdat <- data.frame(loglik = loglik, subpop = samplesMetadata$Condition)
+ggplot(pdat,aes(x = loglik, fill = subpop)) +
+  geom_histogram(bins = 64,color = "white",size = 0.25) +
+  scale_fill_manual(values = colorsConditions$Condition) +
+  labs(y = "number of cells") +
+  theme_cowplot(font_size = 10)
+```
+
+
+```{r}
+# cluster_colors <- c("gold","forestgreen","dodgerblue","darkmagenta","skyblue")
+pca_plot(fit.k.10, fill = samplesMetadata$Condition) +
+  scale_fill_manual(values = colorsConditions$Condition) + 
+  theme()
+```
+
+## Heatmaps showing association with categorical variables
+
+### Linear models
+
+#### Raw heatmap
+
+```{r}
+L.matrix <- fit.k.10$L
+lm.factors <- lm(L.matrix ~ samplesMetadata$Condition + 0)
+summ.model <- summary(lm.factors)
+tvalues <- sapply(summ.model, \(x) x[["coefficients"]][, "t value"])
+rownames(tvalues) <- gsub(
+  pattern = "samplesMetadata\\$Condition", replacement = "", 
+  x = rownames(tvalues)
+)
+pvalues <- sapply(
+  summ.model, 
+  \(x) {
+    pvals <- p.adjust(x$coefficients[, 4], method = "bonferroni")
+    case_when(
+      pvals > 0.05 ~ "ns",
+      pvals <= 0.005 ~ "***",
+      pvals <= 0.01 ~ "**",
+      pvals <= 0.05 ~ "*"
+    )
+  }
+)
+rownames(pvalues) <- rownames(tvalues)
+
+rownames(tvalues) <- rownames(tvalues) %>% str_replace("_", " ")
+colnames(tvalues) <- colnames(tvalues) %>% str_remove("Response ")
+
+pushViewport(viewport(gp = gpar(fontfamily = "Noto Sans")))
+hh <- Heatmap(
+  t(tvalues), 
+  cluster_rows = FALSE, 
+  cluster_columns = FALSE, 
+  border = TRUE,
+  row_names_gp = gpar(fontsize = 8),
+  column_names_gp = gpar(fontsize = 8), 
+  column_title_gp = gpar(fontface = "bold"), 
+  name = "T-values",
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  heatmap_width = unit(120, "mm"),
+  heatmap_height = unit(100, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    if (t(tvalues)[i, j] > 80) {
+      grid.text(
+        sprintf("%s", t(pvalues)[i, j]), 
+        x, y, gp = gpar(fontsize = 8, col = "white")
+      )
+      # grid.text("*", x, y, gp = gpar(fontsize = 10, fontface = "bold", col = "white"))    
+    } else {
+      grid.text(
+        sprintf("%s", t(pvalues)[i, j]), 
+        x, y, gp = gpar(fontsize = 8, col = "black")
+      )
+      # grid.text("*", x, y, gp = gpar(fontsize = 10, fontface = "bold"))    
+    }
+  }, 
+  rect_gp = gpar(col = "white", lwd = 0.1),
+  col = circlize::colorRamp2(
+    c(
+      0, 
+      quantile(tvalues, 0.85), 
+      quantile(tvalues, 0.90), 
+      quantile(tvalues, 0.99)
+    ), 
+    c("white", "white", "#BCBDDC", "#3F007D")
+  )
+)
+hh
+```
+
+
+```{r}
+# in case i want to put the left annotation: 
+# hl <- rowAnnotation(
+#   foo = anno_block(
+#     gp = gpar(fill = topic_colors[levels(topic.assignment.df$topic)]),
+#     labels = levels(topic.assignment.df$topic), 
+#     labels_gp = gpar(col = "white", fontsize = 10)
+#   )
+# )
+```
+
+#### With annotations
+
+```{r}
+L.matrix <- fit.k.10$L
+lm.factors <- lm(L.matrix ~ samplesMetadata$Condition + 0)
+summ.model <- summary(lm.factors)
+tvalues <- sapply(summ.model, \(x) x[["coefficients"]][, "t value"])
+rownames(tvalues) <- gsub(
+  pattern = "samplesMetadata\\$Condition", replacement = "", 
+  x = rownames(tvalues)
+)
+pvalues <- sapply(
+  summ.model, 
+  \(x) {
+    pvals <- p.adjust(x$coefficients[, 4], method = "bonferroni")
+    case_when(
+      pvals > 0.05 ~ "ns",
+      pvals <= 0.001 ~ "***",
+      pvals <= 0.01 ~ "**",
+      pvals <= 0.05 ~ "*"
+    )
+  }
+)
+rownames(pvalues) <- rownames(tvalues)
+rownames(tvalues) <- rownames(tvalues) %>% str_replace("_", " ")
+colnames(tvalues) <- colnames(tvalues) %>% str_remove("Response ")
+
+samplesMetadata.heatmap <- data.frame(
+  row.names = rownames(tvalues),
+  CellType = rownames(tvalues) %>% str_split_i(" ", 1),
+  Stimulation = rownames(tvalues) %>% str_split_i(" ", 2) %>% factor(
+    levels = names(colorsConditions$Stimulation)
+  )
+)
+
+ha <- HeatmapAnnotation(
+  df = samplesMetadata.heatmap %>% select(Stimulation, CellType),
+  col = list(
+    Stimulation = colorsConditions$Stimulation,
+    CellType = colorsConditions$CellType
+  ),
+  annotation_name_gp = gpar(fontsize = 10)
+)
+# hl <- rowAnnotation(
+#   foo = anno_block(
+#     gp = gpar(fill = topic_colors[levels(topic.assignment.df$topic)]),
+#     labels = levels(topic.assignment.df$topic), 
+#     labels_gp = gpar(col = "white", fontsize = 10)
+#   )
+# )
+
+pushViewport(viewport(gp = gpar(fontfamily = "Noto Sans")))
+hh <- Heatmap(
+  t(tvalues), 
+  cluster_rows = FALSE, 
+  cluster_columns = FALSE, 
+  border = TRUE,
+  row_names_gp = gpar(fontsize = 8),
+  column_names_gp = gpar(fontsize = 8), 
+  column_title_gp = gpar(fontface = "bold"), 
+  name = "T-values",
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  heatmap_width = unit(120, "mm"),
+  heatmap_height = unit(100, "mm"),
+  top_annotation = ha,
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    if (t(tvalues)[i, j] > 80) {
+      grid.text(
+        sprintf("%s", t(pvalues)[i, j]), 
+        x, y, gp = gpar(fontsize = 8, col = "white")
+      )
+      # grid.text("*", x, y, gp = gpar(fontsize = 10, fontface = "bold", col = "white"))    
+    } else {
+      grid.text(
+        sprintf("%s", t(pvalues)[i, j]), 
+        x, y, gp = gpar(fontsize = 8, col = "black")
+      )
+      # grid.text("*", x, y, gp = gpar(fontsize = 10, fontface = "bold"))    
+    }
+  }, 
+  column_split = samplesMetadata.heatmap[["CellType"]],
+  rect_gp = gpar(col = "white", lwd = 0.1),
+  col = circlize::colorRamp2(
+    c(
+      0, 
+      quantile(tvalues, 0.85), 
+      quantile(tvalues, 0.90), 
+      quantile(tvalues, 0.99)
+    ), 
+    c("white", "white", "#BCBDDC", "#3F007D")
+  )
+)
+hh
+```
+
+
+#### With annotations and ordered
+
+
+```{r}
+L.matrix <- fit.k.10$L
+lm.factors <- lm(L.matrix ~ samplesMetadata$Condition + 0)
+summ.model <- summary(lm.factors)
+tvalues <- sapply(summ.model, \(x) x[["coefficients"]][, "t value"])
+rownames(tvalues) <- gsub(
+  pattern = "samplesMetadata\\$Condition", replacement = "", 
+  x = rownames(tvalues)
+)
+pvalues <- sapply(
+  summ.model, 
+  \(x) {
+    pvals <- p.adjust(x$coefficients[, 4], method = "bonferroni")
+    case_when(
+      pvals > 0.05 ~ "ns",
+      pvals <= 0.005 ~ "***",
+      pvals <= 0.01 ~ "**",
+      pvals <= 0.05 ~ "*"
+    )
+  }
+)
+rownames(pvalues) <- rownames(tvalues)
+rownames(tvalues) <- rownames(tvalues) %>% str_replace("_", " ")
+colnames(tvalues) <- colnames(tvalues) %>% str_remove("Response ")
+colnames(pvalues) <- colnames(pvalues) %>% str_remove("Response ")
+samplesMetadata.heatmap <- data.frame(
+  row.names = rownames(tvalues),
+  CellType = rownames(tvalues) %>% str_split_i(" ", 1),
+  Stimulation = rownames(tvalues) %>% str_split_i(" ", 2) %>% factor(
+    levels = names(colorsConditions$Stimulation)
+  )
+)
+
+ha <- HeatmapAnnotation(
+  df = samplesMetadata.heatmap %>% select(Stimulation, CellType),
+  col = list(
+    Stimulation = colorsConditions$Stimulation,
+    CellType = colorsConditions$CellType
+  ),
+  annotation_name_gp = gpar(fontsize = 10)
+)
+# hl <- rowAnnotation(
+#   foo = anno_block(
+#     gp = gpar(fill = topic_colors[levels(topic.assignment.df$topic)]),
+#     labels = levels(topic.assignment.df$topic), 
+#     labels_gp = gpar(col = "white", fontsize = 10)
+#   )
+# )
+order.factors <- c("k3", "k1", "k8", "k9", "k2", "k5", "k10", "k6", "k7", "k4")
+tvalues <- tvalues[, order.factors]
+pvalues <- pvalues[, order.factors]
+pushViewport(viewport(gp = gpar(fontfamily = "Noto Sans")))
+hh <- Heatmap(
+  t(tvalues), 
+  cluster_rows = FALSE, 
+  cluster_columns = FALSE, 
+  border = TRUE,
+  row_names_gp = gpar(fontsize = 8),
+  column_names_gp = gpar(fontsize = 8), 
+  column_title_gp = gpar(fontface = "bold"), 
+  name = "T-values",
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  heatmap_width = unit(120, "mm"),
+  heatmap_height = unit(100, "mm"),
+  top_annotation = ha,
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    if (t(tvalues)[i, j] > 80) {
+      grid.text(
+        sprintf("%s", t(pvalues)[i, j]), 
+        x, y, gp = gpar(fontsize = 8, col = "white")
+      )
+    } else {
+      grid.text(
+        sprintf("%s", t(pvalues)[i, j]), 
+        x, y, gp = gpar(fontsize = 8, col = "black")
+      )
+    }
+  }, 
+  column_split = samplesMetadata.heatmap[["CellType"]],
+  rect_gp = gpar(col = "white", lwd = 0.1),
+  col = circlize::colorRamp2(
+    c(
+      0, 
+      quantile(tvalues, 0.85), 
+      quantile(tvalues, 0.90), 
+      quantile(tvalues, 0.99)
+    ), 
+    c("white", "white", "#BCBDDC", "#3F007D")
+  )
+)
+hh
+```
+
+
+### Non-parametric test
+
+#### Raw heatmap
+
+```{r}
+# Assuming L.matrix contains your factors (columns) and samplesMetadata$Condition has your conditions
+# Create empty matrices to store results
+factors <- colnames(L.matrix)
+conditions <- levels(samplesMetadata$Condition)
+num_factors <- ncol(L.matrix)
+num_conditions <- length(conditions)
+
+# Matrices to store test statistics and p-values
+test_stats <- matrix(0, nrow = num_conditions, ncol = num_factors)
+p_values <- matrix(NA, nrow = num_conditions, ncol = num_factors)
+rownames(test_stats) <- conditions
+rownames(p_values) <- conditions
+colnames(test_stats) <- colnames(L.matrix)
+colnames(p_values) <- colnames(L.matrix)
+
+# For each factor and condition, perform non-parametric tests
+for (i in 1:num_factors) {
+  factor_values <- L.matrix[, i]
+  for (j in 1:num_conditions) {
+    condition_mask <- samplesMetadata$Condition == conditions[j]
+    test_result <- wilcox.test(
+      x = factor_values[condition_mask],
+      y = factor_values[!condition_mask],
+      exact = FALSE
+    )
+    test_stats[j, i] <- test_result$statistic
+    p_values[j, i] <- test_result$p.value
+  }
+}
+
+# Adjust p-values for multiple testing
+# adjusted_p_values <- matrix(
+#   p.adjust(p_values, method = "bonferroni"),
+#   nrow = nrow(p_values),
+#   ncol = ncol(p_values)
+# )
+
+adjusted_p_values <- p_values
+test_stats <- -log10(p_values)
+
+# Convert p-values to significance symbols
+sig_symbols <- matrix(NA, nrow = nrow(adjusted_p_values), ncol = ncol(adjusted_p_values))
+for (i in 1:nrow(adjusted_p_values)) {
+  for (j in 1:ncol(adjusted_p_values)) {
+    sig_symbols[i, j] <- case_when(
+      adjusted_p_values[i, j] > 0.05 ~ "ns",
+      adjusted_p_values[i, j] <= 0.005 ~ "***",
+      adjusted_p_values[i, j] <= 0.01 ~ "**",
+      adjusted_p_values[i, j] <= 0.05 ~ "*"
+    )
+  }
+}
+rownames(sig_symbols) <- rownames(test_stats)
+colnames(sig_symbols) <- colnames(test_stats)
+
+rownames(test_stats) <- rownames(test_stats) %>% str_replace("_", " ")
+
+# Create the heatmap with the non-parametric test statistics
+hh_nonparam <- Heatmap(
+  t(test_stats),
+  cluster_rows = FALSE,
+  cluster_columns = FALSE,
+  column_title = "Non-parametric analysis (K = 10)",
+  border = TRUE,
+  row_names_gp = gpar(fontsize = 8),
+  column_names_gp = gpar(fontsize = 8),
+  column_title_gp = gpar(fontface = "bold"),
+  name = "-log10(p-value)",
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), 
+    border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  heatmap_width = unit(120, "mm"),
+  heatmap_height = unit(100, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    if (t(test_stats)[i, j] > 2) {
+      grid.text(
+        sprintf("%s", t(sig_symbols)[i, j]), 
+        x, y, gp = gpar(fontsize = 8, col = "white")
+      )
+    } else {
+      grid.text(
+        sprintf("%s", t(sig_symbols)[i, j]), 
+        x, y, gp = gpar(fontsize = 8, col = "black")
+      )
+    }
+  }, 
+  rect_gp = gpar(col = "white", lwd = 0.1),
+  col = circlize::colorRamp2(
+    c(
+      min(test_stats, na.rm = TRUE),
+      0,
+      quantile(test_stats, 0.85, na.rm = TRUE),
+      quantile(test_stats, 0.99, na.rm = TRUE)
+    ),
+    c("white", "white", "#e1e2f0", "#3F007D")
+  )
+)
+
+# Display the heatmap
+hh_nonparam
+```
+
+
+#### With annotations
+
+```{r}
+# Assuming L.matrix contains your factors (columns) and samplesMetadata$Condition has your conditions
+# Create empty matrices to store results
+factors <- colnames(L.matrix)
+conditions <- levels(samplesMetadata$Condition)
+num_factors <- ncol(L.matrix)
+num_conditions <- length(conditions)
+
+# Matrices to store test statistics and p-values
+test_stats <- matrix(0, nrow = num_conditions, ncol = num_factors)
+p_values <- matrix(NA, nrow = num_conditions, ncol = num_factors)
+rownames(test_stats) <- conditions
+rownames(p_values) <- conditions
+colnames(test_stats) <- colnames(L.matrix)
+colnames(p_values) <- colnames(L.matrix)
+
+# For each factor and condition, perform non-parametric tests
+for (i in 1:num_factors) {
+  factor_values <- L.matrix[, i]
+  for (j in 1:num_conditions) {
+    condition_mask <- samplesMetadata$Condition == conditions[j]
+    test_result <- wilcox.test(
+      x = factor_values[condition_mask],
+      y = factor_values[!condition_mask],
+      exact = FALSE
+    )
+    test_stats[j, i] <- test_result$statistic
+    p_values[j, i] <- test_result$p.value
+  }
+}
+
+# Adjust p-values for multiple testing
+# adjusted_p_values <- matrix(
+#   p.adjust(p_values, method = "bonferroni"),
+#   nrow = nrow(p_values),
+#   ncol = ncol(p_values)
+# )
+
+adjusted_p_values <- p_values
+test_stats <- -log10(p_values)
+
+# Convert p-values to significance symbols
+sig_symbols <- matrix(NA, nrow = nrow(adjusted_p_values), ncol = ncol(adjusted_p_values))
+for (i in 1:nrow(adjusted_p_values)) {
+  for (j in 1:ncol(adjusted_p_values)) {
+    sig_symbols[i, j] <- case_when(
+      adjusted_p_values[i, j] > 0.05 ~ "ns",
+      adjusted_p_values[i, j] <= 0.005 ~ "***",
+      adjusted_p_values[i, j] <= 0.01 ~ "**",
+      adjusted_p_values[i, j] <= 0.05 ~ "*"
+    )
+  }
+}
+rownames(sig_symbols) <- rownames(test_stats)
+colnames(sig_symbols) <- colnames(test_stats)
+rownames(test_stats) <- rownames(test_stats) %>% str_replace("_", " ")
+
+samplesMetadata.heatmap <- data.frame(
+  row.names = rownames(test_stats),
+  CellType = rownames(test_stats) %>% str_split_i(" ", 1),
+  Stimulation = rownames(test_stats) %>% str_split_i(" ", 2) %>% factor(
+    levels = names(colorsConditions$Stimulation)
+  )
+)
+
+ha <- HeatmapAnnotation(
+  df = samplesMetadata.heatmap %>% select(Stimulation, CellType),
+  col = list(
+    Stimulation = colorsConditions$Stimulation,
+    CellType = colorsConditions$CellType
+  ),
+  annotation_name_gp = gpar(fontsize = 10)
+)
+
+# Create the heatmap with the non-parametric test statistics
+hh_nonparam <- Heatmap(
+  t(test_stats),
+  cluster_rows = FALSE,
+  cluster_columns = FALSE,
+  border = TRUE,
+  row_names_gp = gpar(fontsize = 8),
+  column_names_gp = gpar(fontsize = 8),
+  column_title_gp = gpar(fontface = "bold"),
+  name = "-log10(p-value)",
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), 
+    border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  heatmap_width = unit(120, "mm"),
+  heatmap_height = unit(100, "mm"),
+  top_annotation = ha,
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    if (t(test_stats)[i, j] > 2) {
+      grid.text(
+        sprintf("%s", t(sig_symbols)[i, j]), 
+        x, y, gp = gpar(fontsize = 8, col = "white")
+      )
+    } else {
+      grid.text(
+        sprintf("%s", t(sig_symbols)[i, j]), 
+        x, y, gp = gpar(fontsize = 8, col = "black")
+      )
+    }
+  }, 
+  column_split = samplesMetadata.heatmap[["CellType"]],
+  rect_gp = gpar(col = "white", lwd = 0.1),
+  col = circlize::colorRamp2(
+    c(
+      min(test_stats, na.rm = TRUE),
+      0,
+      quantile(test_stats, 0.85, na.rm = TRUE),
+      quantile(test_stats, 0.99, na.rm = TRUE)
+    ),
+    c("white", "white", "#e1e2f0", "#3F007D")
+  )
+)
+
+# Display the heatmap
+hh_nonparam
+```
+
+
+#### With annotations and ordered
+
+```{r}
+# Assuming L.matrix contains your factors (columns) and samplesMetadata$Condition has your conditions
+# Create empty matrices to store results
+factors <- colnames(L.matrix)
+conditions <- levels(samplesMetadata$Condition)
+num_factors <- ncol(L.matrix)
+num_conditions <- length(conditions)
+
+# Matrices to store test statistics and p-values
+test_stats <- matrix(0, nrow = num_conditions, ncol = num_factors)
+p_values <- matrix(NA, nrow = num_conditions, ncol = num_factors)
+rownames(test_stats) <- conditions
+rownames(p_values) <- conditions
+colnames(test_stats) <- colnames(L.matrix)
+colnames(p_values) <- colnames(L.matrix)
+
+# For each factor and condition, perform non-parametric tests
+for (i in 1:num_factors) {
+  factor_values <- L.matrix[, i]
+  for (j in 1:num_conditions) {
+    condition_mask <- samplesMetadata$Condition == conditions[j]
+    test_result <- wilcox.test(
+      x = factor_values[condition_mask],
+      y = factor_values[!condition_mask],
+      exact = FALSE
+    )
+    test_stats[j, i] <- test_result$statistic
+    p_values[j, i] <- test_result$p.value
+  }
+}
+
+# Adjust p-values for multiple testing
+# adjusted_p_values <- matrix(
+#   p.adjust(p_values, method = "bonferroni"),
+#   nrow = nrow(p_values),
+#   ncol = ncol(p_values)
+# )
+
+adjusted_p_values <- p_values
+test_stats <- -log10(p_values)
+
+# Convert p-values to significance symbols
+sig_symbols <- matrix(NA, nrow = nrow(adjusted_p_values), ncol = ncol(adjusted_p_values))
+for (i in 1:nrow(adjusted_p_values)) {
+  for (j in 1:ncol(adjusted_p_values)) {
+    sig_symbols[i, j] <- case_when(
+      adjusted_p_values[i, j] > 0.05 ~ "ns",
+      adjusted_p_values[i, j] <= 0.005 ~ "***",
+      adjusted_p_values[i, j] <= 0.01 ~ "**",
+      adjusted_p_values[i, j] <= 0.05 ~ "*"
+    )
+  }
+}
+rownames(sig_symbols) <- rownames(test_stats)
+colnames(sig_symbols) <- colnames(test_stats)
+rownames(test_stats) <- rownames(test_stats) %>% str_replace("_", " ")
+
+samplesMetadata.heatmap <- data.frame(
+  row.names = rownames(test_stats),
+  CellType = rownames(test_stats) %>% str_split_i(" ", 1),
+  Stimulation = rownames(test_stats) %>% str_split_i(" ", 2) %>% factor(
+    levels = names(colorsConditions$Stimulation)
+  )
+)
+
+ha <- HeatmapAnnotation(
+  df = samplesMetadata.heatmap %>% select(Stimulation, CellType),
+  col = list(
+    Stimulation = colorsConditions$Stimulation,
+    CellType = colorsConditions$CellType
+  ),
+  annotation_name_gp = gpar(fontsize = 10)
+)
+
+order.factors <- c("k3", "k1", "k8", "k9", "k2", "k5", "k10", "k6", "k7", "k4")
+test_stats <- test_stats[, order.factors]
+sig_symbols <- sig_symbols[, order.factors]
+
+# Create the heatmap with the non-parametric test statistics
+hh_nonparam <- Heatmap(
+  t(test_stats),
+  cluster_rows = FALSE,
+  cluster_columns = FALSE,
+  border = TRUE,
+  row_names_gp = gpar(fontsize = 8),
+  column_names_gp = gpar(fontsize = 8),
+  column_title_gp = gpar(fontface = "bold"),
+  name = "-log10(p-value)",
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), 
+    border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  heatmap_width = unit(120, "mm"),
+  heatmap_height = unit(100, "mm"),
+  top_annotation = ha,
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    if (t(test_stats)[i, j] > 2) {
+      grid.text(
+        sprintf("%s", t(sig_symbols)[i, j]), 
+        x, y, gp = gpar(fontsize = 8, col = "white")
+      )
+    } else {
+      grid.text(
+        sprintf("%s", t(sig_symbols)[i, j]), 
+        x, y, gp = gpar(fontsize = 8, col = "black")
+      )
+    }
+  }, 
+  column_split = samplesMetadata.heatmap[["CellType"]],
+  rect_gp = gpar(col = "white", lwd = 0.1),
+  col = circlize::colorRamp2(
+    c(
+      min(test_stats, na.rm = TRUE),
+      0,
+      quantile(test_stats, 0.85, na.rm = TRUE),
+      quantile(test_stats, 0.99, na.rm = TRUE)
+    ),
+    c("white", "white", "#e1e2f0", "#3F007D")
+  )
+)
+
+# Display the heatmap
+hh_nonparam
+```
+
+
+## Correlation between z-scores
+
+```{r}
+zscores.matrix.o <- zscores.matrix[, levels.order.topics] 
+colnames(zscores.matrix.o) <- c(
+  paste0(
+    colnames(zscores.matrix.o)[1:5], 
+    paste0(".cDC1.", c(0, 1, 3, 6, 16), "h")
+  ),
+  paste0(
+    colnames(zscores.matrix.o)[6:10],
+    paste0(".cDC2.", c(0, 1, 3, 6, 16), "h")
+  )
+)
+```
+
+```{r, fig.height=10, fig.width=12}
+matrix.cor <- cor(zscores.matrix.o)
+
+hl.simple <- rowAnnotation(
+  `Cell type` = rownames(matrix.cor) %>% str_split_i("\\.", 2),
+  Topic = rownames(matrix.cor) %>% str_split_i("\\.", 1) %>% factor(
+    levels = paste0("k", 1:10)
+  ),
+  Time = rownames(matrix.cor) %>% str_split_i("\\.", 3) %>% factor(
+    levels = names(colorsConditions$Stimulation)
+  ),
+  col = list(
+    `Cell type` = colorsConditions$CellType, 
+    Topic = topic_colors,
+    Time = colorsConditions$Stimulation
+  ),
+  simple_anno_size = unit(0.5, "cm"),
+  border = TRUE
+  # gp = gpar(col = "black")
+) 
+ha.simple <- HeatmapAnnotation(
+  `Cell type` = rownames(matrix.cor) %>% str_split_i("\\.", 2),
+  Topic = rownames(matrix.cor) %>% str_split_i("\\.", 1) %>% factor(
+    levels = paste0("k", 1:10)
+  ),
+  Time = rownames(matrix.cor) %>% str_split_i("\\.", 3) %>% factor(
+    levels = names(colorsConditions$Stimulation)
+  ),
+  col = list(
+    `Cell type` = colorsConditions$CellType, 
+    Topic = topic_colors,
+    Time = colorsConditions$Stimulation
+  ),
+  simple_anno_size = unit(0.5, "cm"),
+  show_legend = c(FALSE, FALSE, FALSE),
+  border = TRUE
+  # gp = gpar(col = "black")
+) 
+heigth <- 180
+
+
+col_fun <- circlize::colorRamp2(
+  c(
+    quantile(matrix.cor, 0.01), 
+    quantile(matrix.cor, 0.2),
+    mean(matrix.cor), 
+    # quantile(matrix.cor, 0.60),
+    quantile(matrix.cor, 0.80),
+    quantile(matrix.cor, 0.99)
+  ), 
+  c("#294fa3","#98d8f5", "white", "#f5d898", "#a32929")
+)
+
+Heatmap(
+  matrix.cor, 
+  row_names_gp = gpar(fontsize = 8),
+  column_names_gp = gpar(fontsize = 8), 
+  name = "Spearman's\ncorrelation",
+  column_title_gp = gpar(fontface = "bold"), 
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  right_annotation = hl.simple,
+  top_annotation = ha.simple,
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(heigth * 1.35, "mm"),
+  heatmap_height = unit(heigth, "mm"),
+  rect_gp = gpar(col = "white", lwd = 0.2),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf("%s", round(matrix.cor[i, j], 2)),
+      x, y, gp = gpar(fontsize = 8)
+    )
+  },
+  show_row_names = FALSE,
+  show_column_names = FALSE, 
+  show_row_dend = FALSE,
+  col = col_fun
+  # heatmap_width = unit(200, "mm"),
+  # heatmap_height = unit(160, "mm"),
+)
+```
+
+
+```{r}
+cond <- paste0(c(0, 1, 3, 6, 16), "h")
+x <- "0h"
+map(
+  cond,
+  \(x) {
+    sel <- zscores.matrix.o[, grepl(x, colnames(zscores.matrix.o))]
+    cor(sel[, 1], sel[, 2])
+  }
+) %>% setNames(cond) %>% unlist() %>% tibble::enframe() %>% 
+  mutate(name = factor(name, levels = cond)) %>% 
+  ggplot(aes(x = name, y = value)) + geom_bar(stat = "identity") + 
+  geom_text(aes(label = round(value, 2)), color = "white", vjust = 1.4) + 
+  theme_classic() + ggtitle("Correlation between Z-scores per topic") + 
+  ylab("Pearson's correlation") + xlab("Time point captured by each topic") + 
+  theme(plot.title = element_text(face = "bold"))
+
+cond <- paste0(c(0, 1, 3, 6, 16), "h")
+x <- "0h"
+map(
+  cond,
+  \(x) {
+    sel <- zscores.matrix.o[, grepl(x, colnames(zscores.matrix.o))]
+    print(plot(sel[, 1], sel[, 2], main = x)) 
+    return(cor(sel[, 1], sel[, 2], method = "spearman"))
+  }
+) %>% setNames(cond) %>% unlist() %>% tibble::enframe() %>% 
+  mutate(name = factor(name, levels = cond)) %>% 
+  ggplot(aes(x = name, y = value)) + geom_bar(stat = "identity") + 
+  geom_text(aes(label = round(value, 2)), color = "white", vjust = 1.4) + 
+  theme_classic() + ggtitle("Correlation between Z-scores per topic") + 
+  ylab("Spearman's correlation") + xlab("Time point captured by each topic") + 
+  theme(plot.title = element_text(face = "bold"))
+```
+
+
+## Enrichment analysis of topics
+
+**Nota:** de esta parte quizás haya cosas que no funcionen. Cuando llegues, vemos esto en una reunión para entender cada tipo de análisis de enriquecimiento, etc. 
+
+Considering the new way to associate genes to topics, I am going to perform GSEA and ORA considering z-scores and logFCs. 
+
+### GSEA considering z-scores
+
+```{r}
+zscores.matrix %>% apply(2, summary)
+```
+
+```{r}
+ranks.topics <- lapply(
+  X = 1:ncol(zscores.matrix), FUN = \(topic) {
+    zscores.matrix[, topic] %>% sort(decreasing = T)
+  }
+) %>% setNames(colnames(zscores.matrix))
+ranks.topics <- ranks.topics[levels.order.topics]
+```
+
+```{r}
+ranks.topics %>% sapply(\(x) x %>% head(30) %>% names()) %>% as.data.frame() %>% 
+  dplyr::select(levels.order.topics)
+```
+
+#### KEGG
+
+```{r}
+genes <- suppressMessages(
+  AnnotationDbi::mapIds(
+    org.Mm.eg.db, 
+    keys = genesMetadata$SYMBOL, 
+    column = "REFSEQ",
+    keytype = "SYMBOL", 
+    multiVals = 'first'
+  )
+)
+genesAnnoDbi <- stack(genes)
+colnames(genesAnnoDbi) <- c("UNIPROT", "SYMBOL")
+```
+
+```{r}
+tab <- getGeneKEGGLinks(species = "mmu")
+tab$Symbol <- mapIds(
+  org.Mm.eg.db, tab$GeneID,
+  column = "SYMBOL", keytype="ENTREZID"
+) 
+namesPathways <- getKEGGPathwayNames(species="mmu")
+rownames(namesPathways) <- namesPathways$PathwayID
+listKegg <- split(tab, f = tab$PathwayID)
+names(listKegg) <- namesPathways[
+  gsub(pattern = "path:", replacement = "", x = names(listKegg)), "Description"
+] %>% 
+  gsub(
+    pattern = " - Mus musculus (house mouse)", replacement = "", x = ., fixed = T
+  )
+listKeggmod <- lapply(listKegg, function(x) x[["Symbol"]])
+```
+
+```{r}
+library(KEGGREST)
+```
+
+```{r}
+pathways.info <- sapply(namesPathways$PathwayID, keggGet)
+# names(pathways.info) <- namesPathways$PathwayID
+# pathways.info <- keggGet(namesPathways$PathwayID)
+# pathways.info[["mmu03020"]]
+```
+
+
+```{r}
+length(pathways.info)
+```
+
+
+```{r}
+sum(sapply(pathways.info, \(x) "CLASS" %in% names(x)))
+which(!sapply(pathways.info, \(x) "CLASS" %in% names(x)))
+```
+
+
+```{r}
+pathways.class <- c(
+  rep("Metabolism; Global metabolic pathways", 9),
+  sapply(pathways.info[-c(1:9)], \(x) x[["CLASS"]])
+)
+
+pathways.class.df <- data.frame(
+  Class = pathways.class %>% str_split_i("; ", 1),
+  Subclass = pathways.class %>% str_split_i("; ", 2),
+  Pathway.name = sapply(pathways.info, \(x) x$NAME) %>% 
+    str_remove_all(pattern = fixed(" - Mus musculus (house mouse)")),
+  Pathway.ID = sapply(pathways.info, \(x) x$ENTRY)
+)
+```
+
+```{r}
+pathway.info.df.def <- pathways.class.df %>% filter(
+  Class != "Human Diseases", 
+  Subclass != "Information processing in viruses",
+  !Pathway.name %in% c("Hormone signaling", "Neuroactive ligand-receptor interaction"),
+  Class != "Organismal Systems"
+) %>% rbind(pathways.class.df %>% filter(Subclass == "Immune system"))
+```
+
+```{r}
+term2geneKegg <- tab %>% mutate(
+  pathway_name = namesPathways[
+    gsub(pattern = "path:", replacement = "", x = tab$PathwayID), "Description"
+  ] %>% 
+   gsub(
+     pattern = " - Mus musculus (house mouse)", 
+     replacement = "", x = ., fixed = T
+   )
+) %>% select(pathway_name, Symbol)
+```
+
+```{r, fig.width=12, fig.height=6}
+pathways <- listKeggmod
+listGSEA.KEGG <- lapply(
+  names(ranks.topics), \(x) {
+    fgseaRes <- fgsea(
+      pathways, 
+      stats = ranks.topics[[x]], 
+      minSize  = 15,
+      maxSize  = 500
+    )
+    topUp <- fgseaRes[NES > 0][head(order(padj), n = 10), pathway]
+    topDown <- fgseaRes[NES < 0][head(order(padj), n = 10), pathway]
+    topAll <- c(topUp, rev(topDown))
+    grid.newpage()
+    grDevices::dev.interactive()
+    print(
+      plotGseaTable(
+        pathways[topAll], ranks.topics[[x]], fgseaRes, gseaParam = 0.5
+      )
+    )
+    return(fgseaRes)
+  }  
+) %>% setNames(names(ranks.topics))
+```
+
+```{r}
+pathways.sig <- listGSEA.KEGG %>% map(
+  \(x) {
+    x %>% filter(padj <= 0.05) %>% pull(pathway)
+  }
+) %>% unlist() %>% unique()
+
+df.KEGG.GSEA <- names(listGSEA.KEGG) %>% lapply(
+  \(x) {
+    listGSEA.KEGG[[x]] %>% filter(pathway %in% pathways.sig) %>% 
+      select(pathway, NES, padj) %>% mutate(topic = x)
+  }
+) %>% do.call(rbind, .)
+```
+
+
+```{r}
+mm.heatmap.NES <- df.KEGG.GSEA %>% 
+  reshape2::acast(pathway ~ topic, value.var = "NES") 
+mm.heatmap.NES[is.na(mm.heatmap.NES)] <- 0
+
+mm.heatmap.padj <- df.KEGG.GSEA %>% 
+  reshape2::acast(pathway ~ topic, value.var = "padj") 
+mm.heatmap.padj[is.na(mm.heatmap.padj)] <- 1
+```
+
+
+```{r, fig.height=40, fig.width=8}
+Heatmap(
+  mm.heatmap.NES,
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = TRUE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(200, "mm"),
+  heatmap_height = unit(800, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          mm.heatmap.padj[i, j] > 0.05 ~ "",
+          mm.heatmap.padj[i, j] <= 0.001 ~ "****",
+          mm.heatmap.padj[i, j] <= 0.005 ~ "***",
+          mm.heatmap.padj[i, j] <= 0.01 ~ "**",
+          mm.heatmap.padj[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+
+##### Dividing pathways according to class
+
+
+
+```{r}
+make.heatmap <- function(NES, pvals, title) {
+  Heatmap(
+    NES,
+    column_title = title,
+    row_names_gp = gpar(fontsize = 8),
+    column_dend_reorder = FALSE,
+    column_names_gp = gpar(fontsize = 8), 
+    name = "NES",
+    column_title_gp = gpar(fontface = "bold"), 
+    cluster_columns = TRUE, 
+    cluster_rows = TRUE,
+    show_row_dend = TRUE, 
+    show_column_dend = FALSE,
+    # top_annotation = ha,
+    # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+    heatmap_legend_param = list(
+      legend_height = unit(2, "cm"),
+      legend_width = unit(1, "mm"), border = "black"
+    ),
+    border_gp = gpar(col = "black"),
+    row_title = NULL,
+    heatmap_width = unit(200, "mm"),
+    heatmap_height = unit(120, "mm"),
+    cell_fun = function(j, i, x, y, width, height, fill) {
+      grid.text(
+        sprintf(
+          "%s", case_when(
+            pvals[i, j] > 0.05 ~ "",
+            pvals[i, j] <= 0.001 ~ "****",
+            pvals[i, j] <= 0.005 ~ "***",
+            pvals[i, j] <= 0.01 ~ "**",
+            pvals[i, j] <= 0.05 ~ "*"
+          )
+        ), 
+        x, y, gp = gpar(fontsize = 8)
+      )
+    }
+  )
+}
+```
+
+
+```{r}
+table(pathway.info.df.def$Class)
+```
+
+
+
+```{r}
+!pathway.info.df.def$Pathway.name %in% rownames(mm.heatmap.NES)
+```
+
+
+```{r}
+pathway.info.df.def <- pathway.info.df.def %>% mutate(
+  Class.mod = case_when(
+    Class == "Organismal Systems" ~ "Immune system",
+    TRUE ~ Class
+  )
+)
+```
+
+
+```{r, fig.height=10, fig.width=12}
+for (i in unique(pathway.info.df.def$Class.mod)) {
+  pathways <- pathway.info.df.def %>% filter(Class.mod == i) %>% pull(Pathway.name)
+  message(i)
+  pathways <- pathways[pathways %in% rownames(mm.heatmap.NES)]
+  
+  print(make.heatmap(mm.heatmap.NES[pathways, ], mm.heatmap.padj[pathways, ], i))
+}
+```
+
+
+
+
+
+
+#### MSigDB HALLMARK
+
+The code with eval = FALSE is the old version. 
+
+```{r, eval = FALSE}
+msigDB <- msigdbr(species = "Mus musculus", category = "H") %>% 
+  dplyr::select(gs_name, ensembl_gene)
+head(msigDB)
+```
+
+```{r, eval = FALSE}
+pathways.DF.list <- lapply(
+    list("H", "C2", "C7"), 
+    \(x) {
+      if (x == "C7") {
+        return(
+          msigdbr(
+            species = "Mus musculus", category = x, subcategory = "IMMUNESIGDB"
+          ) %>% dplyr::select(gs_name, gene_symbol) %>% unique()
+        ) 
+      } else if (x == "C2") {
+        return(
+          msigdbr(
+            species = "Mus musculus", category = x, subcategory = "CP"
+          ) %>% dplyr::select(gs_name, gene_symbol) %>% unique() 
+        ) 
+      } else {
+        return(
+          msigdbr(
+            species = "Mus musculus", category = x
+          ) %>% dplyr::select(gs_name, gene_symbol) %>% unique() 
+        ) 
+      }
+    }
+) %>% setNames(c("H", "C2", "C7"))
+```
+
+```{r, eval = FALSE}
+msigdb.gsea <- map(
+  pathways.DF.list, \(x) {
+    list.split <- x %>% group_split(gs_name)
+    list.res <- list.split %>% 
+      map(\(gs) gs %>% pull(gene_symbol)) %>% 
+      setNames(map(list.split, \(gs) gs %>% pull(gs_name) %>% unique()))
+  } 
+)
+names(msigdb.gsea[[1]])
+```
+
+```{r}
+msigdb.mm <- getMsigdb(org = 'mm', id = 'SYM')
+listCollections(msigdb.mm)
+listSubCollections(msigdb.mm)
+# msigdb.mm.C2.CP <- subsetCollection(msigdb.mm, 'c2', c('CP:BIOCARTA', 'CP:REACTOME'))
+```
+
+
+```{r}
+msigdb.mm.H <- subsetCollection(msigdb.mm, 'h')
+msigdb.mm.H.list <- geneIds(msigdb.mm.H)
+msigdb.mm.H.df <- stack(msigdb.mm.H.list)
+```
+
+
+```{r, fig.width=12, fig.height=6}
+pathways <- msigdb.mm.H.list
+listGSEA.MSigDB.H <- lapply(
+  names(ranks.topics), \(x) {
+    fgseaRes <- fgsea(
+      pathways, 
+      stats = ranks.topics[[x]], 
+      minSize  = 15,
+      maxSize  = 500
+    )
+    topUp <- fgseaRes[NES > 0][head(order(padj), n = 10), pathway]
+    topDown <- fgseaRes[NES < 0][head(order(padj), n = 10), pathway]
+    topAll <- c(topUp, rev(topDown))
+    grid.newpage()
+    grDevices::dev.interactive()
+    print(
+      plotGseaTable(
+        pathways[topAll], ranks.topics[[x]], fgseaRes, gseaParam = 0.5
+      )
+    )
+    return(fgseaRes)
+  }  
+) %>% setNames(names(ranks.topics))
+```
+
+```{r}
+pathways.sig <- listGSEA.MSigDB.H %>% map(
+  \(x) {
+    x %>% filter(padj <= 0.05) %>% pull(pathway)
+  }
+) %>% unlist() %>% unique()
+
+df.HSig.GSEA <- names(listGSEA.MSigDB.H) %>% lapply(
+  \(x) {
+    listGSEA.MSigDB.H[[x]] %>% filter(pathway %in% pathways.sig) %>% 
+      select(pathway, NES, padj) %>% mutate(topic = x)
+  }
+) %>% do.call(rbind, .)
+```
+
+
+```{r}
+mm.heatmap.NES <- df.HSig.GSEA %>% 
+  reshape2::acast(pathway ~ topic, value.var = "NES") 
+mm.heatmap.NES[is.na(mm.heatmap.NES)] <- 0
+
+mm.heatmap.padj <- df.HSig.GSEA %>% 
+  reshape2::acast(pathway ~ topic, value.var = "padj") 
+mm.heatmap.padj[is.na(mm.heatmap.padj)] <- 1
+mm.heatmap.NES <- mm.heatmap.NES[, levels.order.topics]
+mm.heatmap.padj <- mm.heatmap.padj[, levels.order.topics]
+```
+
+```{r}
+list.pathways.ordered <- colnames(mm.heatmap.NES) %>% sapply(
+  \(x) {
+    # message(x)
+    sig <- (mm.heatmap.padj[, x] <= 0.05) & (mm.heatmap.NES[, x] > 0)
+    sig.nes <- mm.heatmap.NES[sig, , drop = FALSE]
+    order.rows <- order(sig.nes[, x], decreasing = T)
+    
+    sig.padj.o <- -log10(mm.heatmap.padj[sig, , drop = FALSE])[order.rows, , drop = FALSE]
+    sig.nes.o <- sig.nes[order.rows, , drop = FALSE]
+    sig.crit <- sig.nes.o * sig.padj.o
+    seq(nrow(sig.crit)) %>% sapply(
+      \(row) {
+        criteria <- names(which.max(sig.crit[row, ])) == x
+        if (criteria) {
+          return(rownames(sig.nes.o)[row])
+        } else {
+          return(NA)
+        }
+      }
+    ) %>% na.omit() %>% as.character()
+  }
+)
+```
+
+```{r}
+unlist(list.pathways.ordered) %>% length()
+```
+
+
+```{r, eval = FALSE}
+df.HSig.GSEA %>% mutate(topic = factor(topic, levels = order.factors)) %>% 
+  group_by(topic) %>% filter(padj <= 0.05, NES > 0) %>% 
+```
+
+
+```{r}
+mm.heatmap.NES <- mm.heatmap.NES[unlist(list.pathways.ordered), ] 
+mm.heatmap.padj <- mm.heatmap.padj[unlist(list.pathways.ordered), ]
+```
+
+
+```{r, fig.height=13, fig.width=8}
+Heatmap(
+  mm.heatmap.NES,
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = FALSE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(160, "mm"),
+  heatmap_height = unit(180, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          mm.heatmap.padj[i, j] > 0.05 ~ "",
+          mm.heatmap.padj[i, j] <= 0.001 ~ "****",
+          mm.heatmap.padj[i, j] <= 0.005 ~ "***",
+          mm.heatmap.padj[i, j] <= 0.01 ~ "**",
+          mm.heatmap.padj[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+
+##### Filtering pathways
+
+```{r}
+regex.grep <- c(
+  "FATTY_ACID", "MYC", "TNFA", "UNFOLDED_PROTEIN", 
+  "INFLAMMATORY_RESPONSE", "IL16_JAK", "MTROC1",
+  "OXIDATIVE_PHOSPHORYLATION", "TGF_BETA",
+  "HYPOXIA", "PI3K_AKT_MTOR", "COMPLEMENT",
+  "IL2_STAT5", "CHOLESTEROL", "INTERFERON", "GLYCOLYSIS"
+) %>% paste(collapse = "|")
+```
+
+
+```{r}
+mm.heatmap.NES <- mm.heatmap.NES[unlist(list.pathways.ordered), ] 
+mm.heatmap.padj <- mm.heatmap.padj[unlist(list.pathways.ordered), ]
+```
+
+```{r}
+def.pathways <- grep(
+  regex.grep,
+  rownames(mm.heatmap.NES), value = T
+)
+mm.heatmap.NES <- mm.heatmap.NES[def.pathways, ] 
+mm.heatmap.padj <- mm.heatmap.padj[def.pathways, ]
+
+rownames(mm.heatmap.NES) <- rownames(mm.heatmap.NES) %>% str_remove("HALLMARK_")
+```
+
+
+```{r, fig.height=8, fig.width=10}
+Heatmap(
+  mm.heatmap.NES,
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = FALSE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(130, "mm"),
+  heatmap_height = unit(100, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          mm.heatmap.padj[i, j] > 0.05 ~ "",
+          mm.heatmap.padj[i, j] <= 0.001 ~ "****",
+          mm.heatmap.padj[i, j] <= 0.005 ~ "***",
+          mm.heatmap.padj[i, j] <= 0.01 ~ "**",
+          mm.heatmap.padj[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+
+```{r}
+mm.heatmap.NES <- t(mm.heatmap.NES)
+mm.heatmap.padj <- t(mm.heatmap.padj)
+```
+
+```{r}
+heatmap_colors <- brewer.pal(3, "OrRd")
+# num_colors <- 100  # Set the number of colors you need
+# heatmap_colors <- colorRampPalette(brewer.pal(9, "OrRd"))(num_colors)
+
+```
+
+```{r}
+colnames(mm.heatmap.NES) <- colnames(mm.heatmap.NES) %>% str_replace_all("_", " ") 
+
+colnames(mm.heatmap.NES) <- pathways <- c(
+  "Fatty Acid Metabolism", "MYC Targets V1", "TNFα Signaling via NF-κB", 
+  "MYC Targets V2", "Inflammatory Response", "Oxidative Phosphorylation", 
+  "TGF-β Signaling", "Hypoxia", "PI3K-Akt-mTOR Signaling", 
+  "Unfolded Protein Response (UPR)", "Complement", "IL-2–STAT5 Signaling", 
+  "Cholesterol Homeostasis", "Interferon-α Response", "Interferon-γ Response", 
+  "Glycolysis"
+)
+
+```
+
+
+```{r, fig.height=12, fig.width=10}
+cn <- colnames(mm.heatmap.NES)
+pushViewport(viewport(gp = gpar(fontfamily = "Noto Sans")))
+Heatmap(
+  mm.heatmap.NES,
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = FALSE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(130, "mm"),
+  heatmap_height = unit(130, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    if (mm.heatmap.NES[i, j] > 0) {
+      if (mm.heatmap.NES[i, j] > 2.5) {
+        grid.text(
+          sprintf(
+            "%s", case_when(
+              mm.heatmap.padj[i, j] > 0.05 ~ "",
+              mm.heatmap.padj[i, j] <= 0.001 ~ "****",
+              mm.heatmap.padj[i, j] <= 0.005 ~ "***",
+              mm.heatmap.padj[i, j] <= 0.01 ~ "**",
+              mm.heatmap.padj[i, j] <= 0.05 ~ "*"
+            )
+          ), 
+          x, y, gp = gpar(fontsize = 8, col = "white")
+        )  
+      } else {
+        grid.text(
+          sprintf(
+            "%s", case_when(
+              mm.heatmap.padj[i, j] > 0.05 ~ "",
+              mm.heatmap.padj[i, j] <= 0.001 ~ "****",
+              mm.heatmap.padj[i, j] <= 0.005 ~ "***",
+              mm.heatmap.padj[i, j] <= 0.01 ~ "**",
+              mm.heatmap.padj[i, j] <= 0.05 ~ "*"
+            )
+          ), 
+          x, y, gp = gpar(fontsize = 8)
+        )  
+      }
+    } 
+    
+  },
+  col = circlize::colorRamp2(
+    c(
+      0,
+      mean(mm.heatmap.NES),
+      max(mm.heatmap.NES)
+      # quantile(mm.heatmap.NES, 0.99)
+    ),
+    c("#f7f3eb","#f5e9d3", "#5e3e03"),
+  ),
+  show_column_names = FALSE, 
+  bottom_annotation = HeatmapAnnotation(
+      text = anno_text(
+        cn, rot = 60, offset = unit(1, "npc"), just = "right", 
+        gp = gpar(fontsize = 8)
+      ),
+      annotation_height = max_text_width(cn)
+  ),
+  rect_gp = gpar(col = "white", lwd = 0.5)
+)
+```
+
+
+
+```{r, fig.height=12, fig.width=10}
+cn <- colnames(mm.heatmap.NES)
+pushViewport(viewport(gp = gpar(fontfamily = "Noto Sans")))
+Heatmap(
+  mm.heatmap.NES,
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = FALSE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(130, "mm"),
+  heatmap_height = unit(130, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    if (mm.heatmap.NES[i, j] > 0) {
+      if (mm.heatmap.NES[i, j] > 2.5) {
+        grid.text(
+          sprintf(
+            "%s", case_when(
+              mm.heatmap.padj[i, j] > 0.05 ~ "",
+              mm.heatmap.padj[i, j] <= 0.001 ~ "****",
+              mm.heatmap.padj[i, j] <= 0.005 ~ "***",
+              mm.heatmap.padj[i, j] <= 0.01 ~ "**",
+              mm.heatmap.padj[i, j] <= 0.05 ~ "*"
+            )
+          ), 
+          x, y, gp = gpar(fontsize = 8, col = "white")
+        )  
+      } else {
+        grid.text(
+          sprintf(
+            "%s", case_when(
+              mm.heatmap.padj[i, j] > 0.05 ~ "",
+              mm.heatmap.padj[i, j] <= 0.001 ~ "****",
+              mm.heatmap.padj[i, j] <= 0.005 ~ "***",
+              mm.heatmap.padj[i, j] <= 0.01 ~ "**",
+              mm.heatmap.padj[i, j] <= 0.05 ~ "*"
+            )
+          ), 
+          x, y, gp = gpar(fontsize = 8)
+        )  
+      }
+    } 
+    
+  },
+  col = circlize::colorRamp2(
+    c(
+      0,
+      mean(mm.heatmap.NES),
+      max(mm.heatmap.NES)
+      # quantile(mm.heatmap.NES, 0.99)
+    ),
+    c("#F7FCFD","#BFD3E6", "#4D004B")
+  ),
+  show_column_names = FALSE, 
+  bottom_annotation = HeatmapAnnotation(
+      text = anno_text(
+        cn, rot = 60, offset = unit(1, "npc"), just = "right", 
+        gp = gpar(fontsize = 8)
+      ),
+      annotation_height = max_text_width(cn)
+  ),
+  rect_gp = gpar(col = "white", lwd = 0.5)
+)
+```
+
+
+
+
+```{r}
+brewer.pal(9, "BuPu")
+"#F7FCFD" "#E0ECF4" "#BFD3E6" "#9EBCDA" "#8C96C6" "#8C6BB1" "#88419D" "#810F7C" "#4D004B"
+```
+
+
+
+
+##### Normal heatmap
+
+```{r}
+mm.heatmap.NES <- df.HSig.GSEA %>% 
+  reshape2::acast(pathway ~ topic, value.var = "NES") 
+mm.heatmap.NES[is.na(mm.heatmap.NES)] <- 0
+
+mm.heatmap.padj <- df.HSig.GSEA %>% 
+  reshape2::acast(pathway ~ topic, value.var = "padj") 
+mm.heatmap.padj[is.na(mm.heatmap.padj)] <- 1
+mm.heatmap.NES <- mm.heatmap.NES[, levels.order.topics]
+mm.heatmap.padj <- mm.heatmap.padj[, levels.order.topics]
+```
+
+```{r}
+rowSums(mm.heatmap.NES > 0)
+```
+
+
+
+```{r, fig.height=13, fig.width=8}
+Heatmap(
+  mm.heatmap.NES,
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(160, "mm"),
+  heatmap_height = unit(180, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          mm.heatmap.padj[i, j] > 0.05 ~ "",
+          mm.heatmap.padj[i, j] <= 0.001 ~ "****",
+          mm.heatmap.padj[i, j] <= 0.005 ~ "***",
+          mm.heatmap.padj[i, j] <= 0.01 ~ "**",
+          mm.heatmap.padj[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+
+
+```{r, fig.height=13, fig.width=8}
+Heatmap(
+  mm.heatmap.NES,
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_names_gp = gpar(fontsize = 8),
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"),
+  
+  # Turn off clustering for both rows and columns
+  cluster_columns = FALSE,
+  cluster_rows = FALSE,
+  
+  # Remove row dendrogram since we're not clustering
+  show_row_dend = FALSE,
+  show_column_dend = FALSE,
+  
+  # Add row ordering - this is the key part
+  row_order = order(mm.heatmap.NES[,1], decreasing = TRUE),
+  
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), 
+    border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(160, "mm"),
+  heatmap_height = unit(180, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          mm.heatmap.padj[i, j] > 0.05 ~ "",
+          mm.heatmap.padj[i, j] <= 0.001 ~ "****",
+          mm.heatmap.padj[i, j] <= 0.005 ~ "***",
+          mm.heatmap.padj[i, j] <= 0.01 ~ "**",
+          mm.heatmap.padj[i, j] <= 0.05 ~ "*"
+        )
+      ),
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+
+```
+
+
+
+```{r, fig.height=13, fig.width=8}
+# Create a custom sorting function that orders rows hierarchically by all columns
+hierarchical_sort <- function(mat) {
+  # Convert matrix to data frame for easier manipulation
+  df <- as.data.frame(mat)
+  
+  # Create an order that sorts by all columns, from most important to least
+  # This creates a sort: first by column 1 (decreasing), then by column 2 (decreasing), etc.
+  col_indices <- 1:ncol(df)
+  ordered_rows <- do.call(order, c(lapply(col_indices, function(i) -df[,i]), decreasing=FALSE))
+  
+  return(ordered_rows)
+}
+
+Heatmap(
+  mm.heatmap.NES,
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_names_gp = gpar(fontsize = 8),
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"),
+  
+  # Turn off clustering for both rows and columns
+  cluster_columns = FALSE,
+  cluster_rows = FALSE,
+  
+  # Remove row dendrogram since we're not clustering
+  show_row_dend = FALSE,
+  show_column_dend = FALSE,
+  
+  # Use our hierarchical sorting function
+  row_order = hierarchical_sort(mm.heatmap.NES),
+  
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), 
+    border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(160, "mm"),
+  heatmap_height = unit(180, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          mm.heatmap.padj[i, j] > 0.05 ~ "",
+          mm.heatmap.padj[i, j] <= 0.001 ~ "****",
+          mm.heatmap.padj[i, j] <= 0.005 ~ "***",
+          mm.heatmap.padj[i, j] <= 0.01 ~ "**",
+          mm.heatmap.padj[i, j] <= 0.05 ~ "*"
+        )
+      ),
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+
+```
+
+
+<!-- ##### MSigDB C2 -->
+
+<!-- ```{r, fig.width=12, fig.height=6} -->
+<!-- pathways <- msigdb.gsea[[2]] -->
+<!-- listGSEA.MSigDB.C2 <- lapply( -->
+<!--   names(ranks.topics), \(x) { -->
+<!--     fgseaRes <- fgsea( -->
+<!--       pathways,  -->
+<!--       stats = ranks.topics[[x]],  -->
+<!--       minSize  = 15, -->
+<!--       maxSize  = 500 -->
+<!--     ) -->
+<!--     topUp <- fgseaRes[NES > 0][head(order(padj), n = 10), pathway] -->
+<!--     topDown <- fgseaRes[NES < 0][head(order(padj), n = 10), pathway] -->
+<!--     topAll <- c(topUp, rev(topDown)) -->
+<!--     grid.newpage() -->
+<!--     grDevices::dev.interactive() -->
+<!--     print( -->
+<!--       plotGseaTable( -->
+<!--         pathways[topAll], ranks.topics[[x]], fgseaRes, gseaParam = 0.5 -->
+<!--       ) -->
+<!--     ) -->
+<!--     return(fgseaRes) -->
+<!--   }   -->
+<!-- ) %>% setNames(names(ranks.topics)) -->
+<!-- ``` -->
+
+
+<!-- ```{r} -->
+<!-- pathways.sig <- listGSEA.MSigDB.C2 %>% map( -->
+<!--   \(x) { -->
+<!--     x %>% filter(padj <= 0.05) %>% pull(pathway) -->
+<!--   } -->
+<!-- ) %>% unlist() %>% unique() -->
+
+<!-- df.C2Sig.GSEA <- names(listGSEA.MSigDB.C2) %>% lapply( -->
+<!--   \(x) { -->
+<!--     listGSEA.MSigDB.C2[[x]] %>% filter(pathway %in% pathways.sig) %>%  -->
+<!--       select(pathway, NES, padj) %>% mutate(topic = x) -->
+<!--   } -->
+<!-- ) %>% do.call(rbind, .) -->
+<!-- ``` -->
+
+
+<!-- ```{r} -->
+<!-- mm.heatmap.NES <- df.C2Sig.GSEA %>%  -->
+<!--   reshape2::acast(pathway ~ topic, value.var = "NES")  -->
+<!-- mm.heatmap.NES[is.na(mm.heatmap.NES)] <- 0 -->
+
+<!-- mm.heatmap.padj <- df.C2Sig.GSEA %>%  -->
+<!--   reshape2::acast(pathway ~ topic, value.var = "padj")  -->
+<!-- mm.heatmap.padj[is.na(mm.heatmap.padj)] <- 1 -->
+<!-- ``` -->
+
+
+<!-- ```{r, fig.height=6, fig.width=8} -->
+<!-- Heatmap( -->
+<!--   mm.heatmap.NES, -->
+<!--   column_title = "GSEA", -->
+<!--   row_names_gp = gpar(fontsize = 8), -->
+<!--   column_dend_reorder = FALSE, -->
+<!--   column_names_gp = gpar(fontsize = 8),  -->
+<!--   name = "NES", -->
+<!--   column_title_gp = gpar(fontface = "bold"),  -->
+<!--   cluster_columns = TRUE,  -->
+<!--   cluster_rows = TRUE, -->
+<!--   show_row_dend = TRUE,  -->
+<!--   show_column_dend = FALSE, -->
+<!--   # top_annotation = ha, -->
+<!--   # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"), -->
+<!--   heatmap_legend_param = list( -->
+<!--     legend_height = unit(2, "cm"), -->
+<!--     legend_width = unit(1, "mm"), border = "black" -->
+<!--   ), -->
+<!--   border_gp = gpar(col = "black"), -->
+<!--   row_title = NULL, -->
+<!--   heatmap_width = unit(130, "mm"), -->
+<!--   heatmap_height = unit(100, "mm"), -->
+<!--   cell_fun = function(j, i, x, y, width, height, fill) { -->
+<!--     grid.text( -->
+<!--       sprintf( -->
+<!--         "%s", case_when( -->
+<!--           mm.heatmap.padj[i, j] > 0.05 ~ "", -->
+<!--           mm.heatmap.padj[i, j] <= 0.001 ~ "****", -->
+<!--           mm.heatmap.padj[i, j] <= 0.005 ~ "***", -->
+<!--           mm.heatmap.padj[i, j] <= 0.01 ~ "**", -->
+<!--           mm.heatmap.padj[i, j] <= 0.05 ~ "*" -->
+<!--         ) -->
+<!--       ),  -->
+<!--       x, y, gp = gpar(fontsize = 8) -->
+<!--     ) -->
+<!--   } -->
+<!-- ) -->
+<!-- ``` -->
+
+<!-- ##### MSigDB C7 -->
+
+<!-- ```{r, fig.width=12, fig.height=6} -->
+<!-- pathways <- msigdb.gsea[[3]] -->
+<!-- listGSEA.MSigDB.C7 <- lapply( -->
+<!--   names(ranks.topics), \(x) { -->
+<!--     fgseaRes <- fgsea( -->
+<!--       pathways,  -->
+<!--       stats = ranks.topics[[x]],  -->
+<!--       minSize  = 15, -->
+<!--       maxSize  = 500 -->
+<!--     ) -->
+<!--     topUp <- fgseaRes[NES > 0][head(order(padj), n = 10), pathway] -->
+<!--     topDown <- fgseaRes[NES < 0][head(order(padj), n = 10), pathway] -->
+<!--     topAll <- c(topUp, rev(topDown)) -->
+<!--     grid.newpage() -->
+<!--     grDevices::dev.interactive() -->
+<!--     print( -->
+<!--       plotGseaTable( -->
+<!--         pathways[topAll], ranks.topics[[x]], fgseaRes, gseaParam = 0.5 -->
+<!--       ) -->
+<!--     ) -->
+<!--     return(fgseaRes) -->
+<!--   }   -->
+<!-- ) %>% setNames(names(ranks.topics)) -->
+<!-- ``` -->
+
+
+
+<!-- ```{r} -->
+<!-- pathways.sig <- listGSEA.MSigDB.C7 %>% map( -->
+<!--   \(x) { -->
+<!--     x %>% filter(padj <= 0.05) %>% pull(pathway) -->
+<!--   } -->
+<!-- ) %>% unlist() %>% unique() -->
+
+<!-- df.C7Sig.GSEA <- names(listGSEA.MSigDB.C7) %>% lapply( -->
+<!--   \(x) { -->
+<!--     listGSEA.MSigDB.C7[[x]] %>% filter(pathway %in% pathways.sig) %>%  -->
+<!--       select(pathway, NES, padj) %>% mutate(topic = x) -->
+<!--   } -->
+<!-- ) %>% do.call(rbind, .) -->
+<!-- ``` -->
+
+
+<!-- ```{r} -->
+<!-- mm.heatmap.NES <- df.C7Sig.GSEA %>%  -->
+<!--   reshape2::acast(pathway ~ topic, value.var = "NES")  -->
+<!-- mm.heatmap.NES[is.na(mm.heatmap.NES)] <- 0 -->
+
+<!-- mm.heatmap.padj <- df.C7Sig.GSEA %>%  -->
+<!--   reshape2::acast(pathway ~ topic, value.var = "padj")  -->
+<!-- mm.heatmap.padj[is.na(mm.heatmap.padj)] <- 1 -->
+<!-- ``` -->
+
+
+
+
+<!-- ```{r, fig.height=56, fig.width=8, eval = FALSE} -->
+<!-- # Heatmap( -->
+<!-- #   mm.heatmap.NES, -->
+<!-- #   column_title = "GSEA", -->
+<!-- #   row_names_gp = gpar(fontsize = 8), -->
+<!-- #   column_dend_reorder = FALSE, -->
+<!-- #   column_names_gp = gpar(fontsize = 8),  -->
+<!-- #   name = "NES", -->
+<!-- #   column_title_gp = gpar(fontface = "bold"),  -->
+<!-- #   cluster_columns = TRUE,  -->
+<!-- #   cluster_rows = TRUE, -->
+<!-- #   show_row_dend = TRUE,  -->
+<!-- #   show_column_dend = FALSE, -->
+<!-- #   # top_annotation = ha, -->
+<!-- #   # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"), -->
+<!-- #   heatmap_legend_param = list( -->
+<!-- #     legend_height = unit(2, "cm"), -->
+<!-- #     legend_width = unit(1, "mm"), border = "black" -->
+<!-- #   ), -->
+<!-- #   border_gp = gpar(col = "black"), -->
+<!-- #   row_title = NULL, -->
+<!-- #   heatmap_width = unit(130, "mm"), -->
+<!-- #   heatmap_height = unit(1300, "mm"), -->
+<!-- #   cell_fun = function(j, i, x, y, width, height, fill) { -->
+<!-- #     grid.text( -->
+<!-- #       sprintf( -->
+<!-- #         "%s", case_when( -->
+<!-- #           mm.heatmap.padj[i, j] > 0.05 ~ "", -->
+<!-- #           mm.heatmap.padj[i, j] <= 0.001 ~ "****", -->
+<!-- #           mm.heatmap.padj[i, j] <= 0.005 ~ "***", -->
+<!-- #           mm.heatmap.padj[i, j] <= 0.01 ~ "**", -->
+<!-- #           mm.heatmap.padj[i, j] <= 0.05 ~ "*" -->
+<!-- #         ) -->
+<!-- #       ),  -->
+<!-- #       x, y, gp = gpar(fontsize = 8) -->
+<!-- #     ) -->
+<!-- #   } -->
+<!-- # ) -->
+<!-- ``` -->
+
+
+```{r, eval = FALSE}
+ranks.topics %>% sapply(\(x) x %>% head(50) %>% names())
+```
+
+
+#### MSigDB collections
+
+```{r}
+# msigdb.mm <- getMsigdb(org = 'mm', id = 'SYM')
+listCollections(msigdb.mm)
+listSubCollections(msigdb.mm)
+```
+
+```{r}
+list.msigdn.genesets <- map2(
+  .x = c('CP:REACTOME', 'CP:BIOCARTA', 'CP:WIKIPATHWAYS', "c2"),
+  .y = c(rep("sub", 3), "coll"),
+  \(reac, type) {
+    if (type == "sub") {
+      msigdb.mm.int.sets <- subsetCollection(
+        gsc = msigdb.mm, 
+        subcollection = reac
+      )  
+    } else {
+      msigdb.mm.int.sets <- subsetCollection(
+        gsc = msigdb.mm, 
+        collection = reac
+      )  
+    }
+    msigdb.mm.int.sets.list <- geneIds(msigdb.mm.int.sets)
+    vec.length <- sapply(msigdb.mm.int.sets.list, length)
+    keep <- vec.length > 5 & vec.length < 500
+    msigdb.mm.int.sets.list.filt <- msigdb.mm.int.sets.list[keep]
+    msigdb.mm.int.sets.df <- stack(msigdb.mm.int.sets.list.filt)[, c(2, 1)]
+    
+    return(list(msigdb.mm.int.sets.list.filt, msigdb.mm.int.sets.df))
+  }
+) %>% setNames(c('CP:REACTOME', 'CP:BIOCARTA', 'CP:WIKIPATHWAYS', "c2"))
+```
+
+
+##### C2
+
+```{r, fig.width=12, fig.height=6}
+pathways <- list.msigdn.genesets[["c2"]][[1]]
+listGSEA.reactome <- lapply(
+  names(ranks.topics), \(x) {
+    fgseaRes <- fgsea(
+      pathways, 
+      stats = ranks.topics[[x]], 
+      eps = 0, 
+      minSize  = 5,
+      maxSize  = 500
+    )
+    topUp <- fgseaRes[NES > 0][head(order(padj), n = 10), pathway]
+    topDown <- fgseaRes[NES < 0][head(order(padj), n = 10), pathway]
+    topAll <- c(topUp, rev(topDown))
+    grid.newpage()
+    grDevices::dev.interactive()
+    print(
+      plotGseaTable(
+        pathways[topAll], ranks.topics[[x]], fgseaRes, gseaParam = 0.5
+      )
+    )
+    return(fgseaRes)
+    # p
+    # grid.draw(p)
+  }  
+) %>% setNames(names(ranks.topics))
+```
+
+
+```{r}
+pathways.sig <- listGSEA.reactome %>% map(
+  \(x) {
+    x %>% filter(padj <= 0.05, NES >= 2) %>% pull(pathway)
+  }
+) %>% unlist() %>% unique()
+
+df.HSig.GSEA <- names(listGSEA.reactome) %>% lapply(
+  \(x) {
+    listGSEA.reactome[[x]] %>% filter(pathway %in% pathways.sig) %>% 
+      select(pathway, NES, padj) %>% mutate(topic = x)
+  }
+) %>% do.call(rbind, .)
+```
+
+
+```{r}
+mm.heatmap.NES <- df.HSig.GSEA %>% 
+  reshape2::acast(pathway ~ topic, value.var = "NES") 
+mm.heatmap.NES[is.na(mm.heatmap.NES)] <- 0
+
+mm.heatmap.padj <- df.HSig.GSEA %>% 
+  reshape2::acast(pathway ~ topic, value.var = "padj") 
+mm.heatmap.padj[is.na(mm.heatmap.padj)] <- 1
+mm.heatmap.NES <- mm.heatmap.NES[, levels.order.topics]
+mm.heatmap.padj <- mm.heatmap.padj[, levels.order.topics]
+```
+
+
+```{r, fig.height=73, fig.width=8}
+Heatmap(
+  mm.heatmap.NES,
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(160, "mm"),
+  heatmap_height = unit(1580, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          mm.heatmap.padj[i, j] > 0.05 ~ "",
+          mm.heatmap.padj[i, j] <= 0.001 ~ "****",
+          mm.heatmap.padj[i, j] <= 0.005 ~ "***",
+          mm.heatmap.padj[i, j] <= 0.01 ~ "**",
+          mm.heatmap.padj[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+
+##### REACTOME
+
+
+```{r, fig.width=12, fig.height=6}
+pathways <- list.msigdn.genesets[["CP:REACTOME"]][[1]]
+listGSEA.reactome <- lapply(
+  names(ranks.topics), \(x) {
+    fgseaRes <- fgsea(
+      pathways, 
+      stats = ranks.topics[[x]], 
+      eps = 0, 
+      minSize  = 5,
+      maxSize  = 500
+    )
+    topUp <- fgseaRes[NES > 0][head(order(padj), n = 10), pathway]
+    topDown <- fgseaRes[NES < 0][head(order(padj), n = 10), pathway]
+    topAll <- c(topUp, rev(topDown))
+    grid.newpage()
+    grDevices::dev.interactive()
+    print(
+      plotGseaTable(
+        pathways[topAll], ranks.topics[[x]], fgseaRes, gseaParam = 0.5
+      )
+    )
+    return(fgseaRes)
+    # p
+    # grid.draw(p)
+  }  
+) %>% setNames(names(ranks.topics))
+```
+
+
+```{r}
+listGSEA.reactome[[1]] %>% filter(grepl("PRESENTATION", pathway))
+```
+
+
+```{r}
+listGSEA.reactome[[10]] %>% filter(padj <= 0.05) %>% arrange(desc(NES))
+```
+
+
+```{r}
+pathways.sig <- listGSEA.reactome %>% map(
+  \(x) {
+    x %>% filter(padj <= 0.05) %>% pull(pathway)
+  }
+) %>% unlist() %>% unique()
+length(pathways.sig)
+df.reactome.GSEA <- names(listGSEA.reactome) %>% lapply(
+  \(x) {
+    listGSEA.reactome[[x]] %>% filter(pathway %in% pathways.sig) %>% 
+      select(pathway, NES, padj) %>% mutate(topic = x)
+  }
+) %>% do.call(rbind, .)
+```
+
+
+```{r}
+mm.heatmap.NES <- df.reactome.GSEA %>% 
+  reshape2::acast(pathway ~ topic, value.var = "NES") 
+mm.heatmap.NES[is.na(mm.heatmap.NES)] <- 0
+mm.heatmap.NES <- mm.heatmap.NES[, levels.order.topics]
+
+mm.heatmap.padj <- df.reactome.GSEA %>% 
+  reshape2::acast(pathway ~ topic, value.var = "padj") 
+mm.heatmap.padj[is.na(mm.heatmap.padj)] <- 1
+mm.heatmap.padj <- mm.heatmap.padj[, levels.order.topics]
+```
+
+
+```{r}
+list.pathways.ordered <- colnames(mm.heatmap.NES) %>% sapply(
+  \(x) {
+    # message(x)
+    sig <- (mm.heatmap.padj[, x] <= 0.05) & (mm.heatmap.NES[, x] > 0)
+    sig.nes <- mm.heatmap.NES[sig, , drop = FALSE]
+    order.rows <- order(sig.nes[, x], decreasing = T)
+    
+    sig.padj.o <- -log10(mm.heatmap.padj[sig, , drop = FALSE])[order.rows, , drop = FALSE]
+    sig.nes.o <- sig.nes[order.rows, , drop = FALSE]
+    sig.crit <- sig.nes.o * sig.padj.o
+    seq(nrow(sig.crit)) %>% sapply(
+      \(row) {
+        criteria <- names(which.max(sig.crit[row, ])) == x
+        if (criteria) {
+          return(rownames(sig.nes.o)[row])
+        } else {
+          return(NA)
+        }
+      }
+    ) %>% na.omit() %>% as.character()
+  }
+)
+```
+
+```{r}
+# unlist(list.pathways.ordered)
+```
+
+```{r}
+mm.heatmap.NES <- mm.heatmap.NES[unlist(list.pathways.ordered), ]
+mm.heatmap.padj <- mm.heatmap.padj[unlist(list.pathways.ordered), ]
+```
+
+
+```{r, fig.height=45, fig.width=8}
+Heatmap(
+  mm.heatmap.NES,
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = FALSE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(130, "mm"),
+  heatmap_height = unit(1050, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          mm.heatmap.padj[i, j] > 0.05 ~ "",
+          mm.heatmap.padj[i, j] <= 0.001 ~ "****",
+          mm.heatmap.padj[i, j] <= 0.005 ~ "***",
+          mm.heatmap.padj[i, j] <= 0.01 ~ "**",
+          mm.heatmap.padj[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+
+###### Filtering
+
+```{r}
+regex.grep <- c(
+  "FATTY", "TCA_CYCLE", "METABOLISM_OF_AMINO_ACIDS",
+  "INTERLEUKIN", "CHOLESTEROL", "UPR", "WNT", "MAPK", "TNF", "NFK", 
+  "NOTCH", "MAPK_FAMILY", "ARACHIDONIC", "TOLL_LIKE", "STING", "INTERFERON", 
+  "NUCLEOTIDE", "PRESENTATION", "OXIDA"
+) %>% paste(collapse = "|")
+```
+
+
+```{r, eval = FALSE}
+mm.heatmap.NES <- mm.heatmap.NES[unlist(list.pathways.ordered), ] 
+mm.heatmap.padj <- mm.heatmap.padj[unlist(list.pathways.ordered), ]
+```
+
+```{r}
+def.pathways <- grep(
+  regex.grep,
+  rownames(mm.heatmap.NES), value = T
+)
+mm.heatmap.NES <- mm.heatmap.NES[def.pathways, ] 
+mm.heatmap.padj <- mm.heatmap.padj[def.pathways, ]
+
+rownames(mm.heatmap.NES) <- rownames(mm.heatmap.NES) #%>% str_remove("HALLMARK_")
+```
+
+
+```{r, fig.height=12, fig.width=10}
+Heatmap(
+  mm.heatmap.NES,
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = FALSE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(160, "mm"),
+  heatmap_height = unit(230, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          mm.heatmap.padj[i, j] > 0.05 ~ "",
+          mm.heatmap.padj[i, j] <= 0.001 ~ "****",
+          mm.heatmap.padj[i, j] <= 0.005 ~ "***",
+          mm.heatmap.padj[i, j] <= 0.01 ~ "**",
+          mm.heatmap.padj[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+
+
+###### Filtering 2
+
+```{r}
+regex.grep <- c(
+  "FATTY", "TCA_CYCLE", "METABOLISM_OF_AMINO_ACIDS",
+  "INTERLEUKIN", "CHOLESTEROL", "UPR", "WNT", "MAPK", "TNF", "NFK", 
+  "NOTCH", "MAPK_FAMILY", "ARACHIDONIC", "TOLL_LIKE", "STING", "INTERFERON", 
+  "NUCLEOTIDE", "PRESENTATION", "OXIDA"
+) %>% paste(collapse = "|")
+```
+
+
+```{r, eval = FALSE}
+mm.heatmap.NES <- mm.heatmap.NES[unlist(list.pathways.ordered), ] 
+mm.heatmap.padj <- mm.heatmap.padj[unlist(list.pathways.ordered), ]
+```
+
+```{r}
+def.pathways <- grep(
+  regex.grep,
+  rownames(mm.heatmap.NES), value = T
+)
+mm.heatmap.NES <- mm.heatmap.NES[def.pathways, ] 
+mm.heatmap.padj <- mm.heatmap.padj[def.pathways, ]
+
+rownames(mm.heatmap.NES) <- rownames(mm.heatmap.NES) #%>% str_remove("HALLMARK_")
+```
+
+
+```{r, fig.height=12, fig.width=10}
+Heatmap(
+  mm.heatmap.NES,
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = FALSE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(160, "mm"),
+  heatmap_height = unit(230, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          mm.heatmap.padj[i, j] > 0.05 ~ "",
+          mm.heatmap.padj[i, j] <= 0.001 ~ "****",
+          mm.heatmap.padj[i, j] <= 0.005 ~ "***",
+          mm.heatmap.padj[i, j] <= 0.01 ~ "**",
+          mm.heatmap.padj[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+
+##### WIKIPATHWAYS
+
+```{r, fig.width=12, fig.height=6}
+pathways <- list.msigdn.genesets[["CP:WIKIPATHWAYS"]][[1]]
+listGSEA.wp <- lapply(
+  names(ranks.topics), \(x) {
+    fgseaRes <- fgsea(
+      pathways, 
+      stats = ranks.topics[[x]], 
+      eps = 0, 
+      minSize  = 5,
+      maxSize  = 500
+    )
+    topUp <- fgseaRes[NES > 0][head(order(padj), n = 10), pathway]
+    topDown <- fgseaRes[NES < 0][head(order(padj), n = 10), pathway]
+    topAll <- c(topUp, rev(topDown))
+    grid.newpage()
+    grDevices::dev.interactive()
+    print(
+      plotGseaTable(
+        pathways[topAll], ranks.topics[[x]], fgseaRes, gseaParam = 0.5
+      )
+    )
+    return(fgseaRes)
+    # p
+    # grid.draw(p)
+  }  
+) %>% setNames(names(ranks.topics))
+```
+
+```{r}
+pathways.sig <- listGSEA.wp %>% map(
+  \(x) {
+    x %>% filter(padj <= 0.01) %>% pull(pathway)
+  }
+) %>% unlist() %>% unique()
+length(pathways.sig)
+df.reactome.GSEA <- names(listGSEA.wp) %>% lapply(
+  \(x) {
+    listGSEA.wp[[x]] %>% filter(pathway %in% pathways.sig) %>% 
+      select(pathway, NES, padj) %>% mutate(topic = x)
+  }
+) %>% do.call(rbind, .)
+```
+
+
+```{r}
+mm.heatmap.NES <- df.reactome.GSEA %>% 
+  reshape2::acast(pathway ~ topic, value.var = "NES") 
+mm.heatmap.NES[is.na(mm.heatmap.NES)] <- 0
+mm.heatmap.NES <- mm.heatmap.NES[, levels.order.topics]
+
+mm.heatmap.padj <- df.reactome.GSEA %>% 
+  reshape2::acast(pathway ~ topic, value.var = "padj") 
+mm.heatmap.padj[is.na(mm.heatmap.padj)] <- 1
+mm.heatmap.padj <- mm.heatmap.padj[, levels.order.topics]
+```
+
+```{r}
+list.pathways.ordered <- colnames(mm.heatmap.NES) %>% sapply(
+  \(x) {
+    # message(x)
+    sig <- (mm.heatmap.padj[, x] <= 0.01) & (mm.heatmap.NES[, x] > 0)
+    if (sum(sig) == 0) {
+      return(NA)
+    }
+    sig.nes <- mm.heatmap.NES[sig, , drop = FALSE]
+    order.rows <- order(sig.nes[, x], decreasing = T)
+    
+    sig.padj.o <- -log10(mm.heatmap.padj[sig, , drop = FALSE])[order.rows, , drop = FALSE]
+    sig.nes.o <- sig.nes[order.rows, , drop = FALSE]
+    sig.crit <- sig.nes.o * sig.padj.o
+    seq(nrow(sig.crit)) %>% sapply(
+      \(row) {
+        criteria <- names(which.max(sig.crit[row, ])) == x
+        if (criteria) {
+          return(rownames(sig.nes.o)[row])
+        } else {
+          return(NA)
+        }
+      }
+    ) %>% na.omit() %>% as.character()
+  }
+)
+```
+
+```{r}
+list.pathways.ordered <- unlist(list.pathways.ordered) %>% na.omit()
+```
+
+```{r}
+mm.heatmap.NES <- mm.heatmap.NES[list.pathways.ordered, ]
+mm.heatmap.padj <- mm.heatmap.padj[list.pathways.ordered, ]
+```
+
+```{r, fig.height=28, fig.width=8}
+Heatmap(
+  mm.heatmap.NES,
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(130, "mm"),
+  heatmap_height = unit(550, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          mm.heatmap.padj[i, j] > 0.05 ~ "",
+          mm.heatmap.padj[i, j] <= 0.001 ~ "****",
+          mm.heatmap.padj[i, j] <= 0.005 ~ "***",
+          mm.heatmap.padj[i, j] <= 0.01 ~ "**",
+          mm.heatmap.padj[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+
+
+##### BIOCARTA
+
+```{r, fig.width=12, fig.height=6}
+pathways <- list.msigdn.genesets[["CP:BIOCARTA"]][[1]]
+listGSEA.bio <- lapply(
+  names(ranks.topics), \(x) {
+    fgseaRes <- fgsea(
+      pathways, 
+      stats = ranks.topics[[x]], 
+      eps = 0, 
+      minSize  = 5,
+      maxSize  = 500
+    )
+    topUp <- fgseaRes[NES > 0][head(order(padj), n = 10), pathway]
+    topDown <- fgseaRes[NES < 0][head(order(padj), n = 10), pathway]
+    topAll <- c(topUp, rev(topDown))
+    grid.newpage()
+    grDevices::dev.interactive()
+    print(
+      plotGseaTable(
+        pathways[topAll], ranks.topics[[x]], fgseaRes, gseaParam = 0.5
+      )
+    )
+    return(fgseaRes)
+    # p
+    # grid.draw(p)
+  }  
+) %>% setNames(names(ranks.topics))
+```
+
+```{r}
+pathways.sig <- listGSEA.bio %>% map(
+  \(x) {
+    x %>% filter(padj <= 0.05) %>% pull(pathway)
+  }
+) %>% unlist() %>% unique()
+length(pathways.sig)
+df.reactome.GSEA <- names(listGSEA.bio) %>% lapply(
+  \(x) {
+    listGSEA.bio[[x]] %>% filter(pathway %in% pathways.sig) %>% 
+      select(pathway, NES, padj) %>% mutate(topic = x)
+  }
+) %>% do.call(rbind, .)
+```
+
+
+```{r}
+mm.heatmap.NES <- df.reactome.GSEA %>% 
+  reshape2::acast(pathway ~ topic, value.var = "NES") 
+mm.heatmap.NES[is.na(mm.heatmap.NES)] <- 0
+mm.heatmap.NES <- mm.heatmap.NES[, levels.order.topics]
+
+mm.heatmap.padj <- df.reactome.GSEA %>% 
+  reshape2::acast(pathway ~ topic, value.var = "padj") 
+mm.heatmap.padj[is.na(mm.heatmap.padj)] <- 1
+mm.heatmap.padj <- mm.heatmap.padj[, levels.order.topics]
+```
+
+
+```{r, fig.height=18, fig.width=8}
+Heatmap(
+  mm.heatmap.NES,
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(130, "mm"),
+  heatmap_height = unit(250, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          mm.heatmap.padj[i, j] > 0.05 ~ "",
+          mm.heatmap.padj[i, j] <= 0.001 ~ "****",
+          mm.heatmap.padj[i, j] <= 0.005 ~ "***",
+          mm.heatmap.padj[i, j] <= 0.01 ~ "**",
+          mm.heatmap.padj[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+
+#### CollecTRI
+
+```{r}
+collectri.TFs <- collectri(
+  resources = NULL,
+  organism = 10090,
+  references_by_resource = TRUE,
+  exclude = NULL,
+  strict_evidences = TRUE
+)
+
+stim.TFs <- collectri.TFs %>% filter(
+  is_directed == 1, is_stimulation == 1
+)
+```
+
+```{r}
+source.TFs.df <- stim.TFs %>% select(source_genesymbol, target_genesymbol) %>% 
+  mutate(
+    source_genesymbol = factor(
+      source_genesymbol, levels = unique(source_genesymbol)
+    )
+  ) %>% arrange(source_genesymbol)
+
+target.TFs.df <- stim.TFs %>% select(target_genesymbol, source_genesymbol) %>% 
+  mutate(
+    target_genesymbol = factor(
+      target_genesymbol, levels = unique(target_genesymbol)
+    )
+  ) %>% arrange(target_genesymbol)
+```
+
+
+
+```{r}
+source.TFs <- stim.TFs %>% group_split(source_genesymbol) %>% setNames(
+  map(., \(x) unique(x$source_genesymbol))
+)
+source.TFs <- source.TFs %>% map(., \(x) x$target_genesymbol)
+
+target.TFs <- stim.TFs %>% group_split(target_genesymbol) %>% setNames(
+  map(., \(x) unique(x$target_genesymbol))
+)
+target.TFs <- target.TFs %>% map(., \(x) x$source_genesymbol)
+```
+
+Both kind of analyses make sense: 
+
+* source.TFs: if there is an enrichment in a specific topic, it could mean that there are many genes that might be regulated by that TF in that cluster. 
+* target.TFs: on the other way around, if there is an enrichment of TF regulating a target gene, that means that there are many TF that possibly are regulating that gene at some point (and might be in the same cluster) 
+
+
+```{r, fig.width=12, fig.height=6}
+pathways <- source.TFs
+listGSEA.coll.source <- lapply(
+  names(ranks.topics), \(x) {
+    fgseaRes <- fgsea(
+      pathways, 
+      stats = ranks.topics[[x]], 
+      eps = 0, 
+      minSize  = 15,
+      maxSize  = 500
+    )
+    topUp <- fgseaRes[NES > 0][head(order(padj), n = 10), pathway]
+    topDown <- fgseaRes[NES < 0][head(order(padj), n = 10), pathway]
+    topAll <- c(topUp, rev(topDown))
+    grid.newpage()
+    grDevices::dev.interactive()
+    print(
+      plotGseaTable(
+        pathways[topAll], ranks.topics[[x]], fgseaRes, gseaParam = 0.5
+      )
+    )
+    return(fgseaRes)
+    # p
+    # grid.draw(p)
+  }  
+) %>% setNames(names(ranks.topics))
+```
+
+
+```{r}
+pathways.sig <- listGSEA.coll.source %>% map(
+  \(x) {
+    x %>% filter(padj <= 0.05) %>% pull(pathway)
+  }
+) %>% unlist() %>% unique()
+length(pathways.sig)
+df.source.GSEA <- names(listGSEA.coll.source) %>% lapply(
+  \(x) {
+    listGSEA.coll.source[[x]] %>% filter(pathway %in% pathways.sig) %>% 
+      select(pathway, NES, padj) %>% mutate(topic = x)
+  }
+) %>% do.call(rbind, .)
+```
+
+
+```{r}
+mm.heatmap.NES <- df.source.GSEA %>% 
+  reshape2::acast(pathway ~ topic, value.var = "NES") 
+mm.heatmap.NES[is.na(mm.heatmap.NES)] <- 0
+mm.heatmap.NES <- mm.heatmap.NES[, levels.order.topics]
+mm.heatmap.padj <- df.source.GSEA %>% 
+  reshape2::acast(pathway ~ topic, value.var = "padj") 
+mm.heatmap.padj[is.na(mm.heatmap.padj)] <- 1
+mm.heatmap.padj <- mm.heatmap.padj[, levels.order.topics]
+```
+
+
+```{r, fig.height=20, fig.width=8}
+Heatmap(
+  mm.heatmap.NES,
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(130, "mm"),
+  heatmap_height = unit(340, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          mm.heatmap.padj[i, j] > 0.05 ~ "",
+          mm.heatmap.padj[i, j] <= 0.001 ~ "****",
+          mm.heatmap.padj[i, j] <= 0.005 ~ "***",
+          mm.heatmap.padj[i, j] <= 0.01 ~ "**",
+          mm.heatmap.padj[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+
+```{r, fig.width=12, fig.height=6}
+pathways <- target.TFs
+listGSEA.coll.target <- lapply(
+  names(ranks.topics), \(x) {
+    fgseaRes <- fgsea(
+      pathways, 
+      stats = ranks.topics[[x]], 
+      eps = 0, 
+      minSize  = 15,
+      maxSize  = 500
+    )
+    topUp <- fgseaRes[NES > 0][head(order(padj), n = 10), pathway]
+    topDown <- fgseaRes[NES < 0][head(order(padj), n = 10), pathway]
+    topAll <- c(topUp, rev(topDown))
+    grid.newpage()
+    grDevices::dev.interactive()
+    print(
+      plotGseaTable(
+        pathways[topAll], ranks.topics[[x]], fgseaRes, gseaParam = 0.5
+      )
+    )
+    return(fgseaRes)
+    # p
+    # grid.draw(p)
+  }  
+) %>% setNames(names(ranks.topics))
+```
+
+
+```{r}
+pathways.sig <- listGSEA.coll.target %>% map(
+  \(x) {
+    x %>% filter(padj <= 0.05) %>% pull(pathway)
+  }
+) %>% unlist() %>% unique()
+
+df.target.GSEA <- names(listGSEA.coll.target) %>% lapply(
+  \(x) {
+    listGSEA.coll.target[[x]] %>% filter(pathway %in% pathways.sig) %>% 
+      select(pathway, NES, padj) %>% mutate(topic = x)
+  }
+) %>% do.call(rbind, .)
+```
+
+
+```{r}
+mm.heatmap.NES <- df.target.GSEA %>% 
+  reshape2::acast(pathway ~ topic, value.var = "NES") 
+mm.heatmap.NES[is.na(mm.heatmap.NES)] <- 0
+mm.heatmap.NES <- mm.heatmap.NES[, levels.order.topics]
+
+mm.heatmap.padj <- df.target.GSEA %>% 
+  reshape2::acast(pathway ~ topic, value.var = "padj") 
+mm.heatmap.padj[is.na(mm.heatmap.padj)] <- 1
+mm.heatmap.padj <- mm.heatmap.padj[, levels.order.topics]
+```
+
+
+```{r, fig.height=26, fig.width=8}
+Heatmap(
+  mm.heatmap.NES,
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(130, "mm"),
+  heatmap_height = unit(480, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          mm.heatmap.padj[i, j] > 0.05 ~ "",
+          mm.heatmap.padj[i, j] <= 0.001 ~ "****",
+          mm.heatmap.padj[i, j] <= 0.005 ~ "***",
+          mm.heatmap.padj[i, j] <= 0.01 ~ "**",
+          mm.heatmap.padj[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+
+#### Metabolism
+
+
+```{r}
+df.met <- read_csv(file = file.path(metadataPath, "Reina-Campos_etal_2023_custom-met.csv")) 
+list.met <- as.list(df.met) %>% lapply(\(x) unique(x) %>% na.omit() %>% as.character())
+```
+
+
+```{r, fig.width=12, fig.height=6}
+pathways <- list.met
+listGSEA.metab <- lapply(
+  names(ranks.topics), \(x) {
+    fgseaRes <- fgsea(
+      pathways, 
+      stats = ranks.topics[[x]], 
+      eps = 0, 
+      minSize  = 15,
+      maxSize  = 500
+    )
+    topUp <- fgseaRes[NES > 0][head(order(padj), n = 10), pathway]
+    topDown <- fgseaRes[NES < 0][head(order(padj), n = 10), pathway]
+    topAll <- c(topUp, rev(topDown))
+    grid.newpage()
+    grDevices::dev.interactive()
+    print(
+      plotGseaTable(
+        pathways[topAll], ranks.topics[[x]], fgseaRes, gseaParam = 0.5
+      )
+    )
+    return(fgseaRes)
+    # p
+    # grid.draw(p)
+  }  
+) %>% setNames(names(ranks.topics))
+```
+
+
+```{r}
+pathways.sig <- listGSEA.metab %>% map(
+  \(x) {
+    x %>% filter(padj <= 0.05, NES > 0) %>% pull(pathway)
+  }
+) %>% unlist() %>% unique()
+
+df.target.GSEA <- names(listGSEA.metab) %>% lapply(
+  \(x) {
+    listGSEA.metab[[x]] %>% filter(pathway %in% pathways.sig) %>% 
+      select(pathway, NES, padj) %>% mutate(topic = x)
+  }
+) %>% do.call(rbind, .)
+```
+
+
+```{r}
+mm.heatmap.NES <- df.target.GSEA %>% 
+  reshape2::acast(pathway ~ topic, value.var = "NES") 
+mm.heatmap.NES[is.na(mm.heatmap.NES)] <- 0
+mm.heatmap.NES <- mm.heatmap.NES[, levels.order.topics]
+
+mm.heatmap.padj <- df.target.GSEA %>% 
+  reshape2::acast(pathway ~ topic, value.var = "padj") 
+mm.heatmap.padj[is.na(mm.heatmap.padj)] <- 1
+mm.heatmap.padj <- mm.heatmap.padj[, levels.order.topics]
+```
+
+
+```{r, fig.height=10, fig.width=8}
+Heatmap(
+  mm.heatmap.NES,
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(130, "mm"),
+  heatmap_height = unit(180, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          mm.heatmap.padj[i, j] > 0.05 ~ "",
+          mm.heatmap.padj[i, j] <= 0.001 ~ "****",
+          mm.heatmap.padj[i, j] <= 0.005 ~ "***",
+          mm.heatmap.padj[i, j] <= 0.01 ~ "**",
+          mm.heatmap.padj[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+### GSEA considering logFCs
+
+I have two options: 
+
+* Use GSEA ranking genes according to logFC comparing topics
+* Use ORA per topic.
+
+The problem of the latter is the big differences in number of genes: there might be situations in which I odn't find significant genesets just because the number of genes is not high. Let's try both. 
+
+Additionally, it is important to define which genesets I should use. So far, I always use MSigDB and KEGG, but I think I should explore more "immunological" genesets in order to obtain more insightful results. Additionally, a good idea could be to define my own genesets of DC functions. 
+
+```{r}
+# df.total.dea <- df.total.dea %>% mutate(
+#   topic = factor(topic, levels = levels.order.topics)
+# )
+```
+
+
+```{r}
+ranks.topics <- df.total.dea %>% group_split(topic) %>% 
+  map(
+    \(x) x %>% arrange(desc(postmean)) %>% select(Gene, postmean) %>% tibble::deframe()
+  ) %>% setNames(levels.order.topics)
+```
+
+```{r}
+ranks.topics <- df.total.dea %>% group_split(topic) %>% 
+  map(
+    \(x) {
+      x %>% mutate(
+        log10pval = -log10(lfsr + 0.00001),
+        log10pval = case_when(
+          is.na(log10pval) ~ 0,
+          TRUE ~ log10pval
+        ),
+        Metric = log10pval * postmean
+      ) %>% arrange(desc(Metric)) %>% select(Gene, Metric) %>% 
+        tibble::deframe()
+    }
+  ) %>% setNames(levels.order.topics)
+```
+
+
+```{r}
+ranks.topics %>% map(\(x) x %>% head())
+```
+
+
+#### KEGG
+
+```{r, fig.width=12, fig.height=6}
+pathways <- listKeggmod
+listGSEA.KEGG <- lapply(
+  names(ranks.topics), \(x) {
+    fgseaRes <- fgsea(
+      pathways, 
+      stats = ranks.topics[[x]], 
+      minSize  = 15,
+      maxSize  = 500
+    )
+    topUp <- fgseaRes[NES > 0][head(order(padj), n = 10), pathway]
+    topDown <- fgseaRes[NES < 0][head(order(padj), n = 10), pathway]
+    topAll <- c(topUp, rev(topDown))
+    grid.newpage()
+    grDevices::dev.interactive()
+    print(
+      plotGseaTable(
+        pathways[topAll], ranks.topics[[x]], fgseaRes, gseaParam = 0.5
+      )
+    )
+    return(fgseaRes)
+  }  
+) %>% setNames(names(ranks.topics))
+```
+
+```{r}
+pathways.sig <- listGSEA.KEGG %>% map(
+  \(x) {
+    x %>% filter(padj <= 0.05) %>% pull(pathway)
+  }
+) %>% unlist() %>% unique()
+
+df.KEGG.GSEA <- names(listGSEA.KEGG) %>% lapply(
+  \(x) {
+    listGSEA.KEGG[[x]] %>% filter(pathway %in% pathways.sig) %>% 
+      select(pathway, NES, padj) %>% mutate(topic = x)
+  }
+) %>% do.call(rbind, .)
+```
+
+
+```{r}
+mm.heatmap.NES <- df.KEGG.GSEA %>% 
+  reshape2::acast(pathway ~ topic, value.var = "NES") 
+mm.heatmap.NES[is.na(mm.heatmap.NES)] <- 0
+
+mm.heatmap.padj <- df.KEGG.GSEA %>% 
+  reshape2::acast(pathway ~ topic, value.var = "padj") 
+mm.heatmap.padj[is.na(mm.heatmap.padj)] <- 1
+```
+
+
+```{r, fig.height=40, fig.width=8}
+Heatmap(
+  mm.heatmap.NES,
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = TRUE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(200, "mm"),
+  heatmap_height = unit(800, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          mm.heatmap.padj[i, j] > 0.05 ~ "",
+          mm.heatmap.padj[i, j] <= 0.001 ~ "****",
+          mm.heatmap.padj[i, j] <= 0.005 ~ "***",
+          mm.heatmap.padj[i, j] <= 0.01 ~ "**",
+          mm.heatmap.padj[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+#### MSigDB HALLMARK
+
+```{r, eval = FALSE}
+msigDB <- msigdbr(species = "Mus musculus", category = "H") %>% 
+  dplyr::select(gs_name, ensembl_gene)
+head(msigDB)
+```
+
+
+```{r, fig.width=12, fig.height=6}
+pathways <- msigdb.gsea[[1]]
+listGSEA.MSigDB.H <- lapply(
+  names(ranks.topics), \(x) {
+    fgseaRes <- fgsea(
+      pathways, 
+      stats = ranks.topics[[x]], 
+      minSize  = 15,
+      maxSize  = 500
+    )
+    topUp <- fgseaRes[NES > 0][head(order(padj), n = 10), pathway]
+    topDown <- fgseaRes[NES < 0][head(order(padj), n = 10), pathway]
+    topAll <- c(topUp, rev(topDown))
+    grid.newpage()
+    grDevices::dev.interactive()
+    print(
+      plotGseaTable(
+        pathways[topAll], ranks.topics[[x]], fgseaRes, gseaParam = 0.5
+      )
+    )
+    return(fgseaRes)
+  }  
+) %>% setNames(names(ranks.topics))
+```
+
+```{r}
+pathways.sig <- listGSEA.MSigDB.H %>% map(
+  \(x) {
+    x %>% filter(padj <= 0.05) %>% pull(pathway)
+  }
+) %>% unlist() %>% unique()
+
+df.HSig.GSEA <- names(listGSEA.MSigDB.H) %>% lapply(
+  \(x) {
+    listGSEA.MSigDB.H[[x]] %>% filter(pathway %in% pathways.sig) %>% 
+      select(pathway, NES, padj) %>% mutate(topic = x)
+  }
+) %>% do.call(rbind, .)
+```
+
+
+```{r}
+mm.heatmap.NES <- df.HSig.GSEA %>% 
+  reshape2::acast(pathway ~ topic, value.var = "NES") 
+mm.heatmap.NES[is.na(mm.heatmap.NES)] <- 0
+
+mm.heatmap.padj <- df.HSig.GSEA %>% 
+  reshape2::acast(pathway ~ topic, value.var = "padj") 
+mm.heatmap.padj[is.na(mm.heatmap.padj)] <- 1
+mm.heatmap.NES <- mm.heatmap.NES[, levels.order.topics]
+mm.heatmap.padj <- mm.heatmap.padj[, levels.order.topics]
+```
+
+
+```{r, fig.height=13, fig.width=8}
+Heatmap(
+  mm.heatmap.NES,
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(160, "mm"),
+  heatmap_height = unit(180, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          mm.heatmap.padj[i, j] > 0.05 ~ "",
+          mm.heatmap.padj[i, j] <= 0.001 ~ "****",
+          mm.heatmap.padj[i, j] <= 0.005 ~ "***",
+          mm.heatmap.padj[i, j] <= 0.01 ~ "**",
+          mm.heatmap.padj[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+
+<!-- ##### MSigDB C2 -->
+
+<!-- ```{r, fig.width=12, fig.height=6} -->
+<!-- pathways <- msigdb.gsea[[2]] -->
+<!-- listGSEA.MSigDB.C2 <- lapply( -->
+<!--   names(ranks.topics), \(x) { -->
+<!--     fgseaRes <- fgsea( -->
+<!--       pathways,  -->
+<!--       stats = ranks.topics[[x]],  -->
+<!--       minSize  = 15, -->
+<!--       maxSize  = 500 -->
+<!--     ) -->
+<!--     topUp <- fgseaRes[NES > 0][head(order(padj), n = 10), pathway] -->
+<!--     topDown <- fgseaRes[NES < 0][head(order(padj), n = 10), pathway] -->
+<!--     topAll <- c(topUp, rev(topDown)) -->
+<!--     grid.newpage() -->
+<!--     grDevices::dev.interactive() -->
+<!--     print( -->
+<!--       plotGseaTable( -->
+<!--         pathways[topAll], ranks.topics[[x]], fgseaRes, gseaParam = 0.5 -->
+<!--       ) -->
+<!--     ) -->
+<!--     return(fgseaRes) -->
+<!--   }   -->
+<!-- ) %>% setNames(names(ranks.topics)) -->
+<!-- ``` -->
+
+
+<!-- ```{r} -->
+<!-- pathways.sig <- listGSEA.MSigDB.C2 %>% map( -->
+<!--   \(x) { -->
+<!--     x %>% filter(padj <= 0.05) %>% pull(pathway) -->
+<!--   } -->
+<!-- ) %>% unlist() %>% unique() -->
+
+<!-- df.C2Sig.GSEA <- names(listGSEA.MSigDB.C2) %>% lapply( -->
+<!--   \(x) { -->
+<!--     listGSEA.MSigDB.C2[[x]] %>% filter(pathway %in% pathways.sig) %>%  -->
+<!--       select(pathway, NES, padj) %>% mutate(topic = x) -->
+<!--   } -->
+<!-- ) %>% do.call(rbind, .) -->
+<!-- ``` -->
+
+
+<!-- ```{r} -->
+<!-- mm.heatmap.NES <- df.C2Sig.GSEA %>%  -->
+<!--   reshape2::acast(pathway ~ topic, value.var = "NES")  -->
+<!-- mm.heatmap.NES[is.na(mm.heatmap.NES)] <- 0 -->
+
+<!-- mm.heatmap.padj <- df.C2Sig.GSEA %>%  -->
+<!--   reshape2::acast(pathway ~ topic, value.var = "padj")  -->
+<!-- mm.heatmap.padj[is.na(mm.heatmap.padj)] <- 1 -->
+<!-- ``` -->
+
+
+<!-- ```{r, fig.height=6, fig.width=8} -->
+<!-- Heatmap( -->
+<!--   mm.heatmap.NES, -->
+<!--   column_title = "GSEA", -->
+<!--   row_names_gp = gpar(fontsize = 8), -->
+<!--   column_dend_reorder = FALSE, -->
+<!--   column_names_gp = gpar(fontsize = 8),  -->
+<!--   name = "NES", -->
+<!--   column_title_gp = gpar(fontface = "bold"),  -->
+<!--   cluster_columns = TRUE,  -->
+<!--   cluster_rows = TRUE, -->
+<!--   show_row_dend = TRUE,  -->
+<!--   show_column_dend = FALSE, -->
+<!--   # top_annotation = ha, -->
+<!--   # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"), -->
+<!--   heatmap_legend_param = list( -->
+<!--     legend_height = unit(2, "cm"), -->
+<!--     legend_width = unit(1, "mm"), border = "black" -->
+<!--   ), -->
+<!--   border_gp = gpar(col = "black"), -->
+<!--   row_title = NULL, -->
+<!--   heatmap_width = unit(130, "mm"), -->
+<!--   heatmap_height = unit(100, "mm"), -->
+<!--   cell_fun = function(j, i, x, y, width, height, fill) { -->
+<!--     grid.text( -->
+<!--       sprintf( -->
+<!--         "%s", case_when( -->
+<!--           mm.heatmap.padj[i, j] > 0.05 ~ "", -->
+<!--           mm.heatmap.padj[i, j] <= 0.001 ~ "****", -->
+<!--           mm.heatmap.padj[i, j] <= 0.005 ~ "***", -->
+<!--           mm.heatmap.padj[i, j] <= 0.01 ~ "**", -->
+<!--           mm.heatmap.padj[i, j] <= 0.05 ~ "*" -->
+<!--         ) -->
+<!--       ),  -->
+<!--       x, y, gp = gpar(fontsize = 8) -->
+<!--     ) -->
+<!--   } -->
+<!-- ) -->
+<!-- ``` -->
+
+<!-- ##### MSigDB C7 -->
+
+<!-- ```{r, fig.width=12, fig.height=6} -->
+<!-- pathways <- msigdb.gsea[[3]] -->
+<!-- listGSEA.MSigDB.C7 <- lapply( -->
+<!--   names(ranks.topics), \(x) { -->
+<!--     fgseaRes <- fgsea( -->
+<!--       pathways,  -->
+<!--       stats = ranks.topics[[x]],  -->
+<!--       minSize  = 15, -->
+<!--       maxSize  = 500 -->
+<!--     ) -->
+<!--     topUp <- fgseaRes[NES > 0][head(order(padj), n = 10), pathway] -->
+<!--     topDown <- fgseaRes[NES < 0][head(order(padj), n = 10), pathway] -->
+<!--     topAll <- c(topUp, rev(topDown)) -->
+<!--     grid.newpage() -->
+<!--     grDevices::dev.interactive() -->
+<!--     print( -->
+<!--       plotGseaTable( -->
+<!--         pathways[topAll], ranks.topics[[x]], fgseaRes, gseaParam = 0.5 -->
+<!--       ) -->
+<!--     ) -->
+<!--     return(fgseaRes) -->
+<!--   }   -->
+<!-- ) %>% setNames(names(ranks.topics)) -->
+<!-- ``` -->
+
+
+
+<!-- ```{r} -->
+<!-- pathways.sig <- listGSEA.MSigDB.C7 %>% map( -->
+<!--   \(x) { -->
+<!--     x %>% filter(padj <= 0.05) %>% pull(pathway) -->
+<!--   } -->
+<!-- ) %>% unlist() %>% unique() -->
+
+<!-- df.C7Sig.GSEA <- names(listGSEA.MSigDB.C7) %>% lapply( -->
+<!--   \(x) { -->
+<!--     listGSEA.MSigDB.C7[[x]] %>% filter(pathway %in% pathways.sig) %>%  -->
+<!--       select(pathway, NES, padj) %>% mutate(topic = x) -->
+<!--   } -->
+<!-- ) %>% do.call(rbind, .) -->
+<!-- ``` -->
+
+
+<!-- ```{r} -->
+<!-- mm.heatmap.NES <- df.C7Sig.GSEA %>%  -->
+<!--   reshape2::acast(pathway ~ topic, value.var = "NES")  -->
+<!-- mm.heatmap.NES[is.na(mm.heatmap.NES)] <- 0 -->
+
+<!-- mm.heatmap.padj <- df.C7Sig.GSEA %>%  -->
+<!--   reshape2::acast(pathway ~ topic, value.var = "padj")  -->
+<!-- mm.heatmap.padj[is.na(mm.heatmap.padj)] <- 1 -->
+<!-- ``` -->
+
+
+
+
+<!-- ```{r, fig.height=56, fig.width=8, eval = FALSE} -->
+<!-- # Heatmap( -->
+<!-- #   mm.heatmap.NES, -->
+<!-- #   column_title = "GSEA", -->
+<!-- #   row_names_gp = gpar(fontsize = 8), -->
+<!-- #   column_dend_reorder = FALSE, -->
+<!-- #   column_names_gp = gpar(fontsize = 8),  -->
+<!-- #   name = "NES", -->
+<!-- #   column_title_gp = gpar(fontface = "bold"),  -->
+<!-- #   cluster_columns = TRUE,  -->
+<!-- #   cluster_rows = TRUE, -->
+<!-- #   show_row_dend = TRUE,  -->
+<!-- #   show_column_dend = FALSE, -->
+<!-- #   # top_annotation = ha, -->
+<!-- #   # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"), -->
+<!-- #   heatmap_legend_param = list( -->
+<!-- #     legend_height = unit(2, "cm"), -->
+<!-- #     legend_width = unit(1, "mm"), border = "black" -->
+<!-- #   ), -->
+<!-- #   border_gp = gpar(col = "black"), -->
+<!-- #   row_title = NULL, -->
+<!-- #   heatmap_width = unit(130, "mm"), -->
+<!-- #   heatmap_height = unit(1300, "mm"), -->
+<!-- #   cell_fun = function(j, i, x, y, width, height, fill) { -->
+<!-- #     grid.text( -->
+<!-- #       sprintf( -->
+<!-- #         "%s", case_when( -->
+<!-- #           mm.heatmap.padj[i, j] > 0.05 ~ "", -->
+<!-- #           mm.heatmap.padj[i, j] <= 0.001 ~ "****", -->
+<!-- #           mm.heatmap.padj[i, j] <= 0.005 ~ "***", -->
+<!-- #           mm.heatmap.padj[i, j] <= 0.01 ~ "**", -->
+<!-- #           mm.heatmap.padj[i, j] <= 0.05 ~ "*" -->
+<!-- #         ) -->
+<!-- #       ),  -->
+<!-- #       x, y, gp = gpar(fontsize = 8) -->
+<!-- #     ) -->
+<!-- #   } -->
+<!-- # ) -->
+<!-- ``` -->
+
+
+```{r, eval = FALSE}
+ranks.topics %>% sapply(\(x) x %>% head(50) %>% names())
+```
+
+
+#### Reactome and MSigDB collections
+
+
+<!-- ```{r} -->
+<!-- reactome.tb <- toTable(reactomePATHID2EXTID) -->
+<!-- reactome.tb <- reactome.tb[grep("-MMU-", reactome.tb[, 1]), ] -->
+<!-- reactome.p2n <- toTable(reactomePATHID2NAME) %>%  -->
+<!--   filter(DB_ID %in% reactome.tb[[1]]) %>%  -->
+<!--   mutate(path_name = gsub("Mus musculus: ", "", path_name)) -->
+<!-- rownames(reactome.p2n) <- reactome.p2n$DB_ID -->
+<!-- ``` -->
+
+<!-- ```{r} -->
+<!-- genes.entrez <- suppressMessages( -->
+<!--   AnnotationDbi::mapIds( -->
+<!--     org.Mm.eg.db,  -->
+<!--     keys = genesMetadata$SYMBOL,  -->
+<!--     column = "ENTREZID", -->
+<!--     keytype = "SYMBOL",  -->
+<!--     multiVals = 'first' -->
+<!--   ) -->
+<!-- ) -->
+<!-- genesAnnoDbi <- stack(genes.entrez) -->
+<!-- colnames(genesAnnoDbi) <- c("ENTREZID", "SYMBOL") -->
+<!-- ``` -->
+
+<!-- ```{r} -->
+<!-- match.entrez <- genesAnnoDbi[match(reactome.tb$gene_id, genesAnnoDbi$ENTREZID), ] -->
+<!-- match.entrez[, 1] <- reactome.tb$gene_id -->
+<!-- reactome.tb[["gene_id"]] <- match.entrez$SYMBOL -->
+<!-- reactome.tb <- reactome.tb[!is.na(reactome.tb$gene_id), ] -->
+<!-- reactome.tb[["DB_ID"]] <- reactome.p2n[reactome.tb$DB_ID, "path_name"] -->
+<!-- ``` -->
+
+<!-- ```{r} -->
+<!-- reactome.names <- reactome.tb %>% group_split(DB_ID) %>% sapply(\(x) unique(x$DB_ID)) -->
+<!-- reactome.list <- reactome.tb %>% group_split(DB_ID) %>% map(\(x) x$gene_id) -->
+<!-- names(reactome.list) <- reactome.names -->
+<!-- ``` -->
+
+```{r, fig.width=12, fig.height=6}
+pathways <- msigdb.mm.int.sets.list
+listGSEA.reactome <- lapply(
+  names(ranks.topics), \(x) {
+    fgseaRes <- fgsea(
+      pathways, 
+      stats = ranks.topics[[x]], 
+      eps = 0, 
+      minSize  = 15,
+      maxSize  = 500
+    )
+    topUp <- fgseaRes[NES > 0][head(order(padj), n = 10), pathway]
+    topDown <- fgseaRes[NES < 0][head(order(padj), n = 10), pathway]
+    topAll <- c(topUp, rev(topDown))
+    grid.newpage()
+    grDevices::dev.interactive()
+    print(
+      plotGseaTable(
+        pathways[topAll], ranks.topics[[x]], fgseaRes, gseaParam = 0.5
+      )
+    )
+    return(fgseaRes)
+    # p
+    # grid.draw(p)
+  }  
+) %>% setNames(names(ranks.topics))
+```
+
+##### REACTOME
+
+```{r}
+pathways.sig <- listGSEA.reactome %>% map(
+  \(x) {
+    x %>% filter(padj <= 0.01, grepl("^REACTOME", pathway), NES >= 1) %>% pull(pathway)
+  }
+) %>% unlist() %>% unique()
+
+df.reactome.GSEA <- names(listGSEA.reactome) %>% lapply(
+  \(x) {
+    listGSEA.reactome[[x]] %>% filter(pathway %in% pathways.sig) %>% 
+      select(pathway, NES, padj) %>% mutate(topic = x)
+  }
+) %>% do.call(rbind, .)
+```
+
+
+```{r}
+mm.heatmap.NES <- df.reactome.GSEA %>% 
+  reshape2::acast(pathway ~ topic, value.var = "NES") 
+mm.heatmap.NES[is.na(mm.heatmap.NES)] <- 0
+mm.heatmap.NES <- mm.heatmap.NES[, levels.order.topics]
+
+mm.heatmap.padj <- df.reactome.GSEA %>% 
+  reshape2::acast(pathway ~ topic, value.var = "padj") 
+mm.heatmap.padj[is.na(mm.heatmap.padj)] <- 1
+mm.heatmap.padj <- mm.heatmap.padj[, levels.order.topics]
+```
+
+
+```{r, fig.height=45, fig.width=8}
+Heatmap(
+  mm.heatmap.NES,
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(130, "mm"),
+  heatmap_height = unit(1050, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          mm.heatmap.padj[i, j] > 0.05 ~ "",
+          mm.heatmap.padj[i, j] <= 0.001 ~ "****",
+          mm.heatmap.padj[i, j] <= 0.005 ~ "***",
+          mm.heatmap.padj[i, j] <= 0.01 ~ "**",
+          mm.heatmap.padj[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+
+##### WIKIPATHWAYS
+
+```{r}
+pathways.sig <- listGSEA.reactome %>% map(
+  \(x) {
+    x %>% filter(padj <= 0.01, grepl("^WP", pathway), NES >= 1) %>% pull(pathway)
+  }
+) %>% unlist() %>% unique()
+
+df.reactome.GSEA <- names(listGSEA.reactome) %>% lapply(
+  \(x) {
+    listGSEA.reactome[[x]] %>% filter(pathway %in% pathways.sig) %>% 
+      select(pathway, NES, padj) %>% mutate(topic = x)
+  }
+) %>% do.call(rbind, .)
+```
+
+
+```{r}
+mm.heatmap.NES <- df.reactome.GSEA %>% 
+  reshape2::acast(pathway ~ topic, value.var = "NES") 
+mm.heatmap.NES[is.na(mm.heatmap.NES)] <- 0
+mm.heatmap.NES <- mm.heatmap.NES[, levels.order.topics]
+
+mm.heatmap.padj <- df.reactome.GSEA %>% 
+  reshape2::acast(pathway ~ topic, value.var = "padj") 
+mm.heatmap.padj[is.na(mm.heatmap.padj)] <- 1
+mm.heatmap.padj <- mm.heatmap.padj[, levels.order.topics]
+```
+
+
+```{r, fig.height=45, fig.width=8}
+Heatmap(
+  mm.heatmap.NES,
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(130, "mm"),
+  heatmap_height = unit(1050, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          mm.heatmap.padj[i, j] > 0.05 ~ "",
+          mm.heatmap.padj[i, j] <= 0.001 ~ "****",
+          mm.heatmap.padj[i, j] <= 0.005 ~ "***",
+          mm.heatmap.padj[i, j] <= 0.01 ~ "**",
+          mm.heatmap.padj[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+
+
+##### BIOCARTA
+
+```{r}
+pathways.sig <- listGSEA.reactome %>% map(
+  \(x) {
+    x %>% filter(padj <= 0.05, grepl("^BIOCARTA", pathway)) %>% pull(pathway)
+  }
+) %>% unlist() %>% unique()
+
+df.reactome.GSEA <- names(listGSEA.reactome) %>% lapply(
+  \(x) {
+    listGSEA.reactome[[x]] %>% filter(pathway %in% pathways.sig) %>% 
+      select(pathway, NES, padj) %>% mutate(topic = x)
+  }
+) %>% do.call(rbind, .)
+```
+
+
+```{r}
+mm.heatmap.NES <- df.reactome.GSEA %>% 
+  reshape2::acast(pathway ~ topic, value.var = "NES") 
+mm.heatmap.NES[is.na(mm.heatmap.NES)] <- 0
+mm.heatmap.NES <- mm.heatmap.NES[, levels.order.topics]
+
+mm.heatmap.padj <- df.reactome.GSEA %>% 
+  reshape2::acast(pathway ~ topic, value.var = "padj") 
+mm.heatmap.padj[is.na(mm.heatmap.padj)] <- 1
+mm.heatmap.padj <- mm.heatmap.padj[, levels.order.topics]
+```
+
+
+```{r, fig.height=18, fig.width=8}
+Heatmap(
+  mm.heatmap.NES,
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(130, "mm"),
+  heatmap_height = unit(350, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          mm.heatmap.padj[i, j] > 0.05 ~ "",
+          mm.heatmap.padj[i, j] <= 0.001 ~ "****",
+          mm.heatmap.padj[i, j] <= 0.005 ~ "***",
+          mm.heatmap.padj[i, j] <= 0.01 ~ "**",
+          mm.heatmap.padj[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+##### Rest
+
+```{r}
+pathways.sig <- listGSEA.reactome %>% map(
+  \(x) {
+    x %>% filter(padj <= 0.001, !grepl("^BIOCARTA|^WP|^REACTOME|^HALLMARK", pathway, NES >= 1.5)) %>% 
+      pull(pathway)
+  }
+) %>% unlist() %>% unique()
+
+df.reactome.GSEA <- names(listGSEA.reactome) %>% lapply(
+  \(x) {
+    listGSEA.reactome[[x]] %>% filter(pathway %in% pathways.sig) %>% 
+      select(pathway, NES, padj) %>% mutate(topic = x)
+  }
+) %>% do.call(rbind, .)
+```
+
+
+```{r}
+mm.heatmap.NES <- df.reactome.GSEA %>% 
+  reshape2::acast(pathway ~ topic, value.var = "NES") 
+mm.heatmap.NES[is.na(mm.heatmap.NES)] <- 0
+mm.heatmap.NES <- mm.heatmap.NES[, levels.order.topics]
+
+mm.heatmap.padj <- df.reactome.GSEA %>% 
+  reshape2::acast(pathway ~ topic, value.var = "padj") 
+mm.heatmap.padj[is.na(mm.heatmap.padj)] <- 1
+mm.heatmap.padj <- mm.heatmap.padj[, levels.order.topics]
+```
+
+
+```{r, fig.height=98, fig.width=8, eval = FALSE}
+Heatmap(
+  mm.heatmap.NES,
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(130, "mm"),
+  heatmap_height = unit(2250, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          mm.heatmap.padj[i, j] > 0.05 ~ "",
+          mm.heatmap.padj[i, j] <= 0.001 ~ "****",
+          mm.heatmap.padj[i, j] <= 0.005 ~ "***",
+          mm.heatmap.padj[i, j] <= 0.01 ~ "**",
+          mm.heatmap.padj[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+
+#### CollecTRI
+
+
+Both kind of analyses make sense: 
+
+* source.TFs: if there is an enrichment in a specific topic, it could mean that there are many genes that might be regulated by that TF in that cluster. 
+* target.TFs: on the other way around, if there is an enrichment of TF regulating a target gene, that means that there are many TF that possibly are regulating that gene at some point (and might be in the same cluster) 
+
+
+```{r, fig.width=12, fig.height=6}
+pathways <- source.TFs
+listGSEA.coll.source <- lapply(
+  names(ranks.topics), \(x) {
+    fgseaRes <- fgsea(
+      pathways, 
+      stats = ranks.topics[[x]], 
+      eps = 0, 
+      minSize  = 15,
+      maxSize  = 500
+    )
+    topUp <- fgseaRes[NES > 0][head(order(padj), n = 10), pathway]
+    topDown <- fgseaRes[NES < 0][head(order(padj), n = 10), pathway]
+    topAll <- c(topUp, rev(topDown))
+    grid.newpage()
+    grDevices::dev.interactive()
+    print(
+      plotGseaTable(
+        pathways[topAll], ranks.topics[[x]], fgseaRes, gseaParam = 0.5
+      )
+    )
+    return(fgseaRes)
+    # p
+    # grid.draw(p)
+  }  
+) %>% setNames(names(ranks.topics))
+```
+
+
+```{r}
+pathways.sig <- listGSEA.coll.source %>% map(
+  \(x) {
+    x %>% filter(padj <= 0.01) %>% pull(pathway)
+  }
+) %>% unlist() %>% unique()
+
+df.source.GSEA <- names(listGSEA.coll.source) %>% lapply(
+  \(x) {
+    listGSEA.coll.source[[x]] %>% filter(pathway %in% pathways.sig) %>% 
+      select(pathway, NES, padj) %>% mutate(topic = x)
+  }
+) %>% do.call(rbind, .)
+```
+
+
+```{r}
+mm.heatmap.NES <- df.source.GSEA %>% 
+  reshape2::acast(pathway ~ topic, value.var = "NES") 
+mm.heatmap.NES[is.na(mm.heatmap.NES)] <- 0
+mm.heatmap.NES <- mm.heatmap.NES[, levels.order.topics]
+mm.heatmap.padj <- df.source.GSEA %>% 
+  reshape2::acast(pathway ~ topic, value.var = "padj") 
+mm.heatmap.padj[is.na(mm.heatmap.padj)] <- 1
+mm.heatmap.padj <- mm.heatmap.padj[, levels.order.topics]
+```
+
+
+```{r, fig.height=12, fig.width=8}
+Heatmap(
+  mm.heatmap.NES,
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(130, "mm"),
+  heatmap_height = unit(250, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          mm.heatmap.padj[i, j] > 0.05 ~ "",
+          mm.heatmap.padj[i, j] <= 0.001 ~ "****",
+          mm.heatmap.padj[i, j] <= 0.005 ~ "***",
+          mm.heatmap.padj[i, j] <= 0.01 ~ "**",
+          mm.heatmap.padj[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+
+```{r, fig.width=12, fig.height=6}
+pathways <- target.TFs
+listGSEA.coll.target <- lapply(
+  names(ranks.topics), \(x) {
+    fgseaRes <- fgsea(
+      pathways, 
+      stats = ranks.topics[[x]], 
+      eps = 0, 
+      minSize  = 15,
+      maxSize  = 500
+    )
+    topUp <- fgseaRes[NES > 0][head(order(padj), n = 10), pathway]
+    topDown <- fgseaRes[NES < 0][head(order(padj), n = 10), pathway]
+    topAll <- c(topUp, rev(topDown))
+    grid.newpage()
+    grDevices::dev.interactive()
+    print(
+      plotGseaTable(
+        pathways[topAll], ranks.topics[[x]], fgseaRes, gseaParam = 0.5
+      )
+    )
+    return(fgseaRes)
+    # p
+    # grid.draw(p)
+  }  
+) %>% setNames(names(ranks.topics))
+```
+
+
+```{r}
+pathways.sig <- listGSEA.coll.target %>% map(
+  \(x) {
+    x %>% filter(padj <= 0.05) %>% pull(pathway)
+  }
+) %>% unlist() %>% unique()
+
+df.target.GSEA <- names(listGSEA.coll.target) %>% lapply(
+  \(x) {
+    listGSEA.coll.target[[x]] %>% filter(pathway %in% pathways.sig) %>% 
+      select(pathway, NES, padj) %>% mutate(topic = x)
+  }
+) %>% do.call(rbind, .)
+```
+
+
+```{r}
+mm.heatmap.NES <- df.target.GSEA %>% 
+  reshape2::acast(pathway ~ topic, value.var = "NES") 
+mm.heatmap.NES[is.na(mm.heatmap.NES)] <- 0
+
+mm.heatmap.padj <- df.target.GSEA %>% 
+  reshape2::acast(pathway ~ topic, value.var = "padj") 
+mm.heatmap.padj[is.na(mm.heatmap.padj)] <- 1
+```
+
+
+```{r, fig.height=6, fig.width=8}
+Heatmap(
+  mm.heatmap.NES,
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = TRUE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(130, "mm"),
+  heatmap_height = unit(80, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          mm.heatmap.padj[i, j] > 0.05 ~ "",
+          mm.heatmap.padj[i, j] <= 0.001 ~ "****",
+          mm.heatmap.padj[i, j] <= 0.005 ~ "***",
+          mm.heatmap.padj[i, j] <= 0.01 ~ "**",
+          mm.heatmap.padj[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+
+
+## ORA of clusters (using raw cell importances)
+
+```{r}
+topic.ora <- topic.assignment.df %>% group_split(topic) %>% 
+  map(\(x) x %>% pull(Gene)) %>% 
+  setNames(levels.order.topics)
+```
+
+```{r}
+genesMetadata.Filt <- genesMetadata[genesMetadata$SYMBOL %in% colnames(counts), ]
+```
+
+#### GO terms
+
+```{r}
+genesMetadata.Filt <- genesMetadata %>% filter(SYMBOL %in% topic.assignment.df[["Gene"]])
+```
+
+
+```{r}
+if (file.exists(file.path(objectsPath, "logFC1.resGroupsGO.logFC.fastTopic.k.10.rds"))) {
+  resGroupsGO <- readRDS(file.path(objectsPath, "logFC1.resGroupsGO.logFC.fastTopic.k.10.rds"))
+} else {
+  resGroupsGO <- lapply(
+    X = seq_along(topic.ora), FUN = function(genesPos) {
+      genesENSEMBL <- genesMetadata$ENSEMBL[match(
+        topic.ora[[genesPos]], genesMetadata$SYMBOL
+      )] 
+      cc <- clusterProfiler::enrichGO(
+        gene = genesENSEMBL,
+        # universe = universe,
+        OrgDb = "org.Mm.eg.db", 
+        keyType = 'ENSEMBL',
+        readable = T,
+        ont = "ALL", 
+        universe = genesMetadata.Filt$ENSEMBL,
+        pvalueCutoff = 0.05, 
+        qvalueCutoff = 0.05
+      )    
+      return(cc)
+    }
+  )
+  names(resGroupsGO) <- names(topic.ora)
+  saveRDS(
+    resGroupsGO, file.path(objectsPath, "logFC1.resGroupsGO.logFC.fastTopic.k.10.rds")
+  )
+}
+```
+
+
+```{r, fig.height=5.5, fig.width=7}
+for (i in seq_along(resGroupsGO)) {
+  if (nrow(resGroupsGO[[i]]@result) == 0) {
+    message(paste0("Cluster ", i, " has no signifcant genesets"))
+    next
+  }
+  print(barplot(
+    resGroupsGO[[i]], 
+    # drop = TRUE, 
+    showCategory = 15, 
+    title = paste0("GO terms (", names(resGroupsGO)[i], ")"),
+    font.size = 8
+  ) + theme(plot.title = element_text(face = "bold")))
+}
+
+```
+
+```{r}
+df.MSigDB.GO <- map(
+  names(resGroupsGO), \(cluster) {
+    # res <- simplify(
+    #   resGroupsGO[[cluster]], cutoff = 0.7, by = "p.adjust", select_fun = min
+    # )
+    resGroupsGO[[cluster]]@result %>% mutate(
+      topic = factor(
+        cluster, levels = levels.order.topics
+      )
+    )
+  }
+) %>% do.call(rbind, .) 
+```
+
+```{r}
+mm.heatmap.ORA <- df.MSigDB.GO %>% 
+  reshape2::acast(Description ~ topic, value.var = "p.adjust") 
+mm.heatmap.ORA[is.na(mm.heatmap.ORA)] <- 1
+mm.heatmap.ORA.sig <- mm.heatmap.ORA[apply(mm.heatmap.ORA <= 0.05, 1, any), ]
+mm.heatmap.ORA.sig <- -log10(mm.heatmap.ORA.sig)
+rownames(mm.heatmap.ORA.sig) <- gsub("HALLMARK_", "", rownames(mm.heatmap.ORA.sig))
+```
+
+
+
+<!-- ```{r, fig.height=80, fig.width=8} -->
+<!-- Heatmap( -->
+<!--   mm.heatmap.ORA.sig, -->
+<!--   column_title = "ORA", -->
+<!--   row_names_gp = gpar(fontsize = 8), -->
+<!--   column_dend_reorder = FALSE, -->
+<!--   column_names_gp = gpar(fontsize = 8),  -->
+<!--   name = "-log(qvalue)", -->
+<!--   column_title_gp = gpar(fontface = "bold"),  -->
+<!--   cluster_columns = FALSE,  -->
+<!--   cluster_rows = TRUE, -->
+<!--   show_row_dend = TRUE,  -->
+<!--   show_column_dend = FALSE, -->
+<!--   # top_annotation = ha, -->
+<!--   # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"), -->
+<!--   heatmap_legend_param = list( -->
+<!--     legend_height = unit(2, "cm"), -->
+<!--     legend_width = unit(1, "mm"), border = "black" -->
+<!--   ), -->
+<!--   border_gp = gpar(col = "black"), -->
+<!--   row_title = NULL, -->
+<!--   heatmap_width = unit(110, "mm"), -->
+<!--   heatmap_height = unit(1860, "mm"), -->
+<!--   col = circlize::colorRamp2( -->
+<!--     c( -->
+<!--       0,  -->
+<!--       -log10(0.05),  -->
+<!--       quantile(mm.heatmap.ORA.sig, 0.99) -->
+<!--     ),  -->
+<!--     c("white", "#9e9ee8", "#090994") -->
+<!--   ), -->
+<!--   rect_gp = gpar(col = "black", lwd = 0.3) -->
+<!-- ) -->
+<!-- ``` -->
+
+
+```{r}
+mm.heatmap.ORA <- df.MSigDB.GO %>% group_by(topic) %>% 
+  slice_max(desc(p.adjust), n = 20) %>% 
+  reshape2::acast(Description ~ topic, value.var = "p.adjust") 
+mm.heatmap.ORA[is.na(mm.heatmap.ORA)] <- 1
+mm.heatmap.ORA.sig <- mm.heatmap.ORA[apply(mm.heatmap.ORA <= 0.05, 1, any), ]
+mm.heatmap.ORA.sig <- -log10(mm.heatmap.ORA.sig)
+rownames(mm.heatmap.ORA.sig) <- gsub("HALLMARK_", "", rownames(mm.heatmap.ORA.sig))
+```
+
+
+```{r, fig.height=18, fig.width=8}
+Heatmap(
+  mm.heatmap.ORA.sig,
+  column_title = "ORA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "-log(qvalue)",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(110, "mm"),
+  heatmap_height = unit(420, "mm"),
+  col = circlize::colorRamp2(
+    c(
+      0, 
+      -log10(0.05), 
+      quantile(mm.heatmap.ORA.sig, 0.99)
+    ), 
+    c("white", "#9e9ee8", "#090994")
+  ),
+  rect_gp = gpar(col = "black", lwd = 0.3)
+)
+```
+
+
+#### KEGG
+
+```{r}
+genes <- suppressMessages(
+  AnnotationDbi::mapIds(
+    org.Mm.eg.db, 
+    keys = genesMetadata$SYMBOL, 
+    column = "REFSEQ",
+    keytype = "SYMBOL", 
+    multiVals = 'first'
+  )
+)
+genesAnnoDbi <- stack(genes)
+colnames(genesAnnoDbi) <- c("UNIPROT", "SYMBOL")
+```
+
+```{r}
+tab <- getGeneKEGGLinks(species = "mmu")
+tab$Symbol <- mapIds(
+  org.Mm.eg.db, tab$GeneID,
+  column = "SYMBOL", keytype = "ENTREZID"
+) 
+namesPathways <- getKEGGPathwayNames(species="mmu")
+rownames(namesPathways) <- namesPathways$PathwayID
+listKegg <- split(tab, f = tab$PathwayID)
+names(listKegg) <- namesPathways[gsub(
+  pattern = "path:", replacement = "", x = names(listKegg)
+), "Description"] %>% 
+  gsub(pattern = " - Mus musculus (house mouse)", replacement = "", x = ., fixed = T)
+listKeggmod <- lapply(listKegg, function(x) x[["Symbol"]])
+```
+
+
+```{r}
+term2geneKegg <- tab %>% mutate(
+  pathway_name = namesPathways[gsub(pattern = "path:", replacement = "", x = tab$PathwayID), "Description"] %>% 
+   gsub(pattern = " - Mus musculus (house mouse)", replacement = "", x = ., fixed = T)
+) %>% select(pathway_name, Symbol)
+```
+
+
+```{r}
+resGroupsKEGG <- lapply(
+  X = seq_along(topic.ora), FUN = function(genesPos) {
+    clusterProfiler::enricher(
+      gene = topic.ora[[genesPos]],
+      universe = colnames(counts),
+      pvalueCutoff = 0.05, 
+      qvalueCutoff = 0.1,
+      TERM2GENE = term2geneKegg
+    )    
+  }
+)
+names(resGroupsKEGG) <- names(topic.ora)
+```
+
+
+```{r, fig.height=5, fig.width=7}
+for (i in seq_along(resGroupsKEGG)) {
+  if (!dim(resGroupsKEGG[[i]])[1] == 0) {
+    print(barplot(
+      resGroupsKEGG[[i]], 
+      # drop = TRUE, 
+      showCategory = 20, 
+      title = paste0("KEGG pathways (", names(resGroupsKEGG)[i], ")"),
+      font.size = 8
+    ) + theme(plot.title = element_text(face = "bold")))  
+  }
+}
+```
+
+```{r}
+df.MSigDB.KEGG <- map(
+  names(resGroupsKEGG), \(cluster) {
+    resGroupsKEGG[[cluster]]@result %>% 
+      mutate(
+        topic = factor(
+          cluster, levels = levels.order.topics
+        )
+      )
+  }
+) %>% do.call(rbind, .) 
+```
+
+```{r}
+mm.heatmap.ORA <- df.MSigDB.KEGG %>% 
+  reshape2::acast(Description ~ topic, value.var = "qvalue") 
+mm.heatmap.ORA[is.na(mm.heatmap.ORA)] <- 1
+mm.heatmap.ORA.sig <- mm.heatmap.ORA[apply(mm.heatmap.ORA <= 0.05, 1, any), ]
+mm.heatmap.ORA.sig <- -log10(mm.heatmap.ORA.sig)
+rownames(mm.heatmap.ORA.sig) <- gsub("HALLMARK_", "", rownames(mm.heatmap.ORA.sig))
+```
+
+```{r, fig.height=7, fig.width=8}
+Heatmap(
+  mm.heatmap.ORA.sig,
+  column_title = "ORA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "-log(qvalue)",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(110, "mm"),
+  heatmap_height = unit(160, "mm"),
+  col = circlize::colorRamp2(
+    c(
+      0, 
+      -log10(0.05), 
+      quantile(mm.heatmap.ORA.sig, 0.99)
+    ), 
+    c("white", "#9e9ee8", "#090994")
+  )
+)
+```
+
+
+#### MSigDB
+
+
+##### HALLMARK
+
+```{r, eval = FALSE}
+list.msigdn.genesets
+```
+
+
+```{r}
+universe <- topic.assignment.df[["Gene"]]
+resGroupsMSigDB <- lapply(
+  X = seq_along(topic.ora), FUN = function(genesPos) {
+    res <- clusterProfiler::enricher(
+      gene = topic.ora[[genesPos]],
+      TERM2GENE = msigdb.mm.H.df[, c(2, 1)],
+      pvalueCutoff = 0.05, 
+      qvalueCutoff = 0.1,
+      universe = universe
+    ) 
+    return(res)
+  }
+)
+names(resGroupsMSigDB) <- names(topic.ora)
+```
+
+
+```{r, fig.height=5, fig.width=7}
+for (i in seq_along(resGroupsMSigDB)) {
+  if (!dim(resGroupsMSigDB[[i]])[1] == 0) {
+    print(barplot(
+      resGroupsMSigDB[[i]],
+      # drop = TRUE,
+      showCategory = 15,
+      title = paste0("MSigDB H (", names(resGroupsMSigDB)[i], ")"),
+      font.size = 8
+    ) + theme(plot.title = element_text(face = "bold")))
+  }  
+}
+```
+
+
+```{r}
+df.MSigDB.H <- map(
+  names(resGroupsMSigDB), \(cluster) {
+    resGroupsMSigDB[[cluster]]@result %>% mutate(
+      topic = factor(
+        cluster, levels = levels.order.topics
+      )
+    )
+  }
+) %>% do.call(rbind, .) 
+```
+
+```{r}
+mm.heatmap.ORA <- df.MSigDB.H %>% 
+  reshape2::acast(Description ~ topic, value.var = "qvalue") 
+mm.heatmap.ORA[is.na(mm.heatmap.ORA)] <- 1
+mm.heatmap.ORA.sig <- mm.heatmap.ORA[apply(mm.heatmap.ORA <= 0.05, 1, any), ]
+mm.heatmap.ORA.sig <- -log10(mm.heatmap.ORA.sig)
+rownames(mm.heatmap.ORA.sig) <- gsub("HALLMARK_", "", rownames(mm.heatmap.ORA.sig))
+```
+
+```{r, fig.height=4, fig.width=8}
+Heatmap(
+  mm.heatmap.ORA.sig,
+  column_title = "ORA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "-log(qvalue)",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = FALSE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(110, "mm"),
+  heatmap_height = unit(80, "mm"),
+  col = circlize::colorRamp2(
+    c(
+      0, 
+      -log10(0.05), 
+      quantile(mm.heatmap.ORA.sig, 0.99)
+    ), 
+    c("white", "#9e9ee8", "#090994")
+  )
+)
+```
+
+
+##### REACTOME
+
+```{r}
+universe <- topic.assignment.df[["Gene"]]
+resGroupsMSigDB <- lapply(
+  X = seq_along(topic.ora), FUN = function(genesPos) {
+    res <- clusterProfiler::enricher(
+      gene = topic.ora[[genesPos]],
+      TERM2GENE = list.msigdn.genesets[["CP:REACTOME"]][[2]],
+      pvalueCutoff = 0.05, 
+      qvalueCutoff = 0.1,
+      universe = universe
+    ) 
+    return(res)
+  }
+)
+names(resGroupsMSigDB) <- names(topic.ora)
+```
+
+
+```{r, fig.height=5, fig.width=7}
+for (i in seq_along(resGroupsMSigDB)) {
+  if (!dim(resGroupsMSigDB[[i]])[1] == 0) {
+    print(barplot(
+      resGroupsMSigDB[[i]],
+      # drop = TRUE,
+      showCategory = 15,
+      title = paste0("MSigDB H (", names(resGroupsMSigDB)[i], ")"),
+      font.size = 8
+    ) + theme(plot.title = element_text(face = "bold")))
+  }  
+}
+```
+
+
+```{r}
+df.MSigDB.H <- map(
+  names(resGroupsMSigDB), \(cluster) {
+    resGroupsMSigDB[[cluster]]@result %>% mutate(
+      topic = factor(
+        cluster, levels = levels.order.topics
+      )
+    )
+  }
+) %>% do.call(rbind, .) 
+```
+
+```{r}
+mm.heatmap.ORA <- df.MSigDB.H %>% 
+  reshape2::acast(Description ~ topic, value.var = "qvalue") 
+mm.heatmap.ORA[is.na(mm.heatmap.ORA)] <- 1
+mm.heatmap.ORA.sig <- mm.heatmap.ORA[apply(mm.heatmap.ORA <= 0.05, 1, any), ]
+mm.heatmap.ORA.sig <- -log10(mm.heatmap.ORA.sig)
+rownames(mm.heatmap.ORA.sig) <- gsub("HALLMARK_", "", rownames(mm.heatmap.ORA.sig))
+```
+
+```{r, fig.height=4, fig.width=8}
+Heatmap(
+  mm.heatmap.ORA.sig,
+  column_title = "ORA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "-log(qvalue)",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = FALSE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(110, "mm"),
+  heatmap_height = unit(80, "mm"),
+  col = circlize::colorRamp2(
+    c(
+      0, 
+      -log10(0.05), 
+      quantile(mm.heatmap.ORA.sig, 0.99)
+    ), 
+    c("white", "#9e9ee8", "#090994")
+  )
+)
+```
+
+##### WIKIPATHWAYS
+
+```{r}
+universe <- topic.assignment.df[["Gene"]]
+resGroupsMSigDB <- lapply(
+  X = seq_along(topic.ora), FUN = function(genesPos) {
+    res <- clusterProfiler::enricher(
+      gene = topic.ora[[genesPos]],
+      TERM2GENE = list.msigdn.genesets[["CP:WIKIPATHWAYS"]][[2]],
+      pvalueCutoff = 0.05, 
+      qvalueCutoff = 0.1,
+      universe = universe
+    ) 
+    return(res)
+  }
+)
+names(resGroupsMSigDB) <- names(topic.ora)
+```
+
+
+```{r, fig.height=5, fig.width=7}
+for (i in seq_along(resGroupsMSigDB)) {
+  if (!dim(resGroupsMSigDB[[i]])[1] == 0) {
+    print(barplot(
+      resGroupsMSigDB[[i]],
+      # drop = TRUE,
+      showCategory = 15,
+      title = paste0("MSigDB H (", names(resGroupsMSigDB)[i], ")"),
+      font.size = 8
+    ) + theme(plot.title = element_text(face = "bold")))
+  }  
+}
+```
+
+
+```{r}
+df.MSigDB.H <- map(
+  names(resGroupsMSigDB), \(cluster) {
+    resGroupsMSigDB[[cluster]]@result %>% mutate(
+      topic = factor(
+        cluster, levels = levels.order.topics
+      )
+    )
+  }
+) %>% do.call(rbind, .) 
+```
+
+```{r}
+mm.heatmap.ORA <- df.MSigDB.H %>% 
+  reshape2::acast(Description ~ topic, value.var = "qvalue") 
+mm.heatmap.ORA[is.na(mm.heatmap.ORA)] <- 1
+mm.heatmap.ORA.sig <- mm.heatmap.ORA[apply(mm.heatmap.ORA <= 0.05, 1, any), ]
+mm.heatmap.ORA.sig <- -log10(mm.heatmap.ORA.sig)
+rownames(mm.heatmap.ORA.sig) <- gsub("HALLMARK_", "", rownames(mm.heatmap.ORA.sig))
+```
+
+```{r, fig.height=4, fig.width=8}
+Heatmap(
+  mm.heatmap.ORA.sig,
+  column_title = "ORA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "-log(qvalue)",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = FALSE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(110, "mm"),
+  heatmap_height = unit(80, "mm"),
+  col = circlize::colorRamp2(
+    c(
+      0, 
+      -log10(0.05), 
+      quantile(mm.heatmap.ORA.sig, 0.99)
+    ), 
+    c("white", "#9e9ee8", "#090994")
+  )
+)
+```
+
+
+##### BIOCARTA
+
+```{r}
+universe <- topic.assignment.df[["Gene"]]
+resGroupsMSigDB <- lapply(
+  X = seq_along(topic.ora), FUN = function(genesPos) {
+    res <- clusterProfiler::enricher(
+      gene = topic.ora[[genesPos]],
+      TERM2GENE = list.msigdn.genesets[["CP:BIOCARTA"]][[2]],
+      pvalueCutoff = 0.05, 
+      qvalueCutoff = 0.1,
+      universe = universe
+    ) 
+    return(res)
+  }
+)
+names(resGroupsMSigDB) <- names(topic.ora)
+```
+
+
+```{r, fig.height=5, fig.width=7}
+for (i in seq_along(resGroupsMSigDB)) {
+  if (!dim(resGroupsMSigDB[[i]])[1] == 0) {
+    print(barplot(
+      resGroupsMSigDB[[i]],
+      # drop = TRUE,
+      showCategory = 15,
+      title = paste0("MSigDB H (", names(resGroupsMSigDB)[i], ")"),
+      font.size = 8
+    ) + theme(plot.title = element_text(face = "bold")))
+  }  
+}
+```
+
+
+```{r}
+df.MSigDB.H <- map(
+  names(resGroupsMSigDB), \(cluster) {
+    resGroupsMSigDB[[cluster]]@result %>% mutate(
+      topic = factor(
+        cluster, levels = levels.order.topics
+      )
+    )
+  }
+) %>% do.call(rbind, .) 
+```
+
+```{r}
+mm.heatmap.ORA <- df.MSigDB.H %>% 
+  reshape2::acast(Description ~ topic, value.var = "qvalue") 
+mm.heatmap.ORA[is.na(mm.heatmap.ORA)] <- 1
+mm.heatmap.ORA.sig <- mm.heatmap.ORA[apply(mm.heatmap.ORA <= 0.05, 1, any), ]
+mm.heatmap.ORA.sig <- -log10(mm.heatmap.ORA.sig)
+rownames(mm.heatmap.ORA.sig) <- gsub("HALLMARK_", "", rownames(mm.heatmap.ORA.sig))
+```
+
+```{r, fig.height=4, fig.width=8}
+Heatmap(
+  mm.heatmap.ORA.sig,
+  column_title = "ORA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "-log(qvalue)",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = FALSE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(110, "mm"),
+  heatmap_height = unit(80, "mm"),
+  col = circlize::colorRamp2(
+    c(
+      0, 
+      -log10(0.05), 
+      quantile(mm.heatmap.ORA.sig, 0.99)
+    ), 
+    c("white", "#9e9ee8", "#090994")
+  )
+)
+```
+
+
+
+#### CollecTRI
+
+Both kind of analyses make sense: 
+
+* source.TFs: if there is an enrichment in a specific topic, that could mean that there are many genes that might be regulated by that TF in that cluster. 
+* target.TFs: on the other way around, if there is an enrichment of TF regulating a targeet gene, that means that there are many TF that possibly are regulating that gene at some point (and might be in the same cluster) 
+
+```{r}
+universe <- colnames(counts)
+res.Targets.CollecTRI <- lapply(
+  X = seq_along(topic.ora), FUN = function(genesPos) {
+    res <- clusterProfiler::enricher(
+      gene = topic.ora[[genesPos]],
+      TERM2GENE = target.TFs.df,
+      pvalueCutoff = 0.05, 
+      qvalueCutoff = 0.1,
+      universe = universe
+    )
+  }
+)
+names(res.Targets.CollecTRI) <- names(topic.ora)
+```
+
+```{r, fig.height=5, fig.width=7}
+for (i in seq_along(res.Targets.CollecTRI)) {
+  if (!dim(res.Targets.CollecTRI[[i]])[1] == 0) {
+    print(barplot(
+      res.Targets.CollecTRI[[i]],
+      # drop = TRUE,
+      showCategory = 15,
+      title = paste0("COllectri", names(res.Targets.CollecTRI)[i], ")"),
+      font.size = 8
+    ) + theme(plot.title = element_text(face = "bold")))
+  }  
+}
+
+```
+
+
+
+
+```{r}
+res.Source.CollecTRI <- lapply(
+  X = seq_along(topic.ora), FUN = function(genesPos) {
+    res <- clusterProfiler::enricher(
+      gene = topic.ora[[genesPos]],
+      TERM2GENE = source.TFs.df,
+      pvalueCutoff = 0.05, 
+      qvalueCutoff = 0.1,
+      universe = universe
+    )
+  }
+)
+names(res.Source.CollecTRI) <- names(topic.ora)
+```
+
+```{r, fig.height=5, fig.width=7}
+for (i in seq_along(res.Source.CollecTRI)) {
+  if (!dim(res.Source.CollecTRI[[i]])[1] == 0) {
+    print(barplot(
+      res.Source.CollecTRI[[i]],
+      # drop = TRUE,
+      showCategory = 15,
+      title = paste("COllectri", names(res.Source.CollecTRI)[i]),
+      font.size = 8
+    ) + theme(plot.title = element_text(face = "bold")))
+  }  
+}
+
+```
+
+```{r}
+df.MSigDB.source.CT <- map(
+  names(res.Source.CollecTRI), \(cluster) {
+    res.Source.CollecTRI[[cluster]]@result %>% mutate(
+      topic = factor(
+        cluster, levels = levels.order.topics
+      )
+    )
+  }
+) %>% do.call(rbind, .) 
+```
+
+```{r}
+mm.heatmap.ORA <- df.MSigDB.source.CT %>% 
+  reshape2::acast(Description ~ topic, value.var = "p.adjust") 
+mm.heatmap.ORA[is.na(mm.heatmap.ORA)] <- 1
+mm.heatmap.ORA.sig <- mm.heatmap.ORA[apply(mm.heatmap.ORA <= 0.05, 1, any), ]
+mm.heatmap.ORA.sig <- -log10(mm.heatmap.ORA.sig)
+rownames(mm.heatmap.ORA.sig) <- gsub("HALLMARK_", "", rownames(mm.heatmap.ORA.sig))
+```
+
+```{r, fig.height=8, fig.width=8}
+Heatmap(
+  mm.heatmap.ORA.sig,
+  column_title = "ORA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "-log(qvalue)",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(90, "mm"),
+  heatmap_height = unit(150, "mm"),
+  col = circlize::colorRamp2(
+    c(
+      0, 
+      -log10(0.05), 
+      quantile(mm.heatmap.ORA.sig, 0.99)
+    ), 
+    c("white", "#9e9ee8", "#090994")
+  )
+)
+```
+
+
+## ORA of clusters (using z-scores) 
+
+```{r}
+idx.cols <- gsub("k", "", as.character(topic.assignment.df.2[[2]])) %>% as.numeric()
+topic.assignment.df.2 <- apply(zscores.matrix, 1, \(x) which.max(x)) %>% 
+  tibble::enframe(name = "Gene", value = "topic") %>% 
+  mutate(
+    topic = factor(paste0("k", topic), levels = levels.order.topics),
+    zscores = sapply(
+      1:length(idx.cols), 
+      \(x) {
+        zscores.matrix[idx.rows[x], idx.cols[x]]
+      }
+    )
+  )
+# zscores.matrix[topic.assignment.df.2[[1]], topic.assignment.df.2[[2]] %>% as.character()]
+# idx.cols <- which(as.character(topic.assignment.df.2[[2]]) == colnames(zscores.matrix))
+# topic.assignment.vec <- topic.assignment.df %>% tibble::deframe()
+```
+
+```{r}
+topic.assignment.df <- apply(zscores.matrix, 1, \(x) which.max(x)) %>% 
+  tibble::enframe(name = "Gene", value = "topic") %>% 
+  mutate(topic = factor(paste0("k", topic), levels = paste0("k", 1:10)))
+topic.assignment.vec <- topic.assignment.df %>% tibble::deframe()
+```
+
+```{r}
+topic.ora <- topic.assignment.df %>% group_split(topic) %>% 
+  map(\(x) x %>% pull(Gene)) %>% 
+  setNames(levels.order.topics)
+```
+
+
+#### GO terms
+
+```{r}
+genesMetadata.Filt <- genesMetadata %>% filter(SYMBOL %in% topic.assignment.df[["Gene"]])
+```
+
+
+```{r}
+if (file.exists(file.path(objectsPath, "logFC1.resGroupsGO.logFC.fastTopic.k.10.ZSCORE.rds"))) {
+  resGroupsGO <- readRDS(file.path(objectsPath, "logFC1.resGroupsGO.logFC.fastTopic.k.10.ZSCORE.rds"))
+} else {
+  resGroupsGO <- lapply(
+    X = seq_along(topic.ora), FUN = function(genesPos) {
+      genesENSEMBL <- genesMetadata$ENSEMBL[match(
+        topic.ora[[genesPos]], genesMetadata$SYMBOL
+      )] 
+      cc <- clusterProfiler::enrichGO(
+        gene = genesENSEMBL,
+        # universe = universe,
+        OrgDb = "org.Mm.eg.db", 
+        keyType = 'ENSEMBL',
+        readable = T,
+        ont = "ALL", 
+        universe = genesMetadata.Filt$ENSEMBL,
+        pvalueCutoff = 0.05, 
+        qvalueCutoff = 0.05
+      )    
+      return(cc)
+    }
+  )
+  names(resGroupsGO) <- names(topic.ora)
+  saveRDS(
+    resGroupsGO, file.path(objectsPath, "logFC1.resGroupsGO.logFC.fastTopic.k.10.ZSCORE.rds")
+  )
+}
+```
+
+
+```{r, fig.height=5.5, fig.width=7}
+for (i in seq_along(resGroupsGO)) {
+  if (nrow(resGroupsGO[[i]]@result) == 0) {
+    message(paste0("Cluster ", i, " has no signifcant genesets"))
+    next
+  }
+  print(barplot(
+    resGroupsGO[[i]], 
+    # drop = TRUE, 
+    showCategory = 15, 
+    title = paste0("GO terms (", names(resGroupsGO)[i], ")"),
+    font.size = 8
+  ) + theme(plot.title = element_text(face = "bold")))
+}
+
+```
+
+```{r}
+df.MSigDB.GO <- map(
+  names(resGroupsGO), \(cluster) {
+    # res <- simplify(
+    #   resGroupsGO[[cluster]], cutoff = 0.7, by = "p.adjust", select_fun = min
+    # )
+    resGroupsGO[[cluster]]@result %>% mutate(
+      topic = factor(
+        cluster, levels = levels.order.topics
+      )
+    )
+  }
+) %>% do.call(rbind, .) 
+```
+
+```{r}
+mm.heatmap.ORA <- df.MSigDB.GO %>% 
+  reshape2::acast(Description ~ topic, value.var = "p.adjust") 
+mm.heatmap.ORA[is.na(mm.heatmap.ORA)] <- 1
+mm.heatmap.ORA.sig <- mm.heatmap.ORA[apply(mm.heatmap.ORA <= 0.05, 1, any), ]
+mm.heatmap.ORA.sig <-
+rownames(mm.heatmap.ORA.sig) <- gsub("HALLMARK_", "", rownames(mm.heatmap.ORA.sig))
+```
+
+
+
+<!-- ```{r, fig.height=80, fig.width=8} -->
+<!-- Heatmap( -->
+<!--   mm.heatmap.ORA.sig, -->
+<!--   column_title = "ORA", -->
+<!--   row_names_gp = gpar(fontsize = 8), -->
+<!--   column_dend_reorder = FALSE, -->
+<!--   column_names_gp = gpar(fontsize = 8),  -->
+<!--   name = "-log(qvalue)", -->
+<!--   column_title_gp = gpar(fontface = "bold"),  -->
+<!--   cluster_columns = FALSE,  -->
+<!--   cluster_rows = TRUE, -->
+<!--   show_row_dend = TRUE,  -->
+<!--   show_column_dend = FALSE, -->
+<!--   # top_annotation = ha, -->
+<!--   # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"), -->
+<!--   heatmap_legend_param = list( -->
+<!--     legend_height = unit(2, "cm"), -->
+<!--     legend_width = unit(1, "mm"), border = "black" -->
+<!--   ), -->
+<!--   border_gp = gpar(col = "black"), -->
+<!--   row_title = NULL, -->
+<!--   heatmap_width = unit(110, "mm"), -->
+<!--   heatmap_height = unit(1860, "mm"), -->
+<!--   col = circlize::colorRamp2( -->
+<!--     c( -->
+<!--       0,  -->
+<!--       -log10(0.05),  -->
+<!--       quantile(mm.heatmap.ORA.sig, 0.99) -->
+<!--     ),  -->
+<!--     c("white", "#9e9ee8", "#090994") -->
+<!--   ), -->
+<!--   rect_gp = gpar(col = "black", lwd = 0.3) -->
+<!-- ) -->
+<!-- ``` -->
+
+
+```{r}
+mm.heatmap.ORA <- df.MSigDB.GO %>% group_by(topic) %>% 
+  slice_max(desc(p.adjust), n = 20) %>% 
+  reshape2::acast(Description ~ topic, value.var = "p.adjust") 
+mm.heatmap.ORA[is.na(mm.heatmap.ORA)] <- 1
+mm.heatmap.ORA.sig <- mm.heatmap.ORA[apply(mm.heatmap.ORA <= 0.05, 1, any), ]
+mm.heatmap.ORA.sig <- -log10(mm.heatmap.ORA.sig)
+rownames(mm.heatmap.ORA.sig) <- gsub("HALLMARK_", "", rownames(mm.heatmap.ORA.sig))
+```
+
+
+```{r, fig.height=18, fig.width=8}
+Heatmap(
+  mm.heatmap.ORA.sig,
+  column_title = "ORA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "-log(qvalue)",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(110, "mm"),
+  heatmap_height = unit(420, "mm"),
+  col = circlize::colorRamp2(
+    c(
+      0, 
+      -log10(0.05), 
+      quantile(mm.heatmap.ORA.sig, 0.99)
+    ), 
+    c("white", "#9e9ee8", "#090994")
+  ),
+  rect_gp = gpar(col = "black", lwd = 0.3)
+)
+```
+
+
+#### KEGG
+
+```{r}
+genes <- suppressMessages(
+  AnnotationDbi::mapIds(
+    org.Mm.eg.db, 
+    keys = genesMetadata$SYMBOL, 
+    column = "REFSEQ",
+    keytype = "SYMBOL", 
+    multiVals = 'first'
+  )
+)
+genesAnnoDbi <- stack(genes)
+colnames(genesAnnoDbi) <- c("UNIPROT", "SYMBOL")
+```
+
+```{r}
+tab <- getGeneKEGGLinks(species = "mmu")
+tab$Symbol <- mapIds(
+  org.Mm.eg.db, tab$GeneID,
+  column = "SYMBOL", keytype = "ENTREZID"
+) 
+namesPathways <- getKEGGPathwayNames(species="mmu")
+rownames(namesPathways) <- namesPathways$PathwayID
+listKegg <- split(tab, f = tab$PathwayID)
+names(listKegg) <- namesPathways[gsub(
+  pattern = "path:", replacement = "", x = names(listKegg)
+), "Description"] %>% 
+  gsub(pattern = " - Mus musculus (house mouse)", replacement = "", x = ., fixed = T)
+listKeggmod <- lapply(listKegg, function(x) x[["Symbol"]])
+```
+
+
+```{r}
+term2geneKegg <- tab %>% mutate(
+  pathway_name = namesPathways[gsub(pattern = "path:", replacement = "", x = tab$PathwayID), "Description"] %>% 
+   gsub(pattern = " - Mus musculus (house mouse)", replacement = "", x = ., fixed = T)
+) %>% select(pathway_name, Symbol)
+```
+
+
+```{r}
+resGroupsKEGG <- lapply(
+  X = seq_along(topic.ora), FUN = function(genesPos) {
+    clusterProfiler::enricher(
+      gene = topic.ora[[genesPos]],
+      universe = colnames(counts),
+      pvalueCutoff = 0.05, 
+      qvalueCutoff = 0.1,
+      TERM2GENE = term2geneKegg
+    )    
+  }
+)
+names(resGroupsKEGG) <- names(topic.ora)
+```
+
+
+```{r, fig.height=5, fig.width=7}
+for (i in seq_along(resGroupsKEGG)) {
+  if (!dim(resGroupsKEGG[[i]])[1] == 0) {
+    print(barplot(
+      resGroupsKEGG[[i]], 
+      # drop = TRUE, 
+      showCategory = 20, 
+      title = paste0("KEGG pathways (", names(resGroupsKEGG)[i], ")"),
+      font.size = 8
+    ) + theme(plot.title = element_text(face = "bold")))  
+  }
+}
+```
+
+```{r}
+df.MSigDB.KEGG <- map(
+  names(resGroupsKEGG), \(cluster) {
+    resGroupsKEGG[[cluster]]@result %>% 
+      mutate(
+        topic = factor(
+          cluster, levels = levels.order.topics
+        )
+      )
+  }
+) %>% do.call(rbind, .) 
+```
+
+```{r}
+mm.heatmap.ORA <- df.MSigDB.KEGG %>% 
+  reshape2::acast(Description ~ topic, value.var = "qvalue") 
+mm.heatmap.ORA[is.na(mm.heatmap.ORA)] <- 1
+mm.heatmap.ORA.sig <- mm.heatmap.ORA[apply(mm.heatmap.ORA <= 0.05, 1, any), ]
+mm.heatmap.ORA.sig <- -log10(mm.heatmap.ORA.sig)
+rownames(mm.heatmap.ORA.sig) <- gsub("HALLMARK_", "", rownames(mm.heatmap.ORA.sig))
+```
+
+```{r, fig.height=7, fig.width=8}
+Heatmap(
+  mm.heatmap.ORA.sig,
+  column_title = "ORA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "-log(qvalue)",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(110, "mm"),
+  heatmap_height = unit(160, "mm"),
+  col = circlize::colorRamp2(
+    c(
+      0, 
+      -log10(0.05), 
+      quantile(mm.heatmap.ORA.sig, 0.99)
+    ), 
+    c("white", "#9e9ee8", "#090994")
+  )
+)
+```
+
+
+#### MSigDB
+
+
+##### HALLMARK
+
+```{r, eval = FALSE}
+list.msigdn.genesets
+```
+
+
+```{r}
+universe <- topic.assignment.df[["Gene"]]
+resGroupsMSigDB <- lapply(
+  X = seq_along(topic.ora), FUN = function(genesPos) {
+    res <- clusterProfiler::enricher(
+      gene = topic.ora[[genesPos]],
+      TERM2GENE = msigdb.mm.H.df[, c(2, 1)],
+      pvalueCutoff = 0.05, 
+      qvalueCutoff = 0.1,
+      universe = universe
+    ) 
+    return(res)
+  }
+)
+names(resGroupsMSigDB) <- names(topic.ora)
+```
+
+
+```{r, fig.height=5, fig.width=7}
+for (i in seq_along(resGroupsMSigDB)) {
+  if (!dim(resGroupsMSigDB[[i]])[1] == 0) {
+    print(barplot(
+      resGroupsMSigDB[[i]],
+      # drop = TRUE,
+      showCategory = 15,
+      title = paste0("MSigDB H (", names(resGroupsMSigDB)[i], ")"),
+      font.size = 8
+    ) + theme(plot.title = element_text(face = "bold")))
+  }  
+}
+```
+
+
+```{r}
+df.MSigDB.H <- map(
+  names(resGroupsMSigDB), \(cluster) {
+    resGroupsMSigDB[[cluster]]@result %>% mutate(
+      topic = factor(
+        cluster, levels = levels.order.topics
+      )
+    )
+  }
+) %>% do.call(rbind, .) 
+```
+
+```{r}
+mm.heatmap.ORA <- df.MSigDB.H %>% 
+  reshape2::acast(Description ~ topic, value.var = "qvalue") 
+mm.heatmap.ORA[is.na(mm.heatmap.ORA)] <- 1
+mm.heatmap.ORA.sig <- mm.heatmap.ORA[apply(mm.heatmap.ORA <= 0.05, 1, any), ]
+mm.heatmap.ORA.sig <- -log10(mm.heatmap.ORA.sig)
+rownames(mm.heatmap.ORA.sig) <- gsub("HALLMARK_", "", rownames(mm.heatmap.ORA.sig))
+```
+
+```{r, fig.height=4, fig.width=8}
+Heatmap(
+  mm.heatmap.ORA.sig,
+  column_title = "ORA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "-log(qvalue)",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = FALSE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(110, "mm"),
+  heatmap_height = unit(80, "mm"),
+  col = circlize::colorRamp2(
+    c(
+      0, 
+      -log10(0.05), 
+      quantile(mm.heatmap.ORA.sig, 0.99)
+    ), 
+    c("white", "#9e9ee8", "#090994")
+  )
+)
+```
+
+
+##### REACTOME
+
+```{r}
+universe <- topic.assignment.df[["Gene"]]
+resGroupsMSigDB <- lapply(
+  X = seq_along(topic.ora), FUN = function(genesPos) {
+    res <- clusterProfiler::enricher(
+      gene = topic.ora[[genesPos]],
+      TERM2GENE = list.msigdn.genesets[["CP:REACTOME"]][[2]],
+      pvalueCutoff = 0.05, 
+      qvalueCutoff = 0.1,
+      universe = universe
+    ) 
+    return(res)
+  }
+)
+names(resGroupsMSigDB) <- names(topic.ora)
+```
+
+
+```{r, fig.height=5, fig.width=7}
+for (i in seq_along(resGroupsMSigDB)) {
+  if (!dim(resGroupsMSigDB[[i]])[1] == 0) {
+    print(barplot(
+      resGroupsMSigDB[[i]],
+      # drop = TRUE,
+      showCategory = 15,
+      title = paste0("MSigDB H (", names(resGroupsMSigDB)[i], ")"),
+      font.size = 8
+    ) + theme(plot.title = element_text(face = "bold")))
+  }  
+}
+```
+
+
+```{r}
+df.MSigDB.H <- map(
+  names(resGroupsMSigDB), \(cluster) {
+    resGroupsMSigDB[[cluster]]@result %>% mutate(
+      topic = factor(
+        cluster, levels = levels.order.topics
+      )
+    )
+  }
+) %>% do.call(rbind, .) 
+```
+
+```{r}
+mm.heatmap.ORA <- df.MSigDB.H %>% 
+  reshape2::acast(Description ~ topic, value.var = "qvalue") 
+mm.heatmap.ORA[is.na(mm.heatmap.ORA)] <- 1
+mm.heatmap.ORA.sig <- mm.heatmap.ORA[apply(mm.heatmap.ORA <= 0.05, 1, any), ]
+mm.heatmap.ORA.sig <- -log10(mm.heatmap.ORA.sig)
+rownames(mm.heatmap.ORA.sig) <- gsub("HALLMARK_", "", rownames(mm.heatmap.ORA.sig))
+```
+
+```{r, fig.height=4, fig.width=8}
+Heatmap(
+  mm.heatmap.ORA.sig,
+  column_title = "ORA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "-log(qvalue)",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = FALSE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(110, "mm"),
+  heatmap_height = unit(80, "mm"),
+  col = circlize::colorRamp2(
+    c(
+      0, 
+      -log10(0.05), 
+      quantile(mm.heatmap.ORA.sig, 0.99)
+    ), 
+    c("white", "#9e9ee8", "#090994")
+  )
+)
+```
+
+##### WIKIPATHWAYS
+
+```{r}
+universe <- topic.assignment.df[["Gene"]]
+resGroupsMSigDB <- lapply(
+  X = seq_along(topic.ora), FUN = function(genesPos) {
+    res <- clusterProfiler::enricher(
+      gene = topic.ora[[genesPos]],
+      TERM2GENE = list.msigdn.genesets[["CP:WIKIPATHWAYS"]][[2]],
+      pvalueCutoff = 0.05, 
+      qvalueCutoff = 0.1,
+      universe = universe
+    ) 
+    return(res)
+  }
+)
+names(resGroupsMSigDB) <- names(topic.ora)
+```
+
+
+```{r, fig.height=5, fig.width=7}
+for (i in seq_along(resGroupsMSigDB)) {
+  if (!dim(resGroupsMSigDB[[i]])[1] == 0) {
+    print(barplot(
+      resGroupsMSigDB[[i]],
+      # drop = TRUE,
+      showCategory = 15,
+      title = paste0("MSigDB H (", names(resGroupsMSigDB)[i], ")"),
+      font.size = 8
+    ) + theme(plot.title = element_text(face = "bold")))
+  }  
+}
+```
+
+
+```{r}
+df.MSigDB.H <- map(
+  names(resGroupsMSigDB), \(cluster) {
+    resGroupsMSigDB[[cluster]]@result %>% mutate(
+      topic = factor(
+        cluster, levels = levels.order.topics
+      )
+    )
+  }
+) %>% do.call(rbind, .) 
+```
+
+```{r}
+mm.heatmap.ORA <- df.MSigDB.H %>% 
+  reshape2::acast(Description ~ topic, value.var = "qvalue") 
+mm.heatmap.ORA[is.na(mm.heatmap.ORA)] <- 1
+mm.heatmap.ORA.sig <- mm.heatmap.ORA[apply(mm.heatmap.ORA <= 0.05, 1, any), ]
+mm.heatmap.ORA.sig <- -log10(mm.heatmap.ORA.sig)
+rownames(mm.heatmap.ORA.sig) <- gsub("HALLMARK_", "", rownames(mm.heatmap.ORA.sig))
+```
+
+```{r, fig.height=4, fig.width=8}
+Heatmap(
+  mm.heatmap.ORA.sig,
+  column_title = "ORA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "-log(qvalue)",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = FALSE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(110, "mm"),
+  heatmap_height = unit(80, "mm"),
+  col = circlize::colorRamp2(
+    c(
+      0, 
+      -log10(0.05), 
+      quantile(mm.heatmap.ORA.sig, 0.99)
+    ), 
+    c("white", "#9e9ee8", "#090994")
+  )
+)
+```
+
+
+##### BIOCARTA
+
+```{r}
+universe <- topic.assignment.df[["Gene"]]
+resGroupsMSigDB <- lapply(
+  X = seq_along(topic.ora), FUN = function(genesPos) {
+    res <- clusterProfiler::enricher(
+      gene = topic.ora[[genesPos]],
+      TERM2GENE = list.msigdn.genesets[["CP:BIOCARTA"]][[2]],
+      pvalueCutoff = 0.05, 
+      qvalueCutoff = 0.1,
+      universe = universe
+    ) 
+    return(res)
+  }
+)
+names(resGroupsMSigDB) <- names(topic.ora)
+```
+
+
+```{r, fig.height=5, fig.width=7}
+for (i in seq_along(resGroupsMSigDB)) {
+  if (!dim(resGroupsMSigDB[[i]])[1] == 0) {
+    print(barplot(
+      resGroupsMSigDB[[i]],
+      # drop = TRUE,
+      showCategory = 15,
+      title = paste0("MSigDB H (", names(resGroupsMSigDB)[i], ")"),
+      font.size = 8
+    ) + theme(plot.title = element_text(face = "bold")))
+  }  
+}
+```
+
+
+```{r}
+df.MSigDB.H <- map(
+  names(resGroupsMSigDB), \(cluster) {
+    resGroupsMSigDB[[cluster]]@result %>% mutate(
+      topic = factor(
+        cluster, levels = levels.order.topics
+      )
+    )
+  }
+) %>% do.call(rbind, .) 
+```
+
+```{r}
+mm.heatmap.ORA <- df.MSigDB.H %>% 
+  reshape2::acast(Description ~ topic, value.var = "qvalue") 
+mm.heatmap.ORA[is.na(mm.heatmap.ORA)] <- 1
+mm.heatmap.ORA.sig <- mm.heatmap.ORA[apply(mm.heatmap.ORA <= 0.05, 1, any), ]
+mm.heatmap.ORA.sig <- -log10(mm.heatmap.ORA.sig)
+rownames(mm.heatmap.ORA.sig) <- gsub("HALLMARK_", "", rownames(mm.heatmap.ORA.sig))
+```
+
+```{r, fig.height=4, fig.width=8}
+Heatmap(
+  mm.heatmap.ORA.sig,
+  column_title = "ORA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "-log(qvalue)",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = FALSE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(110, "mm"),
+  heatmap_height = unit(80, "mm"),
+  col = circlize::colorRamp2(
+    c(
+      0, 
+      -log10(0.05), 
+      quantile(mm.heatmap.ORA.sig, 0.99)
+    ), 
+    c("white", "#9e9ee8", "#090994")
+  )
+)
+```
+
+
+
+#### CollecTRI
+
+Both kind of analyses make sense: 
+
+* source.TFs: if there is an enrichment in a specific topic, that could mean that there are many genes that might be regulated by that TF in that cluster. 
+* target.TFs: on the other way around, if there is an enrichment of TF regulating a targeet gene, that means that there are many TF that possibly are regulating that gene at some point (and might be in the same cluster) 
+
+```{r}
+universe <- colnames(counts)
+res.Targets.CollecTRI <- lapply(
+  X = seq_along(topic.ora), FUN = function(genesPos) {
+    res <- clusterProfiler::enricher(
+      gene = topic.ora[[genesPos]],
+      TERM2GENE = target.TFs.df,
+      pvalueCutoff = 0.05, 
+      qvalueCutoff = 0.1,
+      universe = universe
+    )
+  }
+)
+names(res.Targets.CollecTRI) <- names(topic.ora)
+```
+
+```{r, fig.height=5, fig.width=7}
+for (i in seq_along(res.Targets.CollecTRI)) {
+  if (!dim(res.Targets.CollecTRI[[i]])[1] == 0) {
+    print(barplot(
+      res.Targets.CollecTRI[[i]],
+      # drop = TRUE,
+      showCategory = 15,
+      title = paste0("COllectri", names(res.Targets.CollecTRI)[i], ")"),
+      font.size = 8
+    ) + theme(plot.title = element_text(face = "bold")))
+  }  
+}
+
+```
+
+
+
+
+```{r}
+res.Source.CollecTRI <- lapply(
+  X = seq_along(topic.ora), FUN = function(genesPos) {
+    res <- clusterProfiler::enricher(
+      gene = topic.ora[[genesPos]],
+      TERM2GENE = source.TFs.df,
+      pvalueCutoff = 0.05, 
+      qvalueCutoff = 0.1,
+      universe = universe
+    )
+  }
+)
+names(res.Source.CollecTRI) <- names(topic.ora)
+```
+
+```{r, fig.height=5, fig.width=7}
+for (i in seq_along(res.Source.CollecTRI)) {
+  if (!dim(res.Source.CollecTRI[[i]])[1] == 0) {
+    print(barplot(
+      res.Source.CollecTRI[[i]],
+      # drop = TRUE,
+      showCategory = 15,
+      title = paste("COllectri", names(res.Source.CollecTRI)[i]),
+      font.size = 8
+    ) + theme(plot.title = element_text(face = "bold")))
+  }  
+}
+
+```
+
+```{r}
+df.MSigDB.source.CT <- map(
+  names(res.Source.CollecTRI), \(cluster) {
+    res.Source.CollecTRI[[cluster]]@result %>% mutate(
+      topic = factor(
+        cluster, levels = levels.order.topics
+      )
+    )
+  }
+) %>% do.call(rbind, .) 
+```
+
+```{r}
+mm.heatmap.ORA <- df.MSigDB.source.CT %>% 
+  reshape2::acast(Description ~ topic, value.var = "p.adjust") 
+mm.heatmap.ORA[is.na(mm.heatmap.ORA)] <- 1
+mm.heatmap.ORA.sig <- mm.heatmap.ORA[apply(mm.heatmap.ORA <= 0.05, 1, any), ]
+mm.heatmap.ORA.sig <- -log10(mm.heatmap.ORA.sig)
+rownames(mm.heatmap.ORA.sig) <- gsub("HALLMARK_", "", rownames(mm.heatmap.ORA.sig))
+```
+
+```{r, fig.height=8, fig.width=8}
+Heatmap(
+  mm.heatmap.ORA.sig,
+  column_title = "ORA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "-log(qvalue)",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(90, "mm"),
+  heatmap_height = unit(150, "mm"),
+  col = circlize::colorRamp2(
+    c(
+      0, 
+      -log10(0.05), 
+      quantile(mm.heatmap.ORA.sig, 0.99)
+    ), 
+    c("white", "#9e9ee8", "#090994")
+  )
+)
+```
+
+
+
+
+

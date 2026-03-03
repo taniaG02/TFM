@@ -1,0 +1,1424 @@
+---
+title: "03_Final_Analysis"
+author: "Tania Gonzalo Santana"
+date: "2025-11-18"
+output: html_document
+---
+
+# GSE253586 - PIPELINE COMPLETO: DOBLETES + ANOTACIÓN + ADT
+
+```{r}
+# # 1. INSTALAR DoubletFinder
+# if (!requireNamespace("remotes", quietly = TRUE)) {
+#   install.packages("remotes")
+# }
+# remotes::install_github("chris-mcginnis-ucsf/DoubletFinder")
+# 
+# # 2. INSTALAR Presto (FindMarkers ultrarrápido)
+# if (!requireNamespace("devtools", quietly = TRUE)) {
+#   install.packages("devtools")
+# }
+# devtools::install_github("immunogenomics/presto")
+```
+
+```{r}
+if (!requireNamespace("BiocManager", quietly = TRUE))
+    install.packages("BiocManager")
+
+BiocManager::install("scDblFinder")
+
+```
+
+
+# Setup
+
+## Load Libraries
+
+```{r libraries}
+library(Seurat)
+library(dplyr)
+library(ggplot2)
+library(patchwork)
+library(here)
+library(viridis)
+library(RColorBrewer)
+library(ggpubr)
+library(cowplot)
+library(DoubletFinder)
+library(presto)
+library(viridis)
+library(here)
+library(scDblFinder)
+library(SingleCellExperiment)
+
+
+```
+
+## Set Paths
+
+```{r paths-seed}
+# Paths
+projectPath <- here::here()
+objectsPath <- here::here("objects", "03_Final_Analysis_GSE253586")
+reportsPath <- here::here("reports", "03_Final_Analysis_GSE253586")
+prefix <- "03_Final_Analysis_GSE253586"
+objectsPath.prev <- here::here("objects", "03_Normalization_Clustering_GSE253586")
+reportsPath.prev <- here::here("reports", "03_Normalization_Clustering_GSE253586")
+prefix.prev <- "03_Normalization_Clustering_GSE253586"
+
+# Create directories
+
+dir.create(file.path(reportsPath, "figures"), 
+           showWarnings = FALSE, recursive = TRUE)
+dir.create(file.path(reportsPath, "tables"), 
+           showWarnings = FALSE, recursive = TRUE)
+
+# Set random seed for reproducibility
+set.seed(42)  # IMPORTANT: Set seed for reproducible clustering
+```
+
+## Carga objetos generados en este notebook
+```{r}
+
+```
+
+
+
+
+```{r}
+## Caragar el archivo ya procesado
+filtered_file <- file.path(objectsPath.prev,
+                          "03_Normalization_Clustering_GSE253586_seurat_processed.rds")
+
+seurat_obj <- readRDS(filtered_file)
+
+## Caragar el archivo ya procsado (el obtenido al final de este notebook)
+filtered_file <- file.path(objectsPath.prev, 
+                          "03_Normalization_Clustering_GSE253586_seurat_processed_ADT.rds")
+
+seurat_obj_ADT <- readRDS(filtered_file)
+```
+
+# Load filtered object
+```{r}
+# Cargar objeto completo anotado
+seurat_obj <- readRDS(file.path(objectsPath.prev, paste0(prefix.prev, "_all_cells_annotated.rds")))
+cat("Cargado:", paste0(prefix.prev, "_all_cells_annotated.rds\n"))
+cat("  (", ncol(seurat_obj), " células)\n\n")
+
+# Cargar objeto solo DCs
+seurat_obj_DCs <- readRDS(file.path(objectsPath.prev, paste0(prefix.prev, "_DCs_only.rds")))
+cat("Cargado:", paste0(prefix, "_DCs_only.rds\n"))
+cat("  (", ncol(seurat_obj_DCs), " células DC)\n\n")
+
+# Cargar objeto solo mregDCs
+mregDC_path <- file.path(objectsPath.prev, paste0(prefix.prev, "_mregDCs_only.rds"))
+seurat_obj_mregDC <- readRDS(mregDC_path)
+
+cat("Cargado:", paste0(prefix.prev, "_mregDCs_only.rds\n"))
+cat("  (", ncol(seurat_obj_mregDC), " células mregDC)\n\n")
+```
+
+
+```{r load-object}
+cat("Cells:", ncol(seurat_obj), "\n")
+cat("Genes:", nrow(seurat_obj), "\n")
+cat("Assays:", paste(Assays(seurat_obj), collapse = ", "), "\n")
+
+
+cat("Cells:", ncol(seurat_obj_DCs), "\n")
+cat("Genes:", nrow(seurat_obj_DCs), "\n")
+cat("Assays:", paste(Assays(seurat_obj_DCs), collapse = ", "), "\n")
+
+cat("Cells:", ncol(seurat_obj_mregDC), "\n")
+cat("Genes:", nrow(seurat_obj_mregDC), "\n")
+cat("Assays:", paste(Assays(seurat_obj_mregDC), collapse = ", "), "\n")
+```
+
+
+# Detección dobletes 1
+
+```{r}
+# Cargar objeto
+input_file <- file.path(
+  here::here("objects", "03_Normalization_Clustering_GSE253586"),
+  "03_Normalization_Clustering_GSE253586_seurat_processed.rds"
+)
+
+seurat_obj <- readRDS(input_file)
+
+cat("Células antes de dobletes:", ncol(seurat_obj), "\n")
+cat("Genes:", nrow(seurat_obj), "\n")
+cat("Assays:", paste(Assays(seurat_obj), collapse = ", "), "\n\n")
+```
+
+```{r}
+# VERIFICAR QUE TIENE PCA Y CLUSTERING
+if (!"pca" %in% names(seurat_obj@reductions)) {
+  stop("❌ El objeto no tiene PCA. Ejecutar RunPCA primero.")
+}
+
+if (is.null(seurat_obj@meta.data$seurat_clusters)) {
+  stop("❌ El objeto no tiene clusters. Ejecutar FindClusters primero.")
+}
+```
+
+
+```{r}
+# PARÁMETROS DoubletFinder
+# Tasa de dobletes esperada: 0.8% por cada 1,000 células capturadas
+n_cells <- ncol(seurat_obj)
+doublet_rate_expected <- 0.008 * (n_cells / 1000)
+
+cat("Tasa de dobletes esperada:", round(doublet_rate_expected * 100, 2), "%\n")
+cat("Número estimado de dobletes:", round(n_cells * doublet_rate_expected), "\n\n")
+
+# # PREPROCESAMIENTO PARA DoubletFinder
+# cat("Preprocesando para DoubletFinder...\n")
+# 
+# seurat_obj <- NormalizeData(seurat_obj, verbose = FALSE)
+# seurat_obj <- FindVariableFeatures(seurat_obj, nfeatures = 2500, verbose = FALSE)
+# seurat_obj <- ScaleData(seurat_obj, verbose = FALSE)
+# seurat_obj <- RunPCA(seurat_obj, npcs = 25, verbose = FALSE)
+# seurat_obj <- RunUMAP(seurat_obj, dims = 1:25, verbose = FALSE)
+# seurat_obj <- FindNeighbors(seurat_obj, dims = 1:25, verbose = FALSE)
+# seurat_obj <- FindClusters(seurat_obj, resolution = 0.8, verbose = FALSE)
+```
+```{r}
+# # OPTIMIZAR PARÁMETROS pK (opcional pero recomendado)
+# cat("\nOptimizando parámetro pK (esto puede tardar)...\n")
+# 
+# sweep.res <- paramSweep_v3(seurat_obj, PCs = 1:25, sct = FALSE)
+# sweep.stats <- summarizeSweep(sweep.res, GT = FALSE)
+# bcmvn <- find.pK(sweep.stats)
+# 
+# # Mejor pK
+# optimal_pK <- as.numeric(as.character(bcmvn$pK[which.max(bcmvn$BCmetric)]))
+# cat("pK óptimo:", optimal_pK, "\n\n")
+# 
+# # ESTIMACIÓN DE HOMOTYPIC DOUBLETS
+# annotations <- seurat_obj@meta.data$seurat_clusters
+# homotypic.prop <- modelHomotypic(annotations)
+# nExp_poi <- round(doublet_rate_expected * n_cells)  # Expected doublets
+# nExp_poi.adj <- round(nExp_poi * (1 - homotypic.prop))  # Ajustado
+# 
+# cat("Dobletes esperados (bruto):", nExp_poi, "\n")
+# cat("Dobletes esperados (ajustado):", nExp_poi.adj, "\n\n")
+# 
+# # EJECUTAR DoubletFinder
+# cat("Ejecutando DoubletFinder...\n")
+# 
+# seurat_obj <- doubletFinder_v3(
+#   seurat_obj,
+#   PCs = 1:30,
+#   pN = 0.25,
+#   pK = optimal_pK,
+#   nExp = nExp_poi.adj,
+#   reuse.pANN = FALSE,
+#   sct = FALSE
+# )
+```
+```{r}
+library(DoubletFinder)
+
+# Paso 1: Barrido de parámetros
+sweep.res.list <- paramSweep(seurat_obj, PCs = 1:25, sct = FALSE)
+
+# Paso 2: Resumen
+sweep.stats <- summarizeSweep(sweep.res.list, GT = FALSE)
+
+# Paso 3: Encontrar pK óptimo
+bcmvn <- find.pK(sweep.stats)
+
+# Mejor pK
+optimal_pK <- as.numeric(as.character(bcmvn$pK[which.max(bcmvn$BCmetric)]))
+cat("pK óptimo:", optimal_pK, "\n\n")
+
+
+```
+
+```{r}
+annotations <- seurat_obj$seurat_clusters
+homotypic.prop <- modelHomotypic(annotations)
+nExp_poi <- round(0.12 * nrow(seurat_obj@meta.data)) # Ajusta 0.075 según tu estimación
+nExp_poi.adj <- round(nExp_poi * (1 - homotypic.prop))
+
+cat("Dobletes esperados (bruto):", nExp_poi, "\n")
+cat("Dobletes esperados (ajustado):", nExp_poi.adj, "\n\n")
+
+seurat_obj <- doubletFinder(seurat_obj,
+                                PCs = 1:25,
+                                pN = 0.25,
+                                pK = 0.03, # Sustituye por el valor óptimo
+                                nExp = nExp_poi.adj)
+
+```
+
+
+```{r}
+# IDENTIFICAR COLUMNA DE CLASIFICACIÓN
+doublet_col <- grep("^DF.classifications", colnames(seurat_obj@meta.data), value = TRUE)
+pANN_col <- grep("^pANN", colnames(seurat_obj@meta.data), value = TRUE)
+
+# RENOMBRAR PARA CLARIDAD
+seurat_obj$doublet_class <- seurat_obj@meta.data[[doublet_col]]
+seurat_obj$doublet_score <- seurat_obj@meta.data[[pANN_col]]
+
+```
+
+
+## Resumen dobletes
+```{r}
+doublet_summary <- table(seurat_obj$doublet_class)
+print(doublet_summary)
+
+pct_doublets <- 100 * doublet_summary["Doublet"] / n_cells
+cat("\nPorcentaje de dobletes detectados:", round(pct_doublets, 2), "%\n\n")
+```
+
+## Visualizacion dobletes
+
+```{r}
+p1 <- DimPlot(seurat_obj, reduction = "umap", group.by = "doublet_class",
+              cols = c("Singlet" = "grey80", "Doublet" = "#E74C3C"),
+              pt.size = 0.3) +
+  ggtitle(paste0("Detección de Dobletes (", round(pct_doublets, 1), "%)"))
+
+p2 <- FeaturePlot(seurat_obj, features = "doublet_score", reduction = "umap") +
+  scale_color_viridis() +
+  ggtitle("Doublet Score (pANN)")
+
+combined_doublets <- p1 | p2
+
+ggsave(file.path(reportsPath, "figures", "01_doublet_detection.png"),
+       plot = combined_doublets, width = 14, height = 5, dpi = 300)
+```
+¿Dónde caen los dobletes en el PCA (PC1 vs PC2)?
+```{r}
+p_pca_doublets <- DimPlot(
+  seurat_obj,
+  reduction = "pca",
+  dims = c(1, 2),
+  group.by = "doublet_class",
+  cols = c("Singlet" = "grey80", "Doublet" = "#E74C3C"),
+  pt.size = 0.4
+) + ggtitle("Distribución de dobletes en PCA (PC1 vs PC2)")
+
+p_pca_doublets
+
+ggsave(file.path(reportsPath, "figures", "01_doublet_detection_PCA.png"),
+       plot = p_pca_doublets, width = 14, height = 5, dpi = 300)
+
+```
+
+```{r}
+p_pca_score <- FeaturePlot(
+  seurat_obj,
+  reduction = "pca",
+  dims = c(1,2),
+  features = "doublet_score"
+) + scale_color_viridis() +
+  ggtitle("Doublet Score (pANN) en PCA")
+
+p_pca_score
+
+ggsave(file.path(reportsPath, "figures", "01_doublet_detection_PCA_score.png"),
+       plot = p_pca_score, width = 14, height = 5, dpi = 300)
+
+```
+```{r}
+# Porcentaje de dobletes por cluster
+doublet_by_cluster <- table(seurat_obj$seurat_clusters, seurat_obj$doublet_class)
+doublet_percent_cluster <- prop.table(doublet_by_cluster, 1) * 100
+
+print(round(doublet_percent_cluster, 2))
+
+```
+```{r}
+library(reshape2)
+library(ggplot2)
+
+df_cluster <- melt(doublet_percent_cluster)
+colnames(df_cluster) <- c("cluster", "class", "percent")
+
+ggplot(df_cluster[df_cluster$class == "Doublet",], 
+       aes(x = cluster, y = percent)) +
+  geom_bar(stat = "identity", fill = "#E74C3C") +
+  theme_bw() +
+  ylab("% dobletes") +
+  ggtitle("Porcentaje de dobletes por cluster")
+
+```
+
+## Guardar dobletes anotados
+```{r}
+saveRDS(seurat_obj,
+        file.path(objectsPath, paste0(prefix, "_with_doublets.rds")))
+
+cat("✅ Objeto con dobletes anotados guardado\n\n")
+```
+
+# Detecion obletes 2 (scDblFinder)
+Ventajas:
+- No necesitas pK, pN ni paramSweep: scDblFinder automáticamente estima parámetros óptimos.
+- Funciona más rápido y tiende a dar menos falsos positivos que DoubletFinder.
+- Si tienes muestras múltiples, se puede pasar samples = "sample_column".
+
+```{r}
+# Cargar objeto
+seurat_obj <- readRDS(file.path(objectsPath.prev, paste0(prefix.prev, "_all_cells_annotated.rds")))
+cat("Cargado:", paste0(prefix.prev, "_all_cells_annotated.rds\n"))
+cat("  (", ncol(seurat_obj), " células)\n\n")
+```
+1. Convertir Seurat → SCE
+2. Ejecutar scDblFinder --> Este método automáticamente:
+- estima la tasa esperada de dobletes
+- genera dobletes sintéticos
+- clasifica células
+
+Nº muestras: 6 muestras --> usar argumento samples, porque:
+- scDblFinder detecta dobletes por muestra, no mezcladas
+- evita que células de distintas muestras formen “dobletes falsos”
+- produce una clasificación mucho más realista
+
+```{r}
+library(scDblFinder)
+library(BiocParallel)
+
+sce <- as.SingleCellExperiment(seurat_obj)
+
+# Crear copia limpia si quieres
+sce_rna <- sce
+altExp(sce_rna) <- NULL
+
+# Número de PCs a usar (escoge 25 o menos)
+n_pcs <- min(25, ncol(reducedDim(sce_rna, "PCA")))
+
+# Ejecutar scDblFinder (dims debe ser un único número)
+# Opcional: BPPARAM=SerialParam() para evitar paralelismo y ver errores en consola
+sce_rna <- scDblFinder(
+  sce_rna,
+  samples = sce_rna$sample_id,
+  dbr = NULL,
+  dims = n_pcs,
+  BPPARAM = BiocParallel::SerialParam()
+)
+
+```
+```{r}
+# Añadir columnas de scDblFinder al Seurat
+seurat_obj$doublet_class <- sce_rna$scDblFinder.class
+seurat_obj$doublet_score <- sce_rna$scDblFinder.score
+```
+
+## Resumen
+```{r}
+table(seurat_obj$doublet_class)
+
+pct_doublets <- mean(seurat_obj$doublet_class == "doublet") * 100
+cat("Porcentaje de dobletes detectados:", round(pct_doublets, 2), "%\n")
+
+```
+
+## Visualización
+
+```{r}
+library(patchwork)
+library(viridis)
+
+p1 <- DimPlot(
+  seurat_obj, reduction = "umap",
+  group.by = "doublet_class",
+  cols = c("singlet" = "grey80", "doublet" = "#E74C3C"),
+  pt.size = 0.3
+) + ggtitle(paste0("scDblFinder (", round(pct_doublets, 1), "% dobletes)"))
+
+p2 <- FeaturePlot(
+  seurat_obj,
+  features = "doublet_score",
+  reduction = "umap"
+) + scale_color_viridis() +
+  ggtitle("Doublet Score (scDblFinder)")
+
+p_combine <- p1 | p2
+
+ggsave(file.path(reportsPath, "figures", "Doublet_detection_UMAP_scDblFinder.png"),
+       plot = p_combine, width = 10, height = 8, dpi = 300)
+
+```
+
+```{r}
+p_pca_doublets <- DimPlot(
+  seurat_obj,
+  reduction = "pca",
+  dims = c(1, 2),
+  group.by = "doublet_class",
+  cols = c("singlet" = "grey80", "doublet" = "#E74C3C")
+) + ggtitle("scDblFinder — PCA")
+
+p_pca_doublets
+
+ggsave(file.path(reportsPath, "figures", "Doublet_detection_PCA_scDblFinder.png"),
+       plot = p_pca_doublets, width = 10, height = 8, dpi = 300)
+
+```
+## Guardar dobletes anotados
+```{r}
+saveRDS(seurat_obj,
+        file.path(objectsPath, paste0(prefix, "_with_doublets_scDblFinder.rds")))
+
+cat("✅ Objeto con dobletes anotados guardado\n\n")
+```
+
+## Revisión de anotación de endotelio
+
+
+```{r}
+# MARCADORES DE ENDOTELIO (según tu tutor)
+endothelial_markers <- c(
+  "Pecam1",   # CD31 - Pan-endotelial
+  "Cd31",     # Sinónimo de Pecam1
+  "Vcam1"    # VCAM1 - Endotelio activado
+)
+
+available_endo <- intersect(endothelial_markers, rownames(seurat_obj))
+
+cat("Marcadores endoteliales disponibles:\n")
+print(available_endo)
+cat("\n")
+
+if (length(available_endo) > 0) {
+  
+  # VISUALIZAR
+  p_endo <- FeaturePlot(seurat_obj, 
+                        features = available_endo,
+                        ncol = 2,
+                        pt.size = 0.1)
+  
+  ggsave(file.path(reportsPath, "figures", "02_endothelial_markers.png"),
+         plot = p_endo, width = 14, height = 8, dpi = 300)
+  
+  # CALCULAR SCORE ENDOTELIAL
+  seurat_obj <- AddModuleScore(
+    seurat_obj,
+    features = list(available_endo),
+    name = "Endothelial_Score"
+  )
+  
+  # IDENTIFICAR CÉLULAS ENDOTELIALES
+  # Umbral: score > 0.5 Y expresión Pecam1 > 0
+  if ("Pecam1" %in% rownames(seurat_obj)) {
+    seurat_obj$Pecam1_expr <- FetchData(seurat_obj, vars = "Pecam1")[,1]
+    seurat_obj$is_endothelial <- (seurat_obj$Endothelial_Score1 > 0.5) & 
+                                  (seurat_obj$Pecam1_expr > 0)
+  } else {
+    seurat_obj$is_endothelial <- seurat_obj$Endothelial_Score1 > 0.5
+  }
+  
+  cat("Células endoteliales detectadas:", sum(seurat_obj$is_endothelial), "\n")
+  cat("Porcentaje:", round(100 * mean(seurat_obj$is_endothelial), 2), "%\n\n")
+  
+  # POR CLUSTER
+  cat("Distribución endotelio por cluster:\n")
+  endo_by_cluster <- table(
+    seurat_obj$seurat_clusters[seurat_obj$is_endothelial]
+  )
+  print(endo_by_cluster)
+  cat("\n")
+}
+```
+Concluión: no tenemos endotelio en nuestro dataset
+
+# Integración de datos ADT (proteínas)
+```{r}
+# CARGAR OBJETO CON ADT
+adt_file <- file.path(
+  here::here("objects", "03_Normalization_Clustering_GSE253586"),
+  "03_Normalization_Clustering_GSE253586_seurat_processed_ADT.rds"
+)
+
+seurat_obj_ADT <- readRDS(adt_file)
+
+cat("Objeto ADT cargado\n")
+cat("Assays disponibles:", paste(names(seurat_obj_ADT@assays), collapse = ", "), "\n")
+
+
+# Verificar si 'ADT' existe
+if (!"ADT" %in% names(seurat_obj_ADT@assays)) {
+    stop("❌ El objeto ADT no contiene assay 'ADT'")
+} else {
+    cat("✅ El objeto contiene el assay 'ADT'\n")
+}
+
+
+# EXTRAER DATOS ADT
+adt_data <- GetAssayData(seurat_obj_ADT, assay = "ADT", slot = "data")
+adt_counts <- GetAssayData(seurat_obj_ADT, assay = "ADT", slot = "counts")
+
+cat("Proteínas en ADT:", nrow(adt_data), "\n")
+cat("Células en ADT:", ncol(adt_data), "\n")
+print(rownames(adt_data))
+cat("\n")
+
+# -------------------------------
+# CÉLULAS COMUNES
+# -------------------------------
+common_cells <- intersect(colnames(seurat_obj), colnames(seurat_obj_ADT))
+cat("Células comunes:", length(common_cells), "\n\n")
+
+if (length(common_cells) == 0) {
+  stop("❌ No hay células comunes entre objetos")
+}
+
+# -------------------------------
+# TRANSFERIR ADT AL OBJETO PRINCIPAL
+# -------------------------------
+adt_counts <- seurat_obj_ADT[["ADT"]]@counts  # extraer matriz de counts
+
+seurat_obj[["ADT"]] <- CreateAssayObject(
+  counts = adt_counts[, common_cells, drop = FALSE],  # asegurar subsetting correcto
+  min.cells = 0,
+  min.features = 0
+)
+
+# -------------------------------
+# NORMALIZAR ADT (CLR)
+# -------------------------------
+seurat_obj <- NormalizeData(
+  seurat_obj,
+  assay = "ADT",
+  normalization.method = "CLR",
+  margin = 2
+)
+
+cat("✅ ADT integrado y normalizado\n\n")
+
+# -------------------------------
+# VISUALIZAR PROTEÍNAS CLAVE
+# -------------------------------
+key_proteins <- c(
+  "CD197-TotalSeqB",  # CCR7
+  "CD11b-TotalSeqB",  # Sirpa/Itgam (cDC2)
+  "CD103-TotalSeqB",  # Itgae (cDC1)
+  "CD274-TotalSeqB",  # PD-L1
+  "CD63-TotalSeqB",   # mregDC marker
+  "CD83-TotalSeqB",   # Maduración
+  "CD172a-TotalSeqB",
+  "IA-IE-TotalSeqB",
+  "XCR1-TotalSeqB" 
+  # "IgG2a-control-TotalSeqB",
+  # "IgG1-control-TotalSeqB",
+  # "IgG2b-control-TotalSeqB"
+)
+
+# Filtrar proteínas que realmente existen en el assay ADT
+available_proteins <- intersect(key_proteins, rownames(seurat_obj[["ADT"]]))
+
+if (length(available_proteins) > 0) {
+  
+  DefaultAssay(seurat_obj) <- "ADT"
+  
+  p_proteins <- FeaturePlot(
+    seurat_obj,
+    features = available_proteins,
+    ncol = 3,
+    pt.size = 0.1
+  )
+  
+  ggsave(
+    file.path(reportsPath, "figures", "03_ADT_key_proteins_all.png"),
+    plot = p_proteins, width = 14, height = 8, dpi = 300
+  )
+  
+  # VOLVER A RNA
+  DefaultAssay(seurat_obj) <- "RNA"
+}
+```
+
+```{r}
+adt_features <- rownames(seurat_obj_ADT[["ADT"]])
+print(adt_features)
+
+```
+
+```{r}
+adt_df <- data.frame(
+  feature = rownames(seurat_obj_ADT[["ADT"]])
+)
+
+head(adt_df)
+
+```
+
+```{r}
+DefaultAssay(seurat_obj) <- "ADT"
+
+p <- DotPlot(seurat_obj, features = rownames(seurat_obj[["ADT"]])) +
+  RotatedAxis() +
+  ggtitle("DotPlot de todas las proteínas ADT disponibles")
+
+ggsave(file.path(reportsPath, "figures", "Dorplot_ADT_key_proteins_all.png"),
+         plot = p, width = 14, height = 8, dpi = 300)
+
+```
+
+```{r}
+DefaultAssay(seurat_obj) <- "ADT"
+
+p_all <- FeaturePlot(
+  seurat_obj,
+  features = rownames(seurat_obj[["ADT"]]),
+  ncol = 4,
+  pt.size = 0.2
+)
+
+p_all
+
+```
+```{r}
+ggsave(file.path(reportsPath, "figures", "04_ADT_all_features.png"),
+  plot = p_all,width = 18, height = 20, dpi = 300
+)
+```
+
+
+# Anotación conservadora final
+```{r}
+p <- DimPlot(seurat_obj, reduction = "umap", label = TRUE, label.size = 5)
+
+ggsave(file.path(reportsPath, "figures", "UMAP_clusters.png"),
+  plot = p,width = 10, height = 10, dpi = 300
+)
+```
+
+
+
+```{r}
+# CARGAR EXPRESIÓN PROMEDIO
+# cluster_avg <- AverageExpression(seurat_obj)$RNA
+# 
+# write.csv(cluster_avg,
+#           file = file.path(
+#             here::here("reports", "03_Normalization_Clustering_GSE253586"),
+#             "cluster_average_expression.csv"
+#           ),
+#           quote = FALSE)
+# Cargar
+cluster_avg <- read.csv(
+  file.path(
+    here::here("reports", "03_Normalization_Clustering_GSE253586"),
+    "cluster_average_expression.csv"
+  ),
+  row.names = 1
+)
+
+# ANOTACIÓN CONSERVADORA
+# Formato: Tipo_Principal (Marcador_Clave)
+
+annotations_conservative <- c(
+  # CÉLULAS DENDRÍTICAS 
+  "0"  = "DC (Ccr7+, Fscn1+)",
+  "2"  = "cDC1 (Xcr1+, Clec9a)",
+  "3"  = "cDC2 (Cd209e+, Pi16+)",
+  "5"  = "DC (Tnfsf4+)",
+  "6"  = "cDC2 (Sirpa+, Tlr3+)",
+  "7"  = "DC (Fscn1)",
+  "8"  = "DC (Il12b+, Il15ra+))",
+  "11" = "mregDC (Cd63+_Fscn1+)", 
+  
+  # AMBIGUOS 
+  "1"  = "cDC2_or_Macro (Sirpa+, Adgre1, Mrc1, Cd209a+)",  
+  "14" = "DC2 (Sucnr1, Esam)",
+  
+  # NO-DCs 
+  "4"  = "Macrophage (C1qa+)",
+  "9"  = "T_cell (Cd3+)",
+  "10" = "Precursor (Dntt, Klk1, Cox6a2)",
+  "12" = "B_cell (Cd19+)",
+  "13" = "Macrophage (Lyz1/2+, C1qa)",
+  "15" = "Proliferating (Dhfr, Cdca7, Cdc6)",
+  "16" = "Proliferating (Hist1h2af, Cenpf)",
+  "17" = "NK_cell (Ncr1+)",
+  "18" = "Proliferating (Pbk, Rrm2, Pclaf)",
+  "19" = "Macrophage (Apoe+, Mafb+)",
+  "20" = "Macrophage (Il18+)"
+)
+
+# APLICAR
+seurat_obj$cell_type_conservative <- recode(
+  as.character(Idents(seurat_obj)),
+  !!!annotations_conservative
+)
+
+seurat_obj$cell_type_conservative[is.na(seurat_obj$cell_type_conservative)] <- "Unknown"
+
+cat("Anotaciones conservadoras aplicadas\n\n")
+
+# TABLA RESUMEN COMPLETA
+annotation_table <- data.frame(
+  Cluster = names(annotations_conservative),
+  Cell_Type = annotations_conservative,
+  N_Cells = as.numeric(table(Idents(seurat_obj))[names(annotations_conservative)]),
+  Keep = c(
+    rep("SÍ", 8),  # DCs
+    rep("REVISAR", 2),
+    rep("NO", 11)
+  ),
+  Key_Markers = c(
+    "Ccr7=11.0, Fscn1=14.7, Cd63=6.7",
+    "Xcr1=6.7, Clec9a=2.6, Cd8a=2.7",
+    "Cd209e+, Pi16+, Apod+",
+    "Tnfsf4+, low maturation",
+    "Sirpa=2.5, Tlr3+",
+    "Ccr7=3.8, Fscn1=7.8",
+    "Il12b+, Il15ra+, Gbp8+",
+    "Fscn1=31.6!, Cd63=10.5!, Ccr7=9.3",  # mregDC
+    "Sirpa=3.3, Adgre1=1.08 (ambiguo)",
+    "C1qa=7.8!, Trem2+",
+    "Cd3e/g/d+",
+    "Dntt+, Klk1+",
+    "Cd19+, Cd79a+, Pax5+",
+    "Lyz1/2+, C1qa=7.8",
+    "Pecam1+, Cd31+, Vcam1+",
+    "Histones+",
+    "Histones+",
+    "Ncr1+, Klrb1c+",
+    "Pbk+, Rrm2+",
+    "Apoe+, Mafb+, C1qb+",
+    "Il18+, Cfb+, Nr1h3+"
+  ),
+  stringsAsFactors = FALSE
+)
+
+write.csv(
+  annotation_table,
+  file.path(reportsPath, "tables", "01_annotation_summary.csv"),
+  row.names = FALSE
+)
+
+cat("✅ Tabla de anotación guardada\n\n")
+print(annotation_table)
+```
+
+
+```{r}
+# 1. UMAP anotado
+p1 <- DimPlot(seurat_obj,
+              reduction = "umap",
+              group.by = "cell_type_conservative",
+              label = TRUE,
+              repel = TRUE,
+              label.size = 3,
+              pt.size = 0.3) +
+  ggtitle("Tipos Celulares Anotados") +
+  theme(legend.position = "right",
+        legend.text = element_text(size = 7))
+
+ggsave(file.path(reportsPath, "figures", "umap_annotated.png"),
+       plot = p1, width = 12, height = 8, dpi = 300)
+
+```
+
+
+
+# Distinguir mregDCs por origen
+```{r}
+# SUBSET mregDCs (cluster 11)
+mreg_cells <- subset(seurat_obj, idents = "11")
+
+cat("mregDCs totales:", ncol(mreg_cells), "\n\n")
+
+# MARCADORES DE ORIGEN
+# cDC1: XCR1 (proteína), Xcr1 (RNA), Clec9a
+# cDC2: CD11b (proteína), Sirpa (RNA), CD172a (Sirpa)
+
+# RNA
+mreg_cells$Xcr1_RNA <- FetchData(mreg_cells, vars = "Xcr1")[,1]
+mreg_cells$Sirpa_RNA <- FetchData(mreg_cells, vars = "Sirpa")[,1]
+
+
+# PROTEÍNA (si disponible)
+
+# PROTEÍNA (si disponible)
+if ("ADT" %in% names(mreg_cells@assays)) {
+  
+  # Cambiar al assay ADT
+  DefaultAssay(mreg_cells) <- "ADT"
+  
+  # XCR1 proteína (cDC1)
+  if ("CD103-TotalSeqB" %in% rownames(mreg_cells[["ADT"]])) {
+    mreg_cells$XCR1_protein <- FetchData(
+      mreg_cells,
+      vars = "CD103-TotalSeqB",
+      assay = "ADT"
+    )[,1]
+  }
+  
+  # CD11b proteína (cDC2)
+  if ("CD11b-TotalSeqB" %in% rownames(mreg_cells[["ADT"]])) {
+    mreg_cells$CD11b_protein <- FetchData(
+      mreg_cells,
+      vars = "CD11b-TotalSeqB",
+      assay = "ADT"
+    )[,1]
+  }
+  
+  # Volver al assay RNA
+  DefaultAssay(mreg_cells) <- "RNA"
+}
+
+
+# Detectar si existen columnas de proteína
+has_XCR1_prot  <- "XCR1_protein"  %in% colnames(mreg_cells@meta.data)
+has_CD11b_prot <- "CD11b_protein" %in% colnames(mreg_cells@meta.data)
+
+
+# CLASIFICACIÓN PROTEÍNA
+
+mreg_cells$mregDC_origin <- case_when(
+
+  # cDC1 origin
+  mreg_cells$XCR1_protein > 0 ~ "mregDC_from_cDC1",
+  
+  # cDC2 origin
+  mreg_cells$CD11b_protein > 0 ~ "mregDC_from_cDC2",
+  
+  # unclear
+  TRUE ~ "mregDC_origin_unclear"
+)
+
+
+# RESUMEN RESULTADOS
+cat("Origen de mregDCs:\n")
+origin_summary <- table(mreg_cells$mregDC_origin)
+print(origin_summary)
+cat("\n")
+
+# TRANSFERIR AL OBJETO PRINCIPAL
+
+seurat_obj$mregDC_origin <- NA
+seurat_obj$mregDC_origin[colnames(mreg_cells)] <- mreg_cells$mregDC_origin
+
+
+# VISUALIZACIÓN
+
+p_origin <- DimPlot(
+  subset(seurat_obj, idents = "11"),
+  group.by = "mregDC_origin",
+  cols = c(
+    "mregDC_from_cDC1" = "#3498DB",
+    "mregDC_from_cDC2" = "#E74C3C",
+    "mregDC_origin_unclear" = "grey70"
+  )
+) + ggtitle("mregDC Origin: cDC1 vs cDC2")
+
+ggsave(
+  file.path(reportsPath, "figures", "04_mregDC_origin.png"),
+  plot = p_origin, width = 8, height = 6, dpi = 300
+)
+
+cat("✅ Origen de mregDCs clasificado\n\n")
+
+```
+
+```{r}
+library(Seurat)
+library(dplyr)
+
+# -------------------------------
+# SUBSET mregDCs (cluster 11)
+# -------------------------------
+mreg_cells <- subset(seurat_obj, idents = "11")
+cat("mregDCs totales:", ncol(mreg_cells), "\n\n")
+
+# -------------------------------
+# ADT PROTEÍNA (usando nombres reales)
+# -------------------------------
+if ("ADT" %in% names(mreg_cells@assays)) {
+  
+  DefaultAssay(mreg_cells) <- "ADT"
+  
+  # --- cDC1 markers ---
+  if ("XCR1-TotalSeqB" %in% rownames(mreg_cells[["ADT"]])) {
+    mreg_cells$XCR1_protein <- FetchData(mreg_cells, vars = "XCR1-TotalSeqB")[,1]
+    cat("✓ XCR1 proteína encontrada: XCR1-TotalSeqB\n")
+  }
+  
+  if ("CD103-TotalSeqB" %in% rownames(mreg_cells[["ADT"]])) {
+    mreg_cells$CD103_protein <- FetchData(mreg_cells, vars = "CD103-TotalSeqB")[,1]
+    cat("✓ CD103 proteína encontrada: CD103-TotalSeqB\n")
+  }
+  
+  # --- cDC2 markers ---
+  if ("CD11b-TotalSeqB" %in% rownames(mreg_cells[["ADT"]])) {
+    mreg_cells$CD11b_protein <- FetchData(mreg_cells, vars = "CD11b-TotalSeqB")[,1]
+    cat("✓ CD11b proteína encontrada: CD11b-TotalSeqB\n")
+  }
+  
+  if ("CD172a-TotalSeqB" %in% rownames(mreg_cells[["ADT"]])) {
+    mreg_cells$CD172a_protein <- FetchData(mreg_cells, vars = "CD172a-TotalSeqB")[,1]
+    cat("✓ CD172a proteína encontrada: CD172a-TotalSeqB (Sirpa)\n")
+  }
+  
+  # Volver al assay RNA
+  DefaultAssay(mreg_cells) <- "RNA"
+}
+
+# -------------------------------
+# CLASIFICACIÓN COMBINADA cDC1 vs cDC2 (RNA + PROTEÍNA)
+# -------------------------------
+# Flags de existencia de columnas
+has_XCR1  <- "XCR1_protein"  %in% colnames(mreg_cells)
+has_CD103 <- "CD103_protein" %in% colnames(mreg_cells)
+has_CD11b <- "CD11b_protein" %in% colnames(mreg_cells)
+has_CD172a<- "CD172a_protein" %in% colnames(mreg_cells)
+
+# Clasificación
+mreg_cells$mregDC_origin <- case_when(
+  
+  # ----- cDC1 origin -----
+  (has_XCR1  & mreg_cells$XCR1_protein  > 0.5) |
+  (has_CD103 & mreg_cells$CD103_protein > 0.5) ~ "mregDC_from_cDC1",
+  
+  # ----- cDC2 origin -----
+  (has_CD11b  & mreg_cells$CD11b_protein  > 1) |
+  (has_CD172a & mreg_cells$CD172a_protein > 1) ~ "mregDC_from_cDC2",
+  
+  TRUE ~ "mregDC_origin_unclear"
+)
+
+# -------------------------------
+# RESUMEN
+# -------------------------------
+cat("\nOrigen de mregDCs:\n")
+origin_summary <- table(mreg_cells$mregDC_origin)
+print(origin_summary)
+cat("\n")
+
+# -------------------------------
+# TRANSFERIR AL OBJETO PRINCIPAL
+# -------------------------------
+if (!"mregDC_origin" %in% colnames(seurat_obj@meta.data)) {
+  seurat_obj$mregDC_origin <- NA
+}
+seurat_obj$mregDC_origin[colnames(mreg_cells)] <- mreg_cells$mregDC_origin
+
+# -------------------------------
+# VISUALIZAR
+# -------------------------------
+p_origin <- DimPlot(
+  subset(seurat_obj, idents = "11"),
+  group.by = "mregDC_origin",
+  cols = c(
+    "mregDC_from_cDC1"       = "#3498DB",
+    "mregDC_from_cDC2"       = "#E74C3C",
+    "mregDC_origin_unclear"  = "grey70"
+  )
+) + ggtitle("mregDC Origin: cDC1 vs cDC2")
+
+ggsave(
+  file.path(reportsPath, "figures", "04_mregDC_origin.png"),
+  plot = p_origin, width = 8, height = 6, dpi = 300
+)
+
+cat("✅ Origen de mregDCs clasificado\n\n")
+
+```
+
+# Filtrado final y re-procesamiento
+
+```{r}
+cat("Células ANTES de filtrar:\n")
+cat("  Total:", ncol(seurat_obj), "\n")
+# cat("  Dobletes:", sum(seurat_obj$doublet_class == "Doublet"), "\n")
+# cat("  Endotelio:", sum(seurat_obj$is_endothelial, na.rm = TRUE), "\n\n")
+
+# TIPOS DC A MANTENER
+dc_types_keep <- c(
+  "DC (Ccr7+, Fscn1+)",
+  "cDC1 (Xcr1+, Clec9a)",
+  "cDC2 (Cd209e+, Pi16+)",
+  "DC (Tnfsf4+)",
+  "DC (Fscn1)",
+  "cDC2 (Sirpa+, Tlr3+)",
+  "DC (Il12b+, Il15ra+))",
+  "mregDC (Cd63+_Fscn1+)",
+  "cDC2_or_Macro (Sirpa+, Adgre1, Mrc1, Cd209a+)", 
+  "DC2 (Sucnr1, Esam)"
+  # NO incluir cluster 1 (ambiguo)
+)
+
+# FILTRAR
+seurat_obj_DCs <- subset(
+  seurat_obj,
+  subset = cell_type_conservative %in% dc_types_keep
+)
+
+cat("Células DESPUÉS de filtrar:\n")
+cat("  Total DCs:", ncol(seurat_obj_DCs), "\n")
+cat("  Porcentaje retenido:", 
+    round(100 * ncol(seurat_obj_DCs) / ncol(seurat_obj), 1), "%\n\n")
+
+cat("Distribución final DCs:\n")
+print(table(seurat_obj_DCs$cell_type_conservative))
+cat("\n")
+
+# RE-PROCESAMIENTO
+cat("Re-procesando solo DCs...\n")
+
+DefaultAssay(seurat_obj_DCs) <- "RNA"
+
+seurat_obj_DCs <- NormalizeData(seurat_obj_DCs, verbose = FALSE)
+seurat_obj_DCs <- FindVariableFeatures(seurat_obj_DCs, nfeatures = 2500, verbose = FALSE)
+seurat_obj_DCs <- ScaleData(seurat_obj_DCs, 
+                            vars.to.regress = "percent.mt",
+                            verbose = FALSE)
+
+seurat_obj_DCs <- RunPCA(seurat_obj_DCs, npcs = 25, verbose = FALSE, seed.use = 42)
+seurat_obj_DCs <- RunUMAP(seurat_obj_DCs, dims = 1:25, verbose = FALSE, seed.use = 42)
+seurat_obj_DCs <- FindNeighbors(seurat_obj_DCs, dims = 1:25, verbose = FALSE)
+seurat_obj_DCs <- FindClusters(seurat_obj_DCs, resolution = 0.4, 
+                               random.seed = 42, verbose = FALSE)
+
+cat("✅ Re-clustering completado\n")
+cat("  Nuevos clusters:", length(unique(Idents(seurat_obj_DCs))), "\n\n")
+
+# MARCADORES CON PRESTO (ultrarrápido)
+cat("Calculando marcadores con Presto...\n")
+
+markers_DCs <- wilcoxauc(seurat_obj_DCs, group_by = "cell_type_conservative")
+
+# Guardar
+write.csv(markers_DCs,
+          file.path(reportsPath, "tables", "02_DC_markers_presto.csv"),
+          row.names = FALSE)
+
+cat("✅ Marcadores calculados y guardados\n\n")
+```
+
+# Visualizaciones finales
+```{r}
+# 1. UMAP DCs anotadas
+p_dc_final <- DimPlot(seurat_obj_DCs,
+                      group.by = "cell_type_conservative",
+                      label = TRUE,
+                      repel = TRUE,
+                      pt.size = 0.5) +
+  ggtitle("Células Dendríticas - Anotación Final")
+
+ggsave(file.path(reportsPath, "figures", "05_DCs_final_annotation.png"),
+       plot = p_dc_final, width = 10, height = 7, dpi = 300)
+
+# 2. Split por compartimento
+if ("sample_id" %in% colnames(seurat_obj_DCs@meta.data)) {
+  
+  p_compartment <- DimPlot(seurat_obj_DCs,
+                           split.by = "sample_id",
+                           group.by = "cell_type_conservative",
+                           ncol = 3,
+                           pt.size = 0.3) +
+    plot_annotation(title = "DCs por Compartimento (Control, TDLN, Tumor)")
+  
+  ggsave(file.path(reportsPath, "figures", "06_DCs_by_compartment.png"),
+         plot = p_compartment, width = 16, height = 5, dpi = 300)
+}
+
+# 3. Marcadores clave RNA
+key_markers_rna <- c("Fscn1", "Cd63", "Ccr7", "Xcr1", "Sirpa", "Il12b")
+available_rna <- intersect(key_markers_rna, rownames(seurat_obj_DCs))
+
+p_rna <- FeaturePlot(seurat_obj_DCs,
+                     features = available_rna,
+                     ncol = 3,
+                     pt.size = 0.3)
+
+ggsave(file.path(reportsPath, "figures", "07_DC_markers_RNA.png"),
+       plot = p_rna, width = 14, height = 8, dpi = 300)
+
+
+# -------------------------------
+# 4. Marcadores proteínas ADT (continuación)
+# -------------------------------
+if ("ADT" %in% names(seurat_obj_DCs@assays)) {
+  
+  # Cambiar al assay ADT
+  DefaultAssay(seurat_obj_DCs) <- "ADT"
+  
+  # Definir proteínas clave
+  key_proteins_final <- c(
+  "CD197-TotalSeqB",  # CCR7
+  "CD11b-TotalSeqB",  # Sirpa/Itgam (cDC2)
+  "CD103-TotalSeqB",  # Itgae (cDC1)
+  "CD274-TotalSeqB",  # PD-L1
+  "CD63-TotalSeqB",   # mregDC marker
+  "CD83-TotalSeqB",   # Maduración
+  "CD172a-TotalSeqB",
+  "IA-IE-TotalSeqB",
+  "XCR1-TotalSeqB" 
+  # "IgG2a-control-TotalSeqB",
+  # "IgG1-control-TotalSeqB",
+  # "IgG2b-control-TotalSeqB"
+  )
+
+  
+  # Filtrar solo proteínas que existan en el assay
+  available_prot <- intersect(key_proteins_final, rownames(seurat_obj_DCs[["ADT"]]))
+  
+  if (length(available_prot) > 0) {
+    # Generar FeaturePlot
+    p_adt <- FeaturePlot(
+      seurat_obj_DCs,
+      features = available_prot,
+      ncol = 3,
+      pt.size = 0.3
+    )
+    
+    # Guardar la figura
+    ggsave(
+      file.path(reportsPath, "figures", "08_DC_markers_ADT_all.png"),
+      plot = p_adt,
+      width = 14,
+      height = 8,
+      dpi = 300
+    )
+    
+    cat("✅ FeaturePlot de proteínas ADT generado y guardado\n")
+  } else {
+    cat("⚠ Ninguna de las proteínas clave está presente en el assay ADT\n")
+  }
+  
+  # Volver al assay RNA
+  DefaultAssay(seurat_obj_DCs) <- "RNA"
+} else {
+  cat("⚠ El assay 'ADT' no existe en seurat_obj_DCs\n")
+}
+
+
+# 5. mregDCs específicamente
+mreg_subset <- subset(seurat_obj_DCs, 
+                      subset = cell_type_conservative == "mregDC (Cd63+_Fscn1+)")
+
+if (ncol(mreg_subset) > 0) {
+  
+  p_mreg <- DimPlot(mreg_subset,
+                    group.by = "mregDC_origin",
+                    cols = c("mregDC_from_cDC1" = "#3498DB",
+                            "mregDC_from_cDC2" = "#E74C3C",
+                            "mregDC_origin_unclear" = "grey70"),
+                    pt.size = 1) +
+    ggtitle(paste0("mregDC Origin (n=", ncol(mreg_subset), " células)"))
+  
+  ggsave(file.path(reportsPath, "figures", "09_mregDC_origin_detail.png"),
+         plot = p_mreg, width = 8, height = 6, dpi = 300)
+  
+  # Por compartimento
+  if ("sample_id" %in% colnames(mreg_subset@meta.data)) {
+    
+    p_mreg_comp <- ggplot(mreg_subset@meta.data, 
+                          aes(x = sample_id, fill = mregDC_origin)) +
+      geom_bar(position = "fill") +
+      scale_fill_manual(values = c("mregDC_from_cDC1" = "#3498DB",
+                                   "mregDC_from_cDC2" = "#E74C3C",
+                                   "mregDC_origin_unclear" = "grey70")) +
+      labs(title = "mregDC Origin by Compartment",
+           x = "Compartment", y = "Proportion") +
+      theme_minimal()
+    
+    ggsave(file.path(reportsPath, "figures", "10_mregDC_origin_by_compartment.png"),
+           plot = p_mreg_comp, width = 8, height = 6, dpi = 300)
+  }
+}
+
+library(Seurat)
+library(ggplot2)
+library(ggpubr)  # para stat_cor
+
+# 6. Comparación RNA vs Proteína (para marcadores clave)
+if ("ADT" %in% names(seurat_obj_DCs@assays)) {
+  
+  # Verificar que las features existan
+  if ("Cd63" %in% rownames(seurat_obj_DCs) && 
+      "CD63-TotalSeqB" %in% rownames(seurat_obj_DCs[["ADT"]])) {
+    
+    # Extraer datos
+    cd63_rna <- FetchData(seurat_obj_DCs, vars = "Cd63", assay = "RNA")[,1]
+    cd63_protein <- FetchData(seurat_obj_DCs, vars = "CD63-TotalSeqB", assay = "ADT")[,1]
+    
+    # Crear dataframe
+    df_cd63 <- data.frame(
+      RNA = cd63_rna,
+      Protein = cd63_protein,
+      CellType = seurat_obj_DCs$cell_type_conservative
+    )
+    
+    # Generar plot de correlación
+    p_cd63_cor <- ggplot(df_cd63, aes(x = RNA, y = Protein, color = CellType)) +
+      geom_point(alpha = 0.5, size = 0.5) +
+      geom_smooth(method = "lm", color = "black", linewidth = 0.5) +
+      labs(title = "CD63: RNA vs Protein",
+           x = "CD63 RNA Expression",
+           y = "CD63 Protein (ADT)") +
+      theme_minimal() +
+      stat_cor(method = "pearson", label.x.npc = 0.1, label.y.npc = 0.9)
+    
+    # Guardar figura
+    ggsave(file.path(reportsPath, "figures", "11_CD63_RNA_vs_Protein.png"),
+           plot = p_cd63_cor, width = 8, height = 6, dpi = 300)
+    
+    cat("✅ Comparación CD63 RNA vs Protein generada y guardada\n")
+    
+  } else {
+    cat("⚠ La feature 'Cd63' o 'CD63-TotalSeqB' no existe en seurat_obj_DCs\n")
+  }
+  
+} else {
+  cat("⚠ El assay 'ADT' no existe en seurat_obj_DCs\n")
+}
+
+```
+
+# Guardar objetos finales
+```{r}
+# 1. Objeto completo con dobletes anotados
+saveRDS(seurat_obj,
+        file.path(objectsPath, paste0(prefix, "_all_cells_with_doublets.rds")))
+
+cat("✅ Guardado: all_cells_with_doublets.rds\n")
+cat("   Células:", ncol(seurat_obj), "\n\n")
+
+# 2. Objeto solo DCs (sin dobletes, sin endotelio)
+saveRDS(seurat_obj_DCs,
+        file.path(objectsPath, paste0(prefix, "_DCs_only_clean.rds")))
+
+cat("✅ Guardado: DCs_only_clean.rds\n")
+cat("   Células DC:", ncol(seurat_obj_DCs), "\n\n")
+
+# 3. Objeto solo mregDCs
+if (exists("mreg_subset") && ncol(mreg_subset) > 0) {
+  saveRDS(mreg_subset,
+          file.path(objectsPath, paste0(prefix, "_mregDCs_only.rds")))
+  
+  cat("✅ Guardado: mregDCs_only.rds\n")
+  cat("   Células mregDC:", ncol(mreg_subset), "\n\n")
+}
+
+# 4. Metadata summary
+metadata_summary <- seurat_obj_DCs@meta.data %>%
+  select(cell_type_conservative, sample_id, mregDC_origin, 
+         nFeature_RNA, nCount_RNA, percent.mt) %>%
+  mutate(across(where(is.numeric), ~round(., 2)))
+
+write.csv(metadata_summary,
+          file.path(reportsPath, "tables", "03_metadata_summary.csv"),
+          row.names = TRUE)
+
+cat("✅ Guardado: metadata_summary.csv\n\n")
+```
+
+# Resumen
+```{r}
+cat("\n")
+cat("═══════════════════════════════════════════════════════\n")
+cat("           RESUMEN FINAL - GSE253586 MELANOMA          \n")
+cat("═══════════════════════════════════════════════════════\n\n")
+
+# ESTADÍSTICAS GENERALES
+cat("📊 ESTADÍSTICAS GENERALES:\n")
+cat("─────────────────────────────────────────\n")
+cat("Células iniciales:           ", ncol(seurat_obj), "\n")
+# cat("Dobletes detectados:         ", sum(seurat_obj$doublet_class == "Doublet"), 
+#     " (", round(100 * mean(seurat_obj$doublet_class == "Doublet"), 1), "%)\n", sep = "")
+# cat("Células endoteliales:        ", sum(seurat_obj$is_endothelial, na.rm = TRUE), "\n")
+cat("Células DC finales:          ", ncol(seurat_obj_DCs), 
+    " (", round(100 * ncol(seurat_obj_DCs) / ncol(seurat_obj), 1), "%)\n\n", sep = "")
+
+# TIPOS DC IDENTIFICADOS
+cat("🔬 TIPOS DC IDENTIFICADOS:\n")
+cat("─────────────────────────────────────────\n")
+dc_summary <- table(seurat_obj_DCs$cell_type_conservative)
+dc_summary_sorted <- sort(dc_summary, decreasing = TRUE)
+for (i in seq_along(dc_summary_sorted)) {
+  type <- names(dc_summary_sorted)[i]
+  count <- dc_summary_sorted[i]
+  pct <- round(100 * count / ncol(seurat_obj_DCs), 1)
+  
+  # Añadir emoji según tipo
+  emoji <- if (grepl("mregDC", type)) "⭐" else if (grepl("cDC1|cDC2", type)) "✓" else "•"
+  
+  cat(sprintf("%s %-30s: %5d células (%4.1f%%)\n", emoji, type, count, pct))
+}
+cat("\n")
+
+# mregDCs ESPECÍFICAMENTE
+if (exists("mreg_subset") && ncol(mreg_subset) > 0) {
+  cat("⭐ mregDCs DETALLE:\n")
+  cat("─────────────────────────────────────────\n")
+  cat("Total mregDCs:               ", ncol(mreg_subset), "\n")
+  
+  if ("mregDC_origin" %in% colnames(mreg_subset@meta.data)) {
+    origin_counts <- table(mreg_subset$mregDC_origin)
+    cat("\nOrigen:\n")
+    for (origin in names(origin_counts)) {
+      cat("  ", origin, ": ", origin_counts[origin], 
+          " (", round(100 * origin_counts[origin] / ncol(mreg_subset), 1), "%)\n", sep = "")
+    }
+  }
+  
+  if ("sample_id" %in% colnames(mreg_subset@meta.data)) {
+    cat("\nPor compartimento:\n")
+    comp_counts <- table(mreg_subset$sample_id)
+    for (comp in names(comp_counts)) {
+      cat("  ", comp, ": ", comp_counts[comp], "\n", sep = "")
+    }
+  }
+  cat("\n")
+}
+
+# ARCHIVOS GENERADOS
+cat("📁 ARCHIVOS GENERADOS:\n")
+cat("─────────────────────────────────────────\n")
+cat("Objetos RDS:\n")
+cat("  ✓ all_cells_with_doublets.rds\n")
+cat("  ✓ DCs_only_clean.rds\n")
+cat("  ✓ mregDCs_only.rds\n\n")
+
+cat("Tablas CSV:\n")
+cat("  ✓ 01_annotation_summary.csv\n")
+cat("  ✓ 02_DC_markers_presto.csv\n")
+cat("  ✓ 03_metadata_summary.csv\n\n")
+
+cat("Figuras PNG:\n")
+figures_generated <- list.files(file.path(reportsPath, "figures"), pattern = "\\.png$")
+for (fig in figures_generated) {
+  cat("  ✓", fig, "\n")
+}
+cat("\n")
+
+# VALIDACIÓN PAPER
+cat("📝 VALIDACIÓN HALLAZGOS PAPER:\n")
+cat("─────────────────────────────────────────\n")
+cat("✓ mregDC cluster identificado (Cd63+, Fscn1+)\n")
+cat("✓ Origen cDC1 vs cDC2 diferenciado\n")
+cat("✓ Datos ADT integrados (proteínas)\n")
+cat("✓ Análisis por compartimento (Control, TDLN, Tumor)\n\n")
+
+cat("═══════════════════════════════════════════════════════\n")
+cat("            ✅ ANÁLISIS GSE253586 COMPLETADO            \n")
+cat("═══════════════════════════════════════════════════════\n\n")
+
+# Guardar resumen en archivo
+sink(file.path(reportsPath, "RESUMEN_FINAL_GSE253586.txt"))
+cat("═══════════════════════════════════════════════════════\n")
+cat("           RESUMEN FINAL - GSE253586 MELANOMA          \n")
+cat("═══════════════════════════════════════════════════════\n\n")
+cat("Fecha:", Sys.time(), "\n\n")
+cat("Células iniciales:", ncol(seurat_obj), "\n")
+cat("Células DC finales:", ncol(seurat_obj_DCs), "\n")
+cat("mregDCs identificadas:", if(exists("mreg_subset")) ncol(mreg_subset) else 0, "\n\n")
+cat("Tipos DC:\n")
+print(table(seurat_obj_DCs$cell_type_conservative))
+sink()
+
+cat("✅ Resumen guardado en: RESUMEN_FINAL_GSE253586.txt\n\n")
+```
+

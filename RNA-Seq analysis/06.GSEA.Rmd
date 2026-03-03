@@ -1,0 +1,5531 @@
+---
+title: "06.GSEA"
+author: "Tania Gonzalo Santana"
+date: "2025-09-14"
+output: html_document
+---
+## Librerías
+
+```{r setup, include=FALSE}
+# Cargar paquetes
+library(clusterProfiler)
+library(org.Mm.eg.db)
+library(enrichplot)
+library(ggplot2)
+library(dplyr)
+library(fgsea)
+library(data.table)
+library(tibble)
+library(fgsea)
+library(grid)
+library(gridExtra)
+library(purrr)
+library(readxl)
+library(stringr)
+library(ComplexHeatmap)
+
+## enrichment analysis
+library("clusterProfiler")
+library("decoupleR")
+library("fgsea")
+library("msigdbr")
+# library("reactome.db")
+library("OmnipathR")
+library("GSVA")
+library("msigdb")
+library(reactome.db, lib.loc = "C:/Users/Tania/R/win-library/4.4")
+
+## packages that will be used
+## rna-seq packages
+library("limma")
+library("DESeq2")
+library("edgeR")
+library("tximport")
+library("SummarizedExperiment")
+library("dplyr")
+library("Matrix")
+library("purrr")
+library("openxlsx")
+
+## genes
+library("biomaRt")
+library("org.Mm.eg.db")
+
+## visualization
+library("ggplot2")
+library("RColorBrewer")
+library("plotly")
+library("ggpubr")
+library("ComplexHeatmap")
+library("ggvenn")
+
+## enrichment analysis
+library("clusterProfiler")
+library("decoupleR")
+library("fgsea")
+library("msigdbr")
+library("reactome.db")
+library("OmnipathR")
+library("GSVA")
+library("msigdb")
+
+## clustering analysis
+library("factoextra")
+library("cluster")
+
+## dendrograms
+library("dendextend")
+
+## enrichment analysis
+library("fgsea")
+## over-representation analysis
+library("clusterProfiler")
+```
+
+# Definición de paths
+
+```{r setup, include=FALSE}
+## paths
+projectPath <- here::here()
+dataPath <- here::here("data")
+metadataPath <- here::here("metadata")
+sourceCode <- here::here("src")
+objectsPath <- here::here("objects/06.GSEA")
+reportsPath <- here::here("reports/06.GSEA")
+prefix <- "06.GSEA"
+prefix.prev <- "01.4.removeBathEffect"
+prefix.prev1 <- "01.Preprocessing.without42.clean"
+objectsPath.prev1 <- here::here("objects", "01.1.Preprocessing.without42.clean")
+objectsPath.prev <- here::here("objects", "01.4.removeBathEffect")
+
+```
+
+# Rmarkdown configuration and global options
+
+```{r setup, include=FALSE}
+## scr code
+source(file.path(sourceCode, "helperFunctions.R"))
+
+## rmarkdown settings
+knitr::opts_chunk$set(
+  echo = FALSE,
+  fig.align = "center",
+  fig.path = file.path(reportsPath, "plots/"),
+  fig.pos = "H",
+  message = FALSE,
+  warning = FALSE,
+  comment = NA,
+  dev = c("png"),
+  dpi = 300
+)
+
+## global options
+options(encoding = 'UTF-8')
+```
+
+# Carga de datos
+```{r}
+# Cargar el objeto
+results_list <- readRDS(file = file.path(objectsPath.prev, paste0(prefix.prev, ".results_list.limma.NOT_PAIRED_removeBatchEffect.rds")))
+
+colorsConditions <- readRDS(
+  file.path(objectsPath.prev1, paste0(prefix.prev1, ".colorsConditions.rds"))
+)
+
+```
+
+# Ver cuentos genes DEGs
+```{r}
+# Umbral para considerar un gen diferencialmente expresado
+pval_cutoff <- 0.05
+
+# Recorrer todos los resultados
+for (name in names(results_list)) {
+  
+  cat("\n### Contraste:", name, "###\n")
+  
+  tt <- results_list[[name]]$topTable
+  contrast_name <- results_list[[name]]$contrast_name
+  
+  for (c in contrast_name) {
+    nDEG <- sum(tt$adj.P.Val < pval_cutoff)
+    cat(c, ": ", nDEG, " genes significativamente expresados (adj.P.Val <", pval_cutoff, ")\n", sep = "")
+  }
+}
+
+```
+
+## Constrastes globales
+### limma+voom
+```{r, eval=FALSE}
+# Listar los archivos generados
+dge_files <- list.files(objectsPath.prev, pattern = "DGEfiltData.*\\.rds$", full.names = TRUE)
+meta_files <- list.files(objectsPath.prev, pattern = "samplesMetadata.*\\.rds$", full.names = TRUE)
+
+# Cargar en listas nombradas
+dge_list <- setNames(lapply(dge_files, readRDS), 
+                     gsub("\\.rds$", "", basename(dge_files)))
+meta_list <- setNames(lapply(meta_files, readRDS), 
+                      gsub("\\.rds$", "", basename(meta_files)))
+
+# Revisa lo cargado
+names(dge_list)
+names(meta_list)
+```
+#### NOT PAIRED
+```{r, eval=FALSE,fig.width=14, fig.height=9.5}
+results_list <- list()
+
+for (name in names(dge_list)) {
+  
+  cat("Procesando:", name, "\n")
+  
+  dge  <- dge_list[[name]]
+  meta <- meta_list[[sub("DGEfiltData", "samplesMetadata", name)]]
+  
+  # Asegurar factores
+  meta$microRNA <- factor(meta$microRNA)
+  meta$microRNA <- droplevels(meta$microRNA)
+  levels(meta$microRNA) <- make.names(levels(meta$microRNA))
+  meta$microRNA <- factor(meta$microRNA, levels = c("Empty", setdiff(levels(meta$microRNA), "Empty")))
+  
+  if (length(levels(meta$microRNA)) < 2) {
+    message("Solo hay un nivel en ", name, "- se salta este objeto")
+    next
+  }
+  
+  # Diseño sin intercepto
+  design <- model.matrix(~0 + microRNA, data = meta)
+  colnames(design) <- levels(meta$microRNA)
+  
+  # Voom
+  v <- voom(dge, design, plot = FALSE)
+  
+  # Aplicar ComBat
+  # Definí tu variable de batch en el metadata (ej: meta$batch)
+  if (!"batch" %in% colnames(meta)) {
+    stop(" Falta la columna 'batch' en metadata para aplicar ComBat")
+  }
+  
+  expr_combat <- sva::ComBat(
+    dat = v$E, 
+    batch = meta$batch, 
+    mod   = NULL
+  )
+  
+  # Ajuste lineal usando los datos corregidos
+  fit <- lmFit(expr_combat, design)
+  
+  # Contraste microRNA vs Empty
+  miR_name <- setdiff(colnames(design), "Empty")
+  contrast.matrix <- makeContrasts(contrasts = paste0(miR_name, " - Empty"), levels = design)
+  
+  fit2 <- contrasts.fit(fit, contrast.matrix)
+  fit2 <- eBayes(fit2)
+  
+  coef_name <- colnames(contrast.matrix)
+  
+  # Guardar resultados
+  results_list[[name]] <- list(
+    fit = fit2,
+    contrast_name = coef_name,
+    topTable = topTable(fit2, coef = coef_name, number = Inf)
+  )
+  
+  cat("Finalizado:", name, "\n")
+}
+
+```
+# Cargar datos
+```{r}
+# Cambia esto por la ruta a tu archivo GMT
+# gmt_file <- file.path(paste0(dataPath, "/m3.all.v2025.1.Mm.symbols.gmt"))
+gmt_file <- file.path(paste0(dataPath, "/m2.all.v2025.1.Mm.symbols.gmt"))
+
+
+# ================================
+# Lista para guardar resultados de GSEA
+# ================================
+gsea_results_list <- list()
+
+# ================================
+# Iterar sobre cada microRNA / dataset
+# ================================
+for (name in names(results_list)) {
+  
+  cat("Procesando GSEA para:", name, "\n")
+  
+  tt <- results_list[[name]]$topTable
+  
+  # Verificar que haya datos
+  if (nrow(tt) == 0) {
+    cat("  - No hay genes para:", name, "- se salta\n")
+    next
+  }
+  
+  # Crear vector nombrado por logFC, ordenado descendente
+  gene_list <- tt$logFC
+  names(gene_list) <- rownames(tt)
+  gene_list <- sort(gene_list, decreasing = TRUE)
+  
+  # Realizar GSEA
+  gsea_res <- tryCatch({
+    GSEA(
+      geneList = gene_list,
+      TERM2GENE = read.gmt(gmt_file),
+      pvalueCutoff = 0.05,
+      verbose = FALSE
+    )
+  }, error = function(e) {
+    cat("  - Error en GSEA para:", name, "\n")
+    return(NULL)
+  })
+  
+  # Guardar resultados si no es NULL
+  if (!is.null(gsea_res)) {
+    gsea_results_list[[name]] <- gsea_res
+  }
+  
+  cat("Finalizado GSEA para:", name, "\n\n")
+}
+```
+
+
+```{r}
+gsea_results_list
+
+saveRDS(gsea_results_list, file.path(objectsPath, paste0(prefix, ".gsea_results_list.rds")))
+```
+
+
+```{r}
+# ================================
+# Carpeta de salida
+# ================================
+output_dir <- "GSEA_results"
+if(!dir.exists(output_dir)) dir.create(output_dir)
+
+# ================================
+# Inicializar tabla resumen
+# ================================
+summary_table <- data.frame(
+  microRNA = character(),
+  n_enriched_terms = integer(),
+  max_NES = numeric(),
+  min_p_adjust = numeric(),
+  stringsAsFactors = FALSE
+)
+
+# ================================
+# PDF para guardar gráficos
+# ================================
+pdf(file.path(output_dir, "GSEA_dotplots.pdf"), width=12, height=8)
+
+# ================================
+# Iterar sobre microRNAs
+# ================================
+for (name in names(gsea_results_list)) {
+
+  gsea_obj <- gsea_results_list[[name]]
+  n_terms <- nrow(gsea_obj@result)
+
+  # Resumen
+  if(n_terms > 0) {
+    max_NES <- max(abs(gsea_obj@result$NES))
+    min_p <- min(gsea_obj@result$p.adjust)
+  } else {
+    max_NES <- NA
+    min_p <- NA
+  }
+
+  summary_table <- rbind(summary_table,
+                         data.frame(microRNA=name,
+                                    n_enriched_terms=n_terms,
+                                    max_NES=max_NES,
+                                    min_p_adjust=min_p))
+
+  # Graficar si hay términos
+  if(n_terms > 0) {
+    print(dotplot(gsea_obj, showCategory=10) +
+            ggtitle(paste("Top pathways -", name)))
+  }
+}
+
+# Cerrar PDF
+dev.off()
+
+# ================================
+# Guardar tabla resumen
+# ================================
+write.csv(summary_table, file=file.path(output_dir, "GSEA_summary_table.csv"),
+          row.names = FALSE)
+
+# ================================
+# Mensaje final
+# ================================
+cat("¡GSEA completado!\n")
+cat("PDF de dotplots en:", file.path(output_dir, "GSEA_dotplots.pdf"), "\n")
+cat("Tabla resumen en:", file.path(output_dir, "GSEA_summary_table.csv"), "\n")
+```
+
+
+
+-------------
+# DIEGO
+## Enrichment analysis of main pathways over time with GSEA
+### Crear tablas con topTable guardadas con removeBatchEffect
+```{r}
+# Directorio donde están los excels
+dir_path <- "report_removeBatchEffect"
+
+# Listar todos los excels que correspondan a tus topTables
+files <- list.files(dir_path, pattern = "removeBatchEffect_DGEfiltData_.*\\.xlsx$", full.names = TRUE)
+
+# Crear lista con los dataframes
+all.tables <- lapply(files, function(f) {
+  # Leer excel
+  df <- read_excel(f)
+  
+  # Asegurarse de que la primera columna (SYMBOL) sea tratada como rownames si se quiere
+  df <- df %>% rename(SYMBOL = 1)
+  
+  return(df)
+})
+
+# Nombres de lista = contraste (extraído del nombre de archivo)
+names(all.tables) <- files %>%
+  basename() %>%
+  str_remove("^01_4_removeBatchEffect_DGEfiltData_") %>%
+  str_remove("\\.xlsx$")%>%
+  str_replace_all("-", ".")
+
+```
+Al final, obtienemos un objeto R llamado all.tables que es una lista de data frames, donde:
+
+- Cada elemento representa un contraste (comparación experimental).
+- Cada data frame tiene todos los genes (no filtrados).
+- Contiene columnas como SYMBOL, logFC, P.Value, etc.
+- Se usará más adelante para construir el ranking de genes que necesita GSEA
+(por ejemplo, ordenando los genes por logFC).
+
+#### Crear lista de vectores para GSEA
+```{r}
+ranks.comparisons <- all.tables %>% 
+  map(\(x) {
+    x %>% 
+      arrange(desc(logFC)) %>%   # ordenar de mayor a menor logFC
+      select(SYMBOL, logFC) %>%  # quedarnos solo con símbolo y logFC
+      deframe()                  # convertir en named numeric vector
+  }) %>% 
+  setNames(names(all.tables))
+
+
+head(ranks.comparisons$cDC1_miR.100_vsEmpty)
+```
+
+#### KEGG
+Preparamos anotaciones KEGG (term2gene):
+
+Se crea el mapa de qué genes pertenecen a qué rutas KEGG (es decir, las "gene sets"). 
+Para ello primero cargamos nustro genesMetadada.Esto se usará para mapear entre diferentes identificadores (SYMBOL, REFSEQ, ENTREZID, etc.).
+```{r}
+genesMetadata <- readRDS(
+  file.path(objectsPath.prev1, paste0(prefix.prev1, ".genemetadata.rds"))
+)
+```
+
+Después mapeamos símbolos a identificadores RefSeq:
+- Usamos la base de datos de anotaciones org.Mm.eg.db (ratón).
+- Conviertimos símbolos de genes (SYMBOL) a sus IDs RefSeq.
+
+```{r}
+genes <- suppressMessages(
+  AnnotationDbi::mapIds(
+    org.Mm.eg.db, 
+    keys = genesMetadata$external_gene_name, 
+    column = "REFSEQ",
+    keytype = "SYMBOL", 
+    multiVals = 'first' # Si un símbolo tiene varios RefSeq, se toma el primero
+  )
+)
+
+## Crear un data frame limpio con esos mapeos
+genesAnnoDbi <- stack(genes)
+colnames(genesAnnoDbi) <- c("UNIPROT", "SYMBOL")
+```
+
+```{r}
+# Descargar links Gene ↔ Pathway para ratón (mmu)
+tab <- getGeneKEGGLinks(species = "mmu")
+
+# Mapear los ENTREZID a símbolos de gen
+tab$Symbol <- mapIds(
+  org.Mm.eg.db,
+  keys = tab$GeneID,
+  column = "SYMBOL",
+  keytype = "ENTREZID",
+  multiVals = "first"
+)
+
+# Obtener nombres de pathways KEGG
+namesPathways <- getKEGGPathwayNames(species = "mmu")
+
+# Crear lista pathways → genes
+listKegg <- split(tab, f = tab$PathwayID)
+listKeggmod <- lapply(listKegg, function(x) x[["Symbol"]])
+
+# Construir tabla term2gene (lo que usa clusterProfiler::GSEA/fgsea)
+namesVec <- setNames(namesPathways$Description, namesPathways$PathwayID)
+
+term2geneKegg <- tab %>%
+  mutate(pathway_name = namesVec[PathwayID]) %>%
+  select(pathway_name, Symbol)
+
+```
+
+
+#### Preparar los pathways y ejecutar fgsea para cada comparación
+Partimos de:
+
+- ranks.comparisons → una lista con un vector por comparación, donde los genes están ordenados por logFC.
+- listKeggmod → una lista donde cada elemento representa una ruta KEGG y contiene los genes asociados (pathway → genes).
+
+Con ello, vamos a correr GSEA para cada contraste usando fgsea.
+
+```{r, fig.width=12, fig.height=6}
+
+# pathways: tu lista listKeggmod (pathway_name -> genes)
+pathways <- listKeggmod
+
+# Ejecutar fgsea para cada ranking en ranks.comparisons
+listGSEA.KEGG <- lapply(
+  names(ranks.comparisons), \(x) {
+    fgseaRes <- fgsea(
+      pathways = pathways,
+      stats = ranks.comparisons[[x]], 
+      minSize = 15,
+      maxSize = 500
+    )
+    
+    head(fgseaRes)
+    
+    # Extraer los top pathways positivos y negativos
+    topUp <- fgseaRes[NES > 0][head(order(padj), n = 10), pathway]
+    topDown <- fgseaRes[NES < 0][head(order(padj), n = 10), pathway]
+    topAll <- c(topUp, rev(topDown))
+    
+    print(paste("Comparación:", x))
+    print(paste("Número de rutas:", nrow(fgseaRes)))
+    print(paste("TopUp:", length(topUp), "TopDown:", length(topDown)))
+
+    
+    # Tabla GSEA visual
+    grid.newpage()
+    print(
+      plotGseaTable(
+        pathways[topAll],
+        ranks.comparisons[[x]],
+        fgseaRes,
+        gseaParam = 0.5
+      )
+    )
+    
+    # grDevices::dev.interactive()
+    # print(
+    #   plotGseaTable(
+    #     pathways[topAll], ranks.comparisons[[x]], fgseaRes, gseaParam = 0.5
+    #   )
+    # )
+    return(fgseaRes)
+  }
+) %>% setNames(names(ranks.comparisons))
+
+```
+
+Lo mismo pero guardar en pdf
+```{r}
+# Guardar con nombres mmu
+
+library(fgsea)
+library(gridExtra)
+
+# Crear un df para guardar la información resumida
+gsea_summary <- data.frame(
+  Comparacion = character(),
+  Num_Rutas = integer(),
+  TopUp = integer(),
+  TopDown = integer(),
+  stringsAsFactors = FALSE
+)
+
+# Crear lista para guardar plots
+plots_list <- list()
+
+# Abrir PDF para guardar todos los plots
+pdf("GSEA_all_comparisons_pathways.pdf", width = 12, height = 7)
+
+listGSEA.KEGG <- lapply(names(ranks.comparisons), function(x) {
+
+  fgseaRes <- fgsea(
+    pathways = pathways,
+    stats = ranks.comparisons[[x]],
+    minSize = 15,
+    maxSize = 500
+  )
+
+  # Extraer top pathways
+  topUp <- fgseaRes[NES > 0][head(order(padj), n = 10), pathway]
+  topDown <- fgseaRes[NES < 0][head(order(padj), n = 10), pathway]
+  topAll <- c(topUp, rev(topDown))
+
+  # Guardar resumen en df
+  gsea_summary <<- rbind(
+    gsea_summary,
+    data.frame(
+      Comparacion = x,
+      Num_Rutas = nrow(fgseaRes),
+      TopUp = length(topUp),
+      TopDown = length(topDown),
+      stringsAsFactors = FALSE
+    )
+  )
+
+  # Generar plot y dibujarlo en el PDF
+  grid.newpage()
+  p <- plotGseaTable(
+    pathways[topAll],
+    ranks.comparisons[[x]],
+    fgseaRes,
+    gseaParam = 0.5
+  )
+  grid.draw(p)
+
+  # Guardar plot en la lista por si queremos manipularlo en R
+  plots_list[[x]] <<- p
+
+  return(fgseaRes)
+}) %>% setNames(names(ranks.comparisons))
+
+# Cerrar el PDF
+dev.off()
+```
+
+```{r}
+# namesVec <- setNames(namesPathways$Description, namesPathways$PathwayID)
+# 
+# # library(fgsea)
+# # library(gridExtra)
+# 
+# # Crear un df para guardar la información resumida
+# gsea_summary <- data.frame(
+#   Comparacion = character(),
+#   Num_Rutas = integer(),
+#   TopUp = integer(),
+#   TopDown = integer(),
+#   stringsAsFactors = FALSE
+# )
+# 
+# # Crear lista para guardar plots
+# plots_list <- list()
+# 
+# # Abrir PDF para guardar todos los plots
+# pdf("GSEA_all_comparisons.pdf", width = 12, height = 7)
+# 
+# # Ejecutar GSEA para cada comparación
+# listGSEA.KEGG <- lapply(names(ranks.comparisons), function(x) {
+#   
+#   fgseaRes <- fgsea(
+#     pathways = pathways,                 # lista pathways -> genes (IDs KEGG)
+#     stats = ranks.comparisons[[x]], 
+#     minSize = 15,
+#     maxSize = 500
+#   )
+#   
+#   # ✅ Reemplazar IDs de pathways por nombres descriptivos directamente
+#   fgseaRes$pathway <- namesVec[fgseaRes$pathway]
+#   fgseaRes$pathway[is.na(fgseaRes$pathway)] <- "Unknown pathway"
+# 
+#   # Extraer top pathways (usando los nombres descriptivos)
+#   topUp <- fgseaRes[NES > 0][head(order(padj), n = 10), pathway]
+#   topDown <- fgseaRes[NES < 0][head(order(padj), n = 10), pathway]
+#   topAll <- c(topUp, rev(topDown))
+#   
+#   # Guardar resumen en df global
+#   gsea_summary <<- rbind(
+#     gsea_summary,
+#     data.frame(
+#       Comparacion = x,
+#       Num_Rutas = nrow(fgseaRes),
+#       TopUp = length(topUp),
+#       TopDown = length(topDown),
+#       stringsAsFactors = FALSE
+#     )
+#   )
+#   
+#   # Generar plot de GSEA con nombres descriptivos
+#   grid.newpage()
+#   p <- plotGseaTable(
+#     pathways[topAll],             # Usa los nombres descriptivos aquí también
+#     ranks.comparisons[[x]],
+#     fgseaRes,
+#     gseaParam = 0.5
+#   )
+#   grid.draw(p)
+#   
+#   # Guardar plot en lista
+#   plots_list[[x]] <<- p
+#   
+#   # Devolver resultados con nombres descriptivos
+#   return(fgseaRes)
+# }) %>% setNames(names(ranks.comparisons))
+# 
+# # Cerrar el PDF
+# dev.off()
+
+```
+
+```{r}
+# library(fgsea)
+# library(grid)
+# library(dplyr)
+# library(stringr)
+# 
+# # pathways: tu lista listKeggmod (pathway_name -> genes)
+# pathways <- listKeggmod
+# 
+# # Crear PDF donde se guardarán todos los plots
+# pdf("GSEA_KEGG_allContrasts.pdf", width = 12, height = 8)
+# 
+# # Ejecutar fgsea para cada ranking en ranks.comparisons
+# listGSEA.KEGG <- lapply(
+#   names(ranks.comparisons), \(x) {
+#     
+#     fgseaRes <- fgsea(
+#       pathways = pathways,
+#       stats = ranks.comparisons[[x]], 
+#       minSize = 15,
+#       maxSize = 500
+#     )
+#     
+#     # Unir con los nombres de pathways
+#     fgseaRes <- fgseaRes %>%
+#       left_join(namesPathways, by = c("pathway" = "PathwayID")) %>%
+#       mutate(Description = str_trunc(Description, width = 50, side = "right")) %>%
+#       relocate(Description, .after = pathway)
+#     
+#     # Top pathways positivos y negativos
+#     topUp <- fgseaRes[NES > 0][head(order(padj), n = 10), pathway]
+#     topDown <- fgseaRes[NES < 0][head(order(padj), n = 10), pathway]
+#     topAll <- c(topUp, rev(topDown))
+#     
+#     print(paste("Comparación:", x))
+#     print(paste("Número de rutas:", nrow(fgseaRes)))
+#     print(paste("TopUp:", length(topUp), "TopDown:", length(topDown)))
+#     
+#     # Crear nueva página en el PDF
+#     grid.newpage()
+#     grid.text(paste("Comparación:", x), y = 0.95, gp = gpar(fontsize = 16, fontface = "bold"))
+#     
+#     # Plot GSEA
+#     print(
+#       plotGseaTable(
+#         pathways[topAll],
+#         ranks.comparisons[[x]],
+#         fgseaRes,
+#         gseaParam = 0.5
+#       )
+#     )
+#     
+#     return(fgseaRes)
+#   }
+# ) %>% setNames(names(ranks.comparisons))
+# 
+# # Cerrar el PDF
+# dev.off()
+
+
+```
+
+
+#### Extraer rutas significativas y preparar matrices
+todas las rutas que son significativas (padj ≤ 0.05) de todas las comparaciones!!!
+
+No se pierde ninguna ruta que haya sido significativa en al menos una comparación. Aunque sí se pueden perder rutas que no sean significativas en ninguna comparación, porque solo estás guardando las que cumplen padj <= 0.05 en alguna comparación.
+
+Estamos filtrando rutas por significancia global y luego creando un "universo de rutas" que luego usarás para el heatmap. Esto es útil para enfocarse solo en lo relevante, pero perderás información sobre rutas no significativas, si quisieras mostrar todos los NES aunque no sean significativos.
+
+
+```{r}
+saveRDS(
+  listGSEA.KEGG,
+  file = file.path(objectsPath, paste0(prefix, ".listGSEA.KEGG.rds"))
+)
+
+listGSEA.KEGG <- readRDS(file = file.path(objectsPath, paste0(prefix, ".listGSEA.KEGG.rds")))
+```
+
+
+```{r}
+# Extraer todas las rutas significativas (padj <= 0.05)
+pathways.sig <- listGSEA.KEGG %>% 
+  lapply(
+    \(x) x %>% filter(padj <= 0.05) %>% pull(pathway)
+  ) %>% unlist() %>% unique()
+
+# Construir un dataframe con NES y padj de esas rutas
+df.KEGG.GSEA <- names(listGSEA.KEGG) %>% lapply(
+  \(x) {
+    listGSEA.KEGG[[x]] %>% 
+      filter(pathway %in% pathways.sig) %>% 
+      select(pathway, NES, padj) %>% 
+      mutate(topic = x)
+  }
+) %>% do.call(rbind, .) %>% mutate(
+  topic = factor(topic, levels = names(ranks.comparisons))
+)
+
+head(df.KEGG.GSEA)
+```
+
+Modificar el df
+
+```{r}
+# Renombrar la columna pathway a pathwayID
+df.KEGG.GSEA <- df.KEGG.GSEA %>%
+  rename(pathwayID = pathway)
+
+# Hacer un left_join con namesPathway para obtener la descripción
+df.KEGG.GSEA <- df.KEGG.GSEA %>%
+  left_join(namesPathways %>% select(PathwayID, Description),
+            by = c("pathwayID" = "PathwayID")) %>%
+  # Crear la nueva columna pathway cortando lo que viene después del "-"
+  mutate(pathway = str_trim(str_split_fixed(Description, "-", 2)[,1])) %>%
+  # Opcional: eliminar la columna Description si no quieres mantenerla
+  select(-Description)
+
+# Ver el resultado
+head(df.KEGG.GSEA)
+
+```
+
+
+
+
+```{r}
+# Matriz de NES para el heatmap
+mm.heatmap.NES <- df.KEGG.GSEA %>% 
+  reshape2::acast(pathway ~ topic, value.var = "NES") 
+
+# Reemplazar NA por 0 (para que no aparezcan vacíos en el heatmap)
+mm.heatmap.NES[is.na(mm.heatmap.NES)] <- 0
+
+# Matriz de padj para el heatmap
+mm.heatmap.padj <- df.KEGG.GSEA %>% 
+  reshape2::acast(pathway ~ topic, value.var = "padj") 
+
+# Reemplazar NA por 1 (no significativo)
+mm.heatmap.padj[is.na(mm.heatmap.padj)] <- 1
+
+```
+
+```{r}
+saveRDS(
+  mm.heatmap.NES,
+  file = file.path(objectsPath, paste0(prefix, ".mm.heatmap.NES.KEGG.cDC1.rds"))
+)
+```
+
+
+#### Heatmap
+Heatmap “crudo” de NES, ideal para ver la magnitud de las puntuaciones tal cual son -- todas
+```{r, fig.height=6, fig.width=8}
+Heatmap(
+  mm.heatmap.NES,
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_names_gp = gpar(fontsize = 8),
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"),
+  cluster_columns = FALSE,
+  cluster_rows = TRUE,
+  show_row_dend = TRUE,
+  show_column_dend = FALSE,
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(140, "mm"),
+  #heatmap_height = unit(100, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          mm.heatmap.padj[i, j] > 0.05 ~ "",
+          mm.heatmap.padj[i, j] <= 0.001 ~ "****",
+          mm.heatmap.padj[i, j] <= 0.005 ~ "***",
+          mm.heatmap.padj[i, j] <= 0.01 ~ "**",
+          mm.heatmap.padj[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+
+```
+Heatmap “crudo” de NES, ideal para ver la magnitud de las puntuaciones tal cual son -- solo 4 primeras (cDC1)
+
+```{r, fig.height=6, fig.width=8}
+# Ajustamos tamaño automático según filas
+n_filas <- nrow(mm.heatmap.NES)
+
+# Heatmap crudo NES (primer tipo)
+Heatmap(
+  mm.heatmap.NES[, 1:4],  # ajusta columnas si quieres otras
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  heatmap_width = unit(140, "mm"),
+  # heatmap_height = unit(5 * n_filas, "mm"),  # ajusta altura de filas
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      case_when(
+        mm.heatmap.padj[i, j] > 0.05 ~ "",
+        mm.heatmap.padj[i, j] <= 0.001 ~ "****",
+        mm.heatmap.padj[i, j] <= 0.005 ~ "***",
+        mm.heatmap.padj[i, j] <= 0.01 ~ "**",
+        mm.heatmap.padj[i, j] <= 0.05 ~ "*"
+      ), x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+
+```
+
+Heatmap de NES normalizados por fila, útil para comparar patrones relativos entre condiciones.
+
+```{r, fig.height=12, fig.width=8}
+# Heatmap escalado por fila
+Heatmap(
+  t(scale(t(mm.heatmap.NES[, 1:4]))),
+  column_title = "GSEA (row-scaled)",
+  row_names_gp = gpar(fontsize = 8),
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES (scaled)",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  heatmap_width = unit(140, "mm"),
+  heatmap_height = unit(5 * n_filas, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      case_when(
+        mm.heatmap.padj[i, j] > 0.05 ~ "",
+        mm.heatmap.padj[i, j] <= 0.001 ~ "****",
+        mm.heatmap.padj[i, j] <= 0.005 ~ "***",
+        mm.heatmap.padj[i, j] <= 0.01 ~ "**",
+        mm.heatmap.padj[i, j] <= 0.05 ~ "*"
+      ), x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+Heatmap personalizado con solo las comparaciones de interés.
+```{r, fig.height=12, fig.width=8}
+# Heatmap columnas seleccionadas (tercer tipo)
+Heatmap(
+  mm.heatmap.NES[, c("cDC1_miR.100_vsEmpty", "cDC2_miR.100_vsEmpty")],
+  column_title = "GSEA (selected comparisons)",
+  row_names_gp = gpar(fontsize = 8),
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  heatmap_width = unit(140, "mm"),
+  heatmap_height = unit(5 * n_filas, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      case_when(
+        mm.heatmap.padj[i, j] > 0.05 ~ "",
+        mm.heatmap.padj[i, j] <= 0.001 ~ "****",
+        mm.heatmap.padj[i, j] <= 0.005 ~ "***",
+        mm.heatmap.padj[i, j] <= 0.01 ~ "**",
+        mm.heatmap.padj[i, j] <= 0.05 ~ "*"
+      ), x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+### Separated cell_type
+#### cDC1
+#### Crear tablas con topTable guardadas con removeBatchEffect
+```{r}
+# Directorio donde están los excels
+dir_path <- "report_removeBatchEffect"
+
+# Listar todos los excels que correspondan a tus topTables
+files <- list.files(dir_path, pattern = "removeBatchEffect_DGEfiltData_cDC1_.*\\.xlsx$", full.names = TRUE)
+
+# Crear lista con los dataframes
+all.tables.cDC1 <- lapply(files, function(f) {
+  # Leer excel
+  df <- read_excel(f)
+  
+  # Asegurarse de que la primera columna (SYMBOL) sea tratada como rownames si se quiere
+  df <- df %>% rename(SYMBOL = 1)
+  
+  # # Filtrar igual que en tu código original
+  # df <- df %>% 
+  #   filter(P.Value <= 0.05, abs(logFC) >= 1)
+  
+  return(df)
+})
+
+# Nombres de lista = contraste (extraído del nombre de archivo)
+names(all.tables.cDC1) <- files %>%
+  basename() %>%
+  str_remove("^01_4_removeBatchEffect_DGEfiltData_") %>%
+  str_remove("\\.xlsx$")%>%
+  str_replace_all("-", ".")
+
+```
+
+#### Crear lista de vectores para GSEA
+```{r}
+# Crear lista de vectores para GSEA
+ranks.comparisons.cDC1 <- all.tables.cDC1 %>% 
+  map(\(x) {
+    x %>% 
+      arrange(desc(logFC)) %>%   # ordenar de mayor a menor logFC
+      select(SYMBOL, logFC) %>%  # quedarnos solo con símbolo y logFC
+      deframe()                  # convertir en named numeric vector
+  }) %>% 
+  setNames(names(all.tables.cDC1))
+
+
+head(ranks.comparisons.cDC1$cDC1_miR.100_vsEmpty)
+```
+
+
+
+```{r}
+# Descargar links Gene ↔ Pathway para ratón (mmu)
+tab <- getGeneKEGGLinks(species = "mmu")
+
+# Mapear los ENTREZID a símbolos de gen
+tab$Symbol <- mapIds(
+  org.Mm.eg.db,
+  keys = tab$GeneID,
+  column = "SYMBOL",
+  keytype = "ENTREZID",
+  multiVals = "first"
+)
+
+# Obtener nombres de pathways KEGG
+namesPathways <- getKEGGPathwayNames(species = "mmu")
+
+# Crear lista pathways → genes
+listKegg <- split(tab, f = tab$PathwayID)
+listKeggmod <- lapply(listKegg, function(x) x[["Symbol"]])
+
+# Construir tabla term2gene (lo que usa clusterProfiler::GSEA/fgsea)
+namesVec <- setNames(namesPathways$Description, namesPathways$PathwayID)
+
+term2geneKegg <- tab %>%
+  mutate(pathway_name = namesVec[PathwayID]) %>%
+  select(pathway_name, Symbol)
+
+```
+
+#### Preparar los pathways y ejecutar fgsea para cada comparación
+
+```{r, fig.width=12, fig.height=6}
+# pathways: tu lista listKeggmod (pathway_name -> genes)
+pathways <- listKeggmod
+
+# Crear un vector que mapee PathwayID -> descripción corta
+pathway_names <- setNames(
+  str_trim(str_split_fixed(namesPathways$Description, "-", 2)[,1]),
+  namesPathways$PathwayID
+)
+
+# Renombrar los elementos de la lista pathways usando la descripción corta
+names(pathways) <- pathway_names[names(pathways)]
+
+# Ver el resultado
+names(pathways)
+
+# Ejecutar fgsea para cada ranking en ranks.comparisons
+listGSEA.KEGG.cDC1 <- lapply(
+  names(ranks.comparisons.cDC1), \(x) {
+    fgseaRes <- fgsea(
+      pathways = pathways,
+      stats = ranks.comparisons.cDC1[[x]], 
+      minSize = 15,
+      maxSize = 500
+    )
+    
+    head(fgseaRes)
+    
+    # Extraer los top pathways positivos y negativos
+    topUp <- fgseaRes[NES > 0][head(order(padj), n = 10), pathway]
+    topDown <- fgseaRes[NES < 0][head(order(padj), n = 10), pathway]
+    topAll <- c(topUp, rev(topDown))
+    
+    print(paste("Comparación:", x))
+    print(paste("Número de rutas:", nrow(fgseaRes)))
+    print(paste("TopUp:", length(topUp), "TopDown:", length(topDown)))
+
+    
+    # Tabla GSEA visual
+    grid.newpage()
+    print(
+      plotGseaTable(
+        pathways[topAll],
+        ranks.comparisons.cDC1[[x]],
+        fgseaRes,
+        gseaParam = 0.5
+      )
+    )
+    
+    # grDevices::dev.interactive()
+    # print(
+    #   plotGseaTable(
+    #     pathways[topAll], ranks.comparisons[[x]], fgseaRes, gseaParam = 0.5
+    #   )
+    # )
+    return(fgseaRes)
+  }
+) %>% setNames(names(ranks.comparisons.cDC1))
+
+```
+
+Lo mismo pero guardar en pdf
+```{r}
+library(fgsea)
+library(gridExtra)
+
+# Crear lista para guardar plots
+plots_list <- list()
+
+# Abrir PDF para guardar todos los plots
+pdf("cDC1.GSEA_all_comparisons.pdf", width = 12, height = 7)
+
+listGSEA.KEGG.cDC1 <- lapply(names(ranks.comparisons.cDC1), function(x) {
+
+  fgseaRes <- fgsea(
+    pathways = pathways,
+    stats = ranks.comparisons.cDC1[[x]],
+    minSize = 15,
+    maxSize = 500
+  )
+
+  # Extraer top pathways
+  topUp <- fgseaRes[NES > 0][head(order(padj), n = 10), pathway]
+  topDown <- fgseaRes[NES < 0][head(order(padj), n = 10), pathway]
+  topAll <- c(topUp, rev(topDown))
+
+  # Generar plot y dibujarlo en el PDF
+  grid.newpage()
+  p <- plotGseaTable(
+    pathways[topAll],
+    ranks.comparisons.cDC1[[x]],
+    fgseaRes,
+    gseaParam = 0.5
+  )
+  grid.draw(p)
+
+  # Guardar plot en la lista por si queremos manipularlo en R
+  plots_list[[x]] <<- p
+
+  return(fgseaRes)
+}) %>% setNames(names(ranks.comparisons.cDC1))
+
+# Cerrar el PDF
+dev.off()
+
+```
+
+#### Extraer rutas significativas y preparar matrices
+todas las rutas que son significativas (padj ≤ 0.05) de todas las comparaciones!!!
+```{r}
+# Extraer todas las rutas significativas (padj <= 0.05)
+pathways.sig.cDC1 <- listGSEA.KEGG.cDC1 %>% 
+  lapply(
+    \(x) x %>% filter(padj <= 0.05) %>% pull(pathway)
+  ) %>% unlist() %>% unique()
+
+# Construir un dataframe con NES y padj de esas rutas
+df.KEGG.GSEA.cDC1 <- names(listGSEA.KEGG.cDC1) %>% lapply(
+  \(x) {
+    listGSEA.KEGG.cDC1[[x]] %>% 
+      filter(pathway %in% pathways.sig.cDC1) %>% 
+      select(pathway, NES, padj) %>% 
+      mutate(topic = x)
+  }
+) %>% do.call(rbind, .) %>% mutate(
+  topic = factor(topic, levels = names(ranks.comparisons.cDC1))
+)
+
+head(df.KEGG.GSEA.cDC1)
+```
+
+```{r}
+# Matriz de NES para el heatmap
+mm.heatmap.NES.cDC1 <- df.KEGG.GSEA.cDC1 %>% 
+  reshape2::acast(pathway ~ topic, value.var = "NES") 
+
+# Reemplazar NA por 0 (para que no aparezcan vacíos en el heatmap)
+mm.heatmap.NES.cDC1[is.na(mm.heatmap.NES.cDC1)] <- 0
+
+# Matriz de padj para el heatmap
+mm.heatmap.padj.cDC1 <- df.KEGG.GSEA.cDC1 %>% 
+  reshape2::acast(pathway ~ topic, value.var = "padj") 
+
+# Reemplazar NA por 1 (no significativo)
+mm.heatmap.padj.cDC1[is.na(mm.heatmap.padj.cDC1)] <- 1
+
+```
+
+
+#### Heatmap
+Heatmap “crudo” de NES, ideal para ver la magnitud de las puntuaciones tal cual son -- todas
+```{r, fig.height=6, fig.width=8}
+Heatmap(
+  mm.heatmap.NES.cDC1,
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_names_gp = gpar(fontsize = 8),
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"),
+  cluster_columns = FALSE,
+  cluster_rows = TRUE,
+  show_row_dend = TRUE,
+  show_column_dend = FALSE,
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(140, "mm"),
+  heatmap_height = unit(100, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          mm.heatmap.padj.cDC1[i, j] > 0.05 ~ "",
+          mm.heatmap.padj.cDC1[i, j] <= 0.001 ~ "****",
+          mm.heatmap.padj.cDC1[i, j] <= 0.005 ~ "***",
+          mm.heatmap.padj.cDC1[i, j] <= 0.01 ~ "**",
+          mm.heatmap.padj.cDC1[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+
+```
+Heatmap “crudo” de NES, ideal para ver la magnitud de las puntuaciones tal cual son -- solo 4 primeras (cDC1)
+
+```{r, fig.height=6, fig.width=8}
+# Ajustamos tamaño automático según filas
+n_filas <- nrow(mm.heatmap.NES.cDC1)
+
+# Heatmap crudo NES (primer tipo)
+Heatmap(
+  mm.heatmap.NES.cDC1[, 1:4],  # ajusta columnas si quieres otras
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  heatmap_width = unit(140, "mm"),
+  # heatmap_height = unit(5 * n_filas, "mm"),  # ajusta altura de filas
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      case_when(
+        mm.heatmap.padj.cDC1[i, j] > 0.05 ~ "",
+        mm.heatmap.padj.cDC1[i, j] <= 0.001 ~ "****",
+        mm.heatmap.padj.cDC1[i, j] <= 0.005 ~ "***",
+        mm.heatmap.padj.cDC1[i, j] <= 0.01 ~ "**",
+        mm.heatmap.padj.cDC1[i, j] <= 0.05 ~ "*"
+      ), x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+
+```
+
+Heatmap de NES normalizados por fila, útil para comparar patrones relativos entre condiciones.
+
+```{r, fig.height=12, fig.width=8}
+# Heatmap escalado por fila
+Heatmap(
+  t(scale(t(mm.heatmap.NES.cDC1[, 1:4]))),
+  column_title = "GSEA (row-scaled)",
+  row_names_gp = gpar(fontsize = 8),
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES (scaled)",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  heatmap_width = unit(140, "mm"),
+  heatmap_height = unit(5 * n_filas, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      case_when(
+        mm.heatmap.padj.cDC1[i, j] > 0.05 ~ "",
+        mm.heatmap.padj.cDC1[i, j] <= 0.001 ~ "****",
+        mm.heatmap.padj.cDC1[i, j] <= 0.005 ~ "***",
+        mm.heatmap.padj.cDC1[i, j] <= 0.01 ~ "**",
+        mm.heatmap.padj.cDC1[i, j] <= 0.05 ~ "*"
+      ), x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+#### cDC2
+#### Crear tablas con topTable guardadas con removeBatchEffect
+```{r}
+# Directorio donde están los excels
+dir_path <- "report_removeBatchEffect"
+
+# Listar todos los excels que correspondan a tus topTables
+files <- list.files(dir_path, pattern = "removeBatchEffect_DGEfiltData_cDC2_.*\\.xlsx$", full.names = TRUE)
+
+# Crear lista con los dataframes
+all.tables.cDC2 <- lapply(files, function(f) {
+  # Leer excel
+  df <- read_excel(f)
+  
+  # Asegurarse de que la primera columna (SYMBOL) sea tratada como rownames si se quiere
+  df <- df %>% rename(SYMBOL = 1)
+  
+  # # Filtrar igual que en tu código original
+  # df <- df %>% 
+  #   filter(P.Value <= 0.05, abs(logFC) >= 1)
+  
+  return(df)
+})
+
+# Nombres de lista = contraste (extraído del nombre de archivo)
+names(all.tables.cDC2) <- files %>%
+  basename() %>%
+  str_remove("^01_4_removeBatchEffect_DGEfiltData_") %>%
+  str_remove("\\.xlsx$")%>%
+  str_replace_all("-", ".")
+
+```
+
+#### Crear lista de vectores para GSEA
+```{r}
+# Crear lista de vectores para GSEA
+ranks.comparisons.cDC2 <- all.tables.cDC2 %>% 
+  map(\(x) {
+    x %>% 
+      arrange(desc(logFC)) %>%   # ordenar de mayor a menor logFC
+      select(SYMBOL, logFC) %>%  # quedarnos solo con símbolo y logFC
+      deframe()                  # convertir en named numeric vector
+  }) %>% 
+  setNames(names(all.tables.cDC2))
+
+
+head(ranks.comparisons.cDC2$cDC2_miR.100_vsEmpty)
+```
+
+
+
+```{r}
+# Descargar links Gene ↔ Pathway para ratón (mmu)
+tab <- getGeneKEGGLinks(species = "mmu")
+
+# Mapear los ENTREZID a símbolos de gen
+tab$Symbol <- mapIds(
+  org.Mm.eg.db,
+  keys = tab$GeneID,
+  column = "SYMBOL",
+  keytype = "ENTREZID",
+  multiVals = "first"
+)
+
+# Obtener nombres de pathways KEGG
+namesPathways <- getKEGGPathwayNames(species = "mmu")
+
+# Crear lista pathways → genes
+listKegg <- split(tab, f = tab$PathwayID)
+listKeggmod <- lapply(listKegg, function(x) x[["Symbol"]])
+
+# Construir tabla term2gene (lo que usa clusterProfiler::GSEA/fgsea)
+namesVec <- setNames(namesPathways$Description, namesPathways$PathwayID)
+
+term2geneKegg <- tab %>%
+  mutate(pathway_name = namesVec[PathwayID]) %>%
+  select(pathway_name, Symbol)
+
+```
+
+#### Preparar los pathways y ejecutar fgsea para cada comparación
+
+```{r, fig.width=12, fig.height=6}
+# pathways: tu lista listKeggmod (pathway_name -> genes)
+pathways <- listKeggmod
+
+# Crear un vector que mapee PathwayID -> descripción corta
+pathway_names <- setNames(
+  str_trim(str_split_fixed(namesPathways$Description, "-", 2)[,1]),
+  namesPathways$PathwayID
+)
+
+# Renombrar los elementos de la lista pathways usando la descripción corta
+names(pathways) <- pathway_names[names(pathways)]
+
+# Ver el resultado
+names(pathways)
+
+# Ejecutar fgsea para cada ranking en ranks.comparisons
+listGSEA.KEGG.cDC2 <- lapply(
+  names(ranks.comparisons.cDC2), \(x) {
+    fgseaRes <- fgsea(
+      pathways = pathways,
+      stats = ranks.comparisons.cDC2[[x]], 
+      minSize = 15,
+      maxSize = 500
+    )
+    
+    head(fgseaRes)
+    
+    # Extraer los top pathways positivos y negativos
+    topUp <- fgseaRes[NES > 0][head(order(padj), n = 10), pathway]
+    topDown <- fgseaRes[NES < 0][head(order(padj), n = 10), pathway]
+    topAll <- c(topUp, rev(topDown))
+    
+    print(paste("Comparación:", x))
+    print(paste("Número de rutas:", nrow(fgseaRes)))
+    print(paste("TopUp:", length(topUp), "TopDown:", length(topDown)))
+
+    
+    # Tabla GSEA visual
+    grid.newpage()
+    print(
+      plotGseaTable(
+        pathways[topAll],
+        ranks.comparisons.cDC2[[x]],
+        fgseaRes,
+        gseaParam = 0.5
+      )
+    )
+    
+    # grDevices::dev.interactive()
+    # print(
+    #   plotGseaTable(
+    #     pathways[topAll], ranks.comparisons[[x]], fgseaRes, gseaParam = 0.5
+    #   )
+    # )
+    return(fgseaRes)
+  }
+) %>% setNames(names(ranks.comparisons.cDC2))
+
+```
+
+
+Lo mismo pero guardar en pdf
+```{r}
+library(fgsea)
+library(gridExtra)
+
+# Crear lista para guardar plots
+plots_list <- list()
+
+# Abrir PDF para guardar todos los plots
+pdf("cDC2.GSEA_all_comparisons_names.pdf", width = 12, height = 7)
+
+listGSEA.KEGG.cDC2 <- lapply(names(ranks.comparisons.cDC2), function(x) {
+
+  fgseaRes <- fgsea(
+    pathways = pathways,
+    stats = ranks.comparisons.cDC2[[x]],
+    minSize = 15,
+    maxSize = 500
+  )
+
+  # Extraer top pathways
+  topUp <- fgseaRes[NES > 0][head(order(padj), n = 10), pathway]
+  topDown <- fgseaRes[NES < 0][head(order(padj), n = 10), pathway]
+  topAll <- c(topUp, rev(topDown))
+
+  # Generar plot y dibujarlo en el PDF
+  grid.newpage()
+  p <- plotGseaTable(
+    pathways[topAll],
+    ranks.comparisons.cDC2[[x]],
+    fgseaRes,
+    gseaParam = 0.5
+  )
+  grid.draw(p)
+
+  # Guardar plot en la lista por si queremos manipularlo en R
+  plots_list[[x]] <<- p
+
+  return(fgseaRes)
+}) %>% setNames(names(ranks.comparisons.cDC2))
+
+# Cerrar el PDF
+dev.off()
+
+```
+
+#### Extraer rutas significativas y preparar matrices
+todas las rutas que son significativas (padj ≤ 0.05) de todas las comparaciones!!!
+```{r}
+# Extraer todas las rutas significativas (padj <= 0.05)
+pathways.sig.cDC2 <- listGSEA.KEGG.cDC2 %>% 
+  lapply(
+    \(x) x %>% filter(padj <= 0.05) %>% pull(pathway)
+  ) %>% unlist() %>% unique()
+
+# Construir un dataframe con NES y padj de esas rutas
+df.KEGG.GSEA.cDC2 <- names(listGSEA.KEGG.cDC2) %>% lapply(
+  \(x) {
+    listGSEA.KEGG.cDC2[[x]] %>% 
+      filter(pathway %in% pathways.sig.cDC2) %>% 
+      select(pathway, NES, padj) %>% 
+      mutate(topic = x)
+  }
+) %>% do.call(rbind, .) %>% mutate(
+  topic = factor(topic, levels = names(ranks.comparisons.cDC2))
+)
+
+head(df.KEGG.GSEA.cDC2)
+```
+
+```{r}
+# Matriz de NES para el heatmap
+mm.heatmap.NES.cDC2 <- df.KEGG.GSEA.cDC2 %>% 
+  reshape2::acast(pathway ~ topic, value.var = "NES") 
+
+# Reemplazar NA por 0 (para que no aparezcan vacíos en el heatmap)
+mm.heatmap.NES.cDC2[is.na(mm.heatmap.NES.cDC2)] <- 0
+
+# Matriz de padj para el heatmap
+mm.heatmap.padj.cDC2 <- df.KEGG.GSEA.cDC2 %>% 
+  reshape2::acast(pathway ~ topic, value.var = "padj") 
+
+# Reemplazar NA por 1 (no significativo)
+mm.heatmap.padj.cDC2[is.na(mm.heatmap.padj.cDC2)] <- 1
+```
+```{r}
+# Convertir a data.frame (no data.table)
+df.KEGG.GSEA.cDC2 <- as.data.frame(df.KEGG.GSEA.cDC2)
+
+# Asegurar que NES sea numérico
+df.KEGG.GSEA.cDC2$NES <- as.numeric(df.KEGG.GSEA.cDC2$NES)
+
+# Matriz de NES para el heatmap
+mm.heatmap.NES.cDC2 <- reshape2::acast(df.KEGG.GSEA.cDC2, pathway ~ topic, value.var = "NES")
+
+# Reemplazar NA por 0
+mm.heatmap.NES.cDC2[is.na(mm.heatmap.NES.cDC2)] <- 0
+
+# Matriz de padj para el heatmap
+mm.heatmap.padj.cDC2 <- reshape2::acast(df.KEGG.GSEA.cDC2, pathway ~ topic, value.var = "padj")
+mm.heatmap.padj.cDC2[is.na(mm.heatmap.padj.cDC2)] <- 1
+
+```
+
+
+#### Heatmap
+Heatmap “crudo” de NES, ideal para ver la magnitud de las puntuaciones tal cual son -- todas
+```{r, fig.height=6, fig.width=8}
+Heatmap(
+  mm.heatmap.NES.cDC2,
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_names_gp = gpar(fontsize = 8),
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"),
+  cluster_columns = FALSE,
+  cluster_rows = TRUE,
+  show_row_dend = TRUE,
+  show_column_dend = FALSE,
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(140, "mm"),
+  heatmap_height = unit(100, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          mm.heatmap.padj.cDC2[i, j] > 0.05 ~ "",
+          mm.heatmap.padj.cDC2[i, j] <= 0.001 ~ "****",
+          mm.heatmap.padj.cDC2[i, j] <= 0.005 ~ "***",
+          mm.heatmap.padj.cDC2[i, j] <= 0.01 ~ "**",
+          mm.heatmap.padj.cDC2[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+
+```
+
+```{r, fig.height=6, fig.width=8}
+# Ajustamos tamaño automático según filas
+n_filas <- nrow(mm.heatmap.NES.cDC2)
+
+# Heatmap crudo NES (primer tipo)
+Heatmap(
+  mm.heatmap.NES.cDC2, 
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  heatmap_width = unit(140, "mm"),
+  # heatmap_height = unit(5 * n_filas, "mm"),  # ajusta altura de filas
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      case_when(
+        mm.heatmap.padj.cDC2[i, j] > 0.05 ~ "",
+        mm.heatmap.padj.cDC2[i, j] <= 0.001 ~ "****",
+        mm.heatmap.padj.cDC2[i, j] <= 0.005 ~ "***",
+        mm.heatmap.padj.cDC2[i, j] <= 0.01 ~ "**",
+        mm.heatmap.padj.cDC2[i, j] <= 0.05 ~ "*"
+      ), x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+
+
+## MSigDB
+A continuación se hace GSEA con colecciones de MSigDB (H, C2, C7) sobre una lista de ranked gene-stats tanto para cDC1 como para cDC2. 
+Los resultados se guardan en listas (listas fgseaRes). Además, se realizan heatmaps de los NES con asteriscos de significancia (según padj). 
+
+
+Cargar genesets de MSigDB
+```{r, eval = FALSE}
+# msigDB <- msigdbr(species = "Mus musculus", category = "H") %>% 
+#   dplyr::select(gs_name, ensembl_gene)
+# head(msigDB)
+# 
+# # Guardar RDS
+# saveRDS(
+#   msigDB,
+#   file = file.path(objectsPath, paste0(prefix, ".msigDB.rds")))
+
+# Cargar
+msigDB <- readRDS(file.path(objectsPath, paste0(prefix, ".msigDB.rds")))
+```
+
+Construir lista de colecciones (H, C2, C7)
+```{r}
+pathways.DF.list <- lapply(
+    list("H", "C2", "C7"), 
+    \(x) {
+        if (x == "C7") {
+            return(
+                msigdbr(
+                    species = "Mus musculus", category = x, subcollection = "IMMUNESIGDB"
+                ) %>% dplyr::select(gs_name, gene_symbol) %>% unique()
+            ) 
+        } else if (x == "C2") {
+            return(
+                msigdbr(
+                    species = "Mus musculus", category = x, subcollection = "CP"
+                ) %>% dplyr::select(gs_name, gene_symbol) %>% unique() 
+            ) 
+        } else {
+            return(
+                msigdbr(
+                    species = "Mus musculus", category = x
+                ) %>% dplyr::select(gs_name, gene_symbol) %>% unique() 
+            ) 
+        }
+    }
+) %>% setNames(c("H", "C2", "C7"))
+
+```
+Con esto obtenemos el objeto `pathways.DF.list` es una lista con tres data.frames; cada df tiene columnas gs_name (ruta) y gene_symbol.
+
+Convertir en listas para GSEA (formato esperado por fgsea)
+```{r}
+# msigdbr(species = "Mus musculus", category = "C2", subcategory = "CGP") %>% pull(gs_name) %>% unique()
+
+msigdb.gsea <- map(
+  pathways.DF.list, \(x) {
+    list.split <- x %>% group_split(gs_name)
+    list.res <- list.split %>% 
+      map(\(gs) gs %>% pull(gene_symbol)) %>% 
+      setNames(map(list.split, \(gs) gs %>% pull(gs_name) %>% unique()))
+  } 
+)
+
+sapply(msigdb.gsea, length)
+```
+Podemos observar que el numero de pathways por categoria es:
+- Para H: 50
+- Para C2: 19
+-Para C7: 4872
+
+
+
+### MSigDB HALLMARKS
+
+#### cDC1
+```{r, fig.width=12, fig.height=6}
+# stats <- sort(setNames(df$logFC, df$gene_symbol), decreasing = TRUE)
+
+pdf("MSigDB_cDC1_GSEA.pdf", width = 12, height = 7)
+
+pathways <- msigdb.gsea[[1]] # [[1]] = H
+listGSEA.MSigDB.cDC1 <- lapply(
+  names(ranks.comparisons.cDC1), \(x) {
+    fgseaRes <- fgsea(
+      pathways, 
+      stats = ranks.comparisons.cDC1[[x]], 
+      minSize  = 15,
+      maxSize  = 500
+    )
+    topUp <- fgseaRes[NES > 0][head(order(padj), n = 10), pathway]
+    topDown <- fgseaRes[NES < 0][head(order(padj), n = 10), pathway]
+    topAll <- c(topUp, rev(topDown))
+    grid.newpage()
+    grDevices::dev.interactive()
+    print(
+      plotGseaTable(
+        pathways[topAll], ranks.comparisons.cDC1[[x]], fgseaRes, gseaParam = 0.5
+      )
+    )
+    return(fgseaRes)
+  }  
+) %>% setNames(names(ranks.comparisons.cDC1))
+
+dev.off()
+```
+Seleccionar pathways significativos y juntar resultados
+
+```{r}
+pathways.sig <- listGSEA.MSigDB.cDC1 %>% map(
+  \(x) {
+    x %>% filter(padj <= 0.05) %>% pull(pathway)
+  }
+) %>% unlist() %>% unique()
+
+
+
+df.MSigDB.GSEA <- names(listGSEA.MSigDB.cDC1) %>% lapply(
+  \(x) {
+    listGSEA.MSigDB.cDC1[[x]] %>% filter(pathway %in% pathways.sig) %>% 
+      select(pathway, NES, padj) %>% mutate(topic = x)
+  }
+) %>% do.call(rbind, .) %>% mutate(
+  topic = factor(topic, levels = names(ranks.comparisons.cDC1))
+)
+```
+
+Construir matrices para la heatmap (NES y padj)
+```{r}
+mm.heatmap.NES <- df.MSigDB.GSEA %>% 
+  reshape2::acast(pathway ~ topic, value.var = "NES") 
+mm.heatmap.NES[is.na(mm.heatmap.NES)] <- 0
+
+mm.heatmap.padj <- df.MSigDB.GSEA %>% 
+  reshape2::acast(pathway ~ topic, value.var = "padj") 
+mm.heatmap.padj[is.na(mm.heatmap.padj)] <- 1
+```
+
+
+```{r, fig.height=11, fig.width=8}
+Heatmap(
+  mm.heatmap.NES,
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(140, "mm"),
+  heatmap_height = unit(160, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          mm.heatmap.padj[i, j] > 0.05 ~ "",
+          mm.heatmap.padj[i, j] <= 0.001 ~ "****",
+          mm.heatmap.padj[i, j] <= 0.005 ~ "***",
+          mm.heatmap.padj[i, j] <= 0.01 ~ "**",
+          mm.heatmap.padj[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+
+
+```{r, fig.height=8, fig.width=8}
+Heatmap(
+  mm.heatmap.NES[, 1:3],
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(130, "mm"),
+  heatmap_height = unit(140, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          mm.heatmap.padj[i, j] > 0.05 ~ "",
+          mm.heatmap.padj[i, j] <= 0.001 ~ "****",
+          mm.heatmap.padj[i, j] <= 0.005 ~ "***",
+          mm.heatmap.padj[i, j] <= 0.01 ~ "**",
+          mm.heatmap.padj[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+
+```{r, fig.height=8, fig.width=8}
+Heatmap(
+  t(scale(t(mm.heatmap.NES))),
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(130, "mm"),
+  heatmap_height = unit(140, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          mm.heatmap.padj[i, j] > 0.05 ~ "",
+          mm.heatmap.padj[i, j] <= 0.001 ~ "****",
+          mm.heatmap.padj[i, j] <= 0.005 ~ "***",
+          mm.heatmap.padj[i, j] <= 0.01 ~ "**",
+          mm.heatmap.padj[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+#### cDC2
+USAR stats CORRECTO??
+
+```{r, fig.width=12, fig.height=6}
+# stats <- sort(setNames(df$logFC, df$gene_symbol), decreasing = TRUE)
+
+# # partir de un data.frame df con columnas gene_symbol y logFC
+# stats <- df %>% filter(!is.na(gene_symbol)) %>% 
+#   distinct(gene_symbol, .keep_all = TRUE) %>%    # evitar duplicados en nombres
+#   { setNames(.$logFC, .$gene_symbol) } %>% 
+#   sort(decreasing = TRUE)
+
+
+pdf("MSigDB_cDC2_GSEA.pdf", width = 12, height = 7)
+
+pathways <- msigdb.gsea[[1]]
+
+listGSEA.MSigDB.cDC2 <- lapply(
+  names(ranks.comparisons.cDC2), \(x) {
+    fgseaRes <- fgsea(
+      pathways, 
+      stats = ranks.comparisons.cDC2[[x]], 
+      minSize  = 15,
+      maxSize  = 500
+    )
+    topUp <- fgseaRes[NES > 0][head(order(padj), n = 10), pathway]
+    topDown <- fgseaRes[NES < 0][head(order(padj), n = 10), pathway]
+    topAll <- c(topUp, rev(topDown))
+    grid.newpage()
+    grDevices::dev.interactive()
+    print(
+      plotGseaTable(
+        pathways[topAll], ranks.comparisons.cDC2[[x]], fgseaRes, gseaParam = 0.5
+      )
+    )
+    return(fgseaRes)
+  }  
+) %>% setNames(names(ranks.comparisons.cDC2))
+
+dev.off()
+```
+
+```{r}
+pathways.sig <- listGSEA.MSigDB.cDC2 %>% map(
+  \(x) {
+    x %>% filter(padj <= 0.05) %>% pull(pathway)
+  }
+) %>% unlist() %>% unique()
+
+df.MSigDB.GSEA.cDC2 <- names(listGSEA.MSigDB.cDC2) %>% lapply(
+  \(x) {
+    listGSEA.MSigDB.cDC2[[x]] %>% filter(pathway %in% pathways.sig) %>% 
+      select(pathway, NES, padj) %>% mutate(topic = x)
+  }
+) %>% do.call(rbind, .) %>% mutate(
+  topic = factor(topic, levels = names(ranks.comparisons.cDC2))
+)
+```
+
+
+```{r}
+mm.heatmap.NES <- df.MSigDB.GSEA.cDC2 %>% 
+  reshape2::acast(pathway ~ topic, value.var = "NES") 
+mm.heatmap.NES[is.na(mm.heatmap.NES)] <- 0
+
+mm.heatmap.padj <- df.MSigDB.GSEA.cDC2 %>% 
+  reshape2::acast(pathway ~ topic, value.var = "padj") 
+mm.heatmap.padj[is.na(mm.heatmap.padj)] <- 1
+```
+
+
+```{r, fig.height=8, fig.width=8}
+pdf("MSigDB_HALLMARKS_cDC2_heatmap_GSEA.pdf", width = 8, height = 8)
+
+Heatmap(
+  mm.heatmap.NES,
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(130, "mm"),
+  heatmap_height = unit(140, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          mm.heatmap.padj[i, j] > 0.05 ~ "",
+          mm.heatmap.padj[i, j] <= 0.001 ~ "****",
+          mm.heatmap.padj[i, j] <= 0.005 ~ "***",
+          mm.heatmap.padj[i, j] <= 0.01 ~ "**",
+          mm.heatmap.padj[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+dev.off()
+```
+
+
+
+```{r, fig.height=8, fig.width=8}
+Heatmap(
+  mm.heatmap.NES[, 1:3],
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(130, "mm"),
+  heatmap_height = unit(140, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          mm.heatmap.padj[i, j] > 0.05 ~ "",
+          mm.heatmap.padj[i, j] <= 0.001 ~ "****",
+          mm.heatmap.padj[i, j] <= 0.005 ~ "***",
+          mm.heatmap.padj[i, j] <= 0.01 ~ "**",
+          mm.heatmap.padj[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+
+```{r, fig.height=8, fig.width=8}
+Heatmap(
+  t(scale(t(mm.heatmap.NES))),
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(130, "mm"),
+  heatmap_height = unit(140, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          mm.heatmap.padj[i, j] > 0.05 ~ "",
+          mm.heatmap.padj[i, j] <= 0.001 ~ "****",
+          mm.heatmap.padj[i, j] <= 0.005 ~ "***",
+          mm.heatmap.padj[i, j] <= 0.01 ~ "**",
+          mm.heatmap.padj[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+
+#### All cell types together
+
+```{r}
+pathways.sig.cDC1 <- listGSEA.MSigDB.cDC1 %>% map(
+  \(x) {
+    x %>% filter(padj <= 0.05) %>% pull(pathway)
+  }
+) %>% unlist() %>% unique()
+
+pathways.sig.cDC2 <- listGSEA.MSigDB.cDC2 %>% map(
+  \(x) {
+    x %>% filter(padj <= 0.05) %>% pull(pathway)
+  }
+) %>% unlist() %>% unique()
+```
+
+```{r}
+pathways.sig.both <- unique(
+  c(pathways.sig.cDC1, pathways.sig.cDC2))
+```
+
+```{r}
+names(listGSEA.MSigDB.cDC1) <- paste0("cDC1.", names(listGSEA.MSigDB.cDC1))
+names(listGSEA.MSigDB.cDC2) <- paste0("cDC2.", names(listGSEA.MSigDB.cDC2))
+```
+
+```{r}
+df.MSigDB.GSEA.cDC1 <- names(listGSEA.MSigDB.cDC1) %>% lapply(
+  \(x) {
+    listGSEA.MSigDB.cDC1[[x]] %>% filter(pathway %in% pathways.sig.both) %>% 
+      select(pathway, NES, padj) %>% mutate(topic = x)
+  }
+) %>% do.call(rbind, .) %>% mutate(
+  Cond = factor(topic, levels = names(listGSEA.MSigDB.cDC1))
+)
+df.MSigDB.GSEA.cDC2 <- names(listGSEA.MSigDB.cDC2) %>% lapply(
+  \(x) {
+    listGSEA.MSigDB.cDC2[[x]] %>% filter(pathway %in% pathways.sig.both) %>% 
+      select(pathway, NES, padj) %>% mutate(topic = x)
+  }
+) %>% do.call(rbind, .) %>% mutate(
+  Cond = factor(topic, levels = names(listGSEA.MSigDB.cDC2))
+)
+
+```
+
+```{r}
+intersect.recursive <- function(list.vecs) {
+  Reduce(intersect, list.vecs)
+}
+union.recursive <- function(list.vecs) {
+  Reduce(union, list.vecs)
+} 
+```
+
+
+```{r}
+# length(unique(df.KEGG.GSEA.cDC1[["pathway"]]))
+# length(unique(df.KEGG.GSEA.cDC2[["pathway"]]))
+final.pathways <- intersect.recursive(
+  list(
+    unique(df.MSigDB.GSEA.cDC1[["pathway"]]), 
+    unique(df.MSigDB.GSEA.cDC2[["pathway"]])
+  )
+)
+final.pathways.union <- union.recursive(
+  list(
+    unique(df.MSigDB.GSEA.cDC1[["pathway"]]), 
+    unique(df.MSigDB.GSEA.cDC2[["pathway"]])
+  )
+) %>% unique()
+```
+
+
+```{r}
+mm.heatmap.NES.cDC1 <- df.MSigDB.GSEA.cDC1 %>% 
+  filter(pathway %in% final.pathways.union) %>% 
+  reshape2::acast(pathway ~ Cond, value.var = "NES") 
+mm.heatmap.NES.cDC1[is.na(mm.heatmap.NES.cDC1)] <- 0
+
+mm.heatmap.padj.cDC1 <- df.MSigDB.GSEA.cDC1 %>% 
+  filter(pathway %in% final.pathways.union) %>% 
+  reshape2::acast(pathway ~ Cond, value.var = "padj") 
+mm.heatmap.padj.cDC1[is.na(mm.heatmap.padj.cDC1)] <- 1
+
+if (!all(final.pathways.union %in% rownames(mm.heatmap.NES.cDC1))) {
+  new.paths <- final.pathways.union[!final.pathways.union %in% rownames(mm.heatmap.NES.cDC1)]
+  mm.heatmap.NES.cDC1 <- matrix(
+    0, nrow = length(new.paths), ncol = ncol(mm.heatmap.NES.cDC1), 
+    dimnames = list(new.paths)
+  ) %>% rbind(mm.heatmap.NES.cDC1, .)
+  
+  mm.heatmap.padj.cDC1 <- matrix(
+    1, nrow = length(new.paths), ncol = ncol(mm.heatmap.padj.cDC1), 
+    dimnames = list(new.paths)
+  ) %>% rbind(mm.heatmap.padj.cDC1, .)
+}
+```
+
+```{r}
+mm.heatmap.NES.cDC2 <- df.MSigDB.GSEA.cDC2 %>% 
+  filter(pathway %in% final.pathways.union) %>% 
+  reshape2::acast(pathway ~ Cond, value.var = "NES") 
+mm.heatmap.NES.cDC2[is.na(mm.heatmap.NES.cDC2)] <- 0
+
+mm.heatmap.padj.cDC2 <- df.MSigDB.GSEA.cDC2 %>% 
+  filter(pathway %in% final.pathways.union) %>% 
+  reshape2::acast(pathway ~ Cond, value.var = "padj") 
+mm.heatmap.padj.cDC2[is.na(mm.heatmap.padj.cDC2)] <- 1
+
+if (!all(final.pathways.union %in% rownames(mm.heatmap.NES.cDC2))) {
+  new.paths <- final.pathways.union[!final.pathways.union %in% rownames(mm.heatmap.NES.cDC2)]
+  mm.heatmap.NES.cDC2 <- matrix(
+    0, nrow = length(new.paths), ncol = ncol(mm.heatmap.NES.cDC2), 
+    dimnames = list(new.paths)
+  ) %>% rbind(mm.heatmap.NES.cDC2, .)
+  
+  mm.heatmap.padj.cDC2 <- matrix(
+    1, nrow = length(new.paths), ncol = ncol(mm.heatmap.padj.cDC2), 
+    dimnames = list(new.paths)
+  ) %>% rbind(mm.heatmap.padj.cDC2, .)
+}
+```
+
+```{r}
+total.mm.NES <- cbind(
+  mm.heatmap.NES.cDC1, mm.heatmap.NES.cDC2
+)
+total.mm.padj <- cbind(
+  mm.heatmap.padj.cDC1, mm.heatmap.padj.cDC2
+)
+```
+
+```{r}
+samplesMetadata.heatmap <- data.frame(
+  Sample = colnames(total.mm.NES),
+  Cell_type = sapply(
+    strsplit(x = colnames(total.mm.NES), split = "\\."), \(x) x[[1]]
+  ),
+  Cond = sapply(
+    strsplit(x = colnames(total.mm.NES), split = "\\."), \(x) x[[3]]
+  )
+)
+
+# ha <- HeatmapAnnotation(
+#   df = samplesMetadata.heatmap,
+#   col = list(
+#     Cond = color.list()[1:length(unique(samplesMetadata.heatmap$Cond))] %>% 
+#       setNames(unique(samplesMetadata.heatmap$Cond)),
+#     Cell_type = colorsConditions$CellType
+#   ),
+#   annotation_name_gp = gpar(fontsize = 10)
+# )
+
+library(RColorBrewer)
+
+# Asignar colores a Cond
+cond.levels <- unique(samplesMetadata.heatmap$Cond)
+cond.colors <- colorRampPalette(brewer.pal(8, "Set2"))(length(cond.levels))
+names(cond.colors) <- cond.levels
+
+# Asignar colores a Cell_type
+celltype.levels <- unique(samplesMetadata.heatmap$Cell_type)
+celltype.colors <- colorsConditions$CellType
+names(celltype.colors) <- celltype.levels
+
+# Crear anotación
+ha <- HeatmapAnnotation(
+  df = samplesMetadata.heatmap,
+  col = list(
+    Cond = cond.colors,
+    Cell_type = celltype.colors
+  ),
+  annotation_name_gp = gpar(fontsize = 10)
+)
+
+```
+
+
+
+```{r, fig.height=10, fig.width=14}
+pdf("MSigDB_HALLMARKS_all_heatmap_GSEA.pdf", width = 14, height = 8)
+Heatmap(
+  total.mm.NES,
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE, 
+  column_split = samplesMetadata.heatmap$Cell_type,
+  top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(200, "mm"),
+  heatmap_height = unit(200, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          total.mm.padj[i, j] > 0.05 ~ "",
+          total.mm.padj[i, j] <= 0.001 ~ "****",
+          total.mm.padj[i, j] <= 0.005 ~ "***",
+          total.mm.padj[i, j] <= 0.01 ~ "**",
+          total.mm.padj[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+dev.off()
+```
+
+```{r, eval = FALSE}
+library(dplyr)
+library(reshape2)
+library(ggplot2)
+
+# Nombres cortos que quieres usar
+sel.samples.short <- c(
+  "cDC1.miR.100vsEV", "cDC1.miR.184vsEV", "cDC1.miR.187vsEV", "cDC1.miR.503bvsEV",
+  "cDC2.miR.100vsEV", "cDC2.miR.184vsEV", "cDC2.miR.187vsEV", "cDC2.miR.486vsEV", "cDC2.miR.503bvsEV"
+)
+
+# Nombres reales de las columnas en total.mm.NES
+sel.samples.real <- c(
+  "cDC1.cDC1.cDC1_miR.100_vsEmpty",
+  "cDC1.cDC1.cDC1_miR.184_vsEmpty",
+  "cDC1.cDC1.cDC1_miR.187_vsEmpty",
+  "cDC1.cDC1.cDC1_miR.503b_vsEmpty",
+  "cDC2.cDC2A.cDC2_miR.100_vsEmpty",
+  "cDC2.cDC2A.cDC2_miR.184_vsEmpty",
+  "cDC2.cDC2A.cDC2_miR.187_vsEmpty",
+  "cDC2.cDC2A.cDC2_miR.486_vsEmpty",
+  "cDC2.cDC2A.cDC2_miR.503b_vsEmpty"
+)
+
+# Subconjunto de la matriz NES con nombres reales
+total.mm.NES.int <- total.mm.NES[, sel.samples.real]
+
+# Crear data.frame para ggplot con nombres cortos
+msigDB.Halmarks.GSVA.df <- total.mm.NES.int %>%
+  setNames(sel.samples.short) %>%      # renombrar columnas a los nombres cortos
+  melt() %>% 
+  group_by(Var1, Var2) %>% 
+  summarise(Mean = mean(value), SD = sd(value), .groups = "drop") %>% 
+  mutate(
+    Cell_type = sapply(strsplit(as.vector(Var2), "\\."), `[`, 1),
+    microRNA = Var2
+  )
+
+# Plot
+msigDB.Halmarks.GSVA.df %>% 
+  ggplot(aes(x = microRNA, y = Mean, color = Cell_type, group = Cell_type)) +
+  geom_point() + geom_line() + facet_wrap(~ Var1) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  scale_color_manual(values = colorsConditions$CellType) +
+  theme_classic()
+
+```
+
+
+```{r, eval = FALSE}
+# pattern.pathways <- c(
+#   "Proteasome", "TCA cycle", "JAK-STAT", "RIG-I-like", "Glycos",
+#   "Antigen processing", "IL-17", "TNF", "NF-kappa",
+#   "Viral protein ineraction", "Autophagy", "Propanoate", "Butanoate", "Lipoic",
+#   "Glycolysis / Gluconeogenesis", "Pentose phosphate pathway", "metabolism",
+#   "Spliceosome", "Ribosome", "Proteasome", "Hippo", "Th17", "Th2", "Th1",
+#   "T cell receptor signaling pathway", "C-type lectin receptor signaling pathway",
+#   "Phagosome", "Fatty acid", "Peroxisome", "PI3K-Akt", "RNA degradation",
+#   "Toll-like receptor signaling pathway", "Cell adhesion molecules", "N-Glycan biosynthesis",
+#   "biosynthesis"
+# )
+```
+
+```{r, fig.height=5, fig.width=12, eval = FALSE}
+# msigDB.Halmarks.GSVA.df %>% mutate(
+#   Stimulation = factor(
+#     Stimulation, levels = levels(samplesMetadata$Stimulation)
+#   )
+# ) %>% filter(grepl(paste(pattern.pathways, collapse = "|"), Var1)) %>% 
+#   ggplot(aes(x = Stimulation, y = Mean, color = Cell_type, group = Cell_type)) +
+#   geom_point() + geom_line() + facet_wrap(~ Var1) + 
+#   # geom_errorbar(
+#   #   aes(ymin = Mean - SD, ymax = Mean + SD), width = .2, position=position_dodge(0.05)
+#   # ) + 
+#   geom_hline(yintercept = 0, linetype = "dashed") + 
+#   scale_color_manual(values = colorsConditions$CellType) + 
+#   theme_classic()
+```
+
+
+```{r}
+# # Por ejemplo, microRNAs que quieres resaltar o filtrar
+# pattern.miRNAs <- c("miR.100", "miR.184", "miR.187", "miR.503b", "miR.486")
+# 
+# msigDB.Halmarks.GSVA.df %>% 
+#   # Si tu variable es 'microRNA', la convertimos en factor para ggplot
+#   mutate(
+#     microRNA = factor(microRNA, levels = sel.samples.short),
+#     Cell_type = factor(Cell_type)
+#   ) %>% 
+#   # Filtrar solo los microRNAs que te interesan
+#   filter(grepl(paste(pattern.miRNAs, collapse = "|"), microRNA)) %>% 
+#   # Graficar
+#   ggplot(aes(x = microRNA, y = Mean, color = Cell_type, group = Cell_type)) +
+#   geom_point() + 
+#   geom_line() + 
+#   facet_wrap(~ Var1) + 
+#   geom_hline(yintercept = 0, linetype = "dashed") +
+#   scale_color_manual(values = colorsConditions$CellType) + 
+#   theme_classic()
+
+```
+
+### MSigDB C2
+GSEA (Gene Set Enrichment Analysis) usando colecciones de la MSigDB C2 para ratón (mm = Mus musculus), y luego visualiza los resultados en un heatmap.
+
+1. Cargar y filtrar MSigDB C2
+```{r}
+# msigdb.mm <- getMsigdb(org = 'mm', id = 'SYM')
+# listCollections(msigdb.mm)
+# listSubCollections(msigdb.mm)
+# msigdb.mm.C2.CP <- subsetCollection(msigdb.mm, 'c2', c('CP:BIOCARTA', 'CP:REACTOME'))
+# 
+# 
+# # Guardar RDS
+# saveRDS(
+#   msigdb.mm.C2.CP,
+#   file = file.path(objectsPath, paste0(prefix, ".msigdb.mm.C2.CP.rds")))
+
+# Cargar
+msigdb.mm.C2.CP <- readRDS(file.path(objectsPath, paste0(prefix, ".msigdb.mm.C2.CP.rds")))
+```
+
+
+```{r}
+# Convertir colecciones en lista y dataframe
+msigdb.mm.C2.CP.list <- geneIds(msigdb.mm.C2.CP)
+msigdb.mm.C2.CP.df <- stack(msigdb.mm.C2.CP.list)
+```
+
+
+#### cDC1s
+
+```{r, fig.width=12, fig.height=6, eval = FALSE}
+pdf("MSigDB_C2_cDC1_GSEA.pdf", width = 12, height = 7)
+
+pathways <- msigdb.mm.C2.CP.list
+
+listGSEA.MSigDB.C2.cDC1 <- lapply(
+  names(ranks.comparisons.cDC1), \(x) {
+    fgseaRes <- fgsea(
+      pathways, 
+      stats = ranks.comparisons.cDC1[[x]], 
+      minSize  = 15,
+      maxSize  = 500
+    )
+    topUp <- fgseaRes[NES > 0][head(order(padj), n = 10), pathway]
+    topDown <- fgseaRes[NES < 0][head(order(padj), n = 10), pathway]
+    topAll <- c(topUp, rev(topDown))
+    grid.newpage()
+    grDevices::dev.interactive()
+    print(
+      plotGseaTable(
+        pathways[topAll], ranks.comparisons.cDC1[[x]], fgseaRes, gseaParam = 0.5
+      )
+    )
+    return(fgseaRes)
+  }  
+) %>% setNames(names(ranks.comparisons.cDC1))
+
+dev.off()
+```
+
+Seleccionar vías significativas
+```{r, eval = FALSE}
+pathways.sig <- listGSEA.MSigDB.C2.cDC1 %>% map(
+  \(x) {
+    x %>% filter(padj <= 0.05) %>% pull(pathway)
+  }
+) %>% unlist() %>% unique()
+
+df.C2Sig.GSEA.cDC1 <- names(listGSEA.MSigDB.C2.cDC1) %>% lapply(
+  \(x) {
+    listGSEA.MSigDB.C2.cDC1[[x]] %>% filter(pathway %in% pathways.sig) %>% 
+      select(pathway, NES, padj) %>% mutate(topic = x)
+  }
+) %>% do.call(rbind, .)
+```
+
+
+```{r, eval = FALSE}
+# Preparar matrices para heatmap
+mm.heatmap.NES <- df.C2Sig.GSEA.cDC1 %>% 
+  reshape2::acast(pathway ~ topic, value.var = "NES") 
+mm.heatmap.NES[is.na(mm.heatmap.NES)] <- 0
+
+mm.heatmap.padj <- df.C2Sig.GSEA.cDC1 %>% 
+  reshape2::acast(pathway ~ topic, value.var = "padj") 
+mm.heatmap.padj[is.na(mm.heatmap.padj)] <- 1
+```
+
+
+```{r, fig.height=6, fig.width=8, eval = FALSE}
+# pdf("MSigDB_C2_cDC1_heatmap_GSEA.pdf", width = 14, height = 20)
+
+# Generar heatmap con asteriscos de significancia
+Heatmap(
+  mm.heatmap.NES,
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = TRUE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(130, "mm"),
+  heatmap_height = unit(100, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          mm.heatmap.padj[i, j] > 0.05 ~ "",
+          mm.heatmap.padj[i, j] <= 0.001 ~ "****",
+          mm.heatmap.padj[i, j] <= 0.005 ~ "***",
+          mm.heatmap.padj[i, j] <= 0.01 ~ "**",
+          mm.heatmap.padj[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+
+# dev.off()
+```
+
+Para guardar en pdf
+```{r}
+# library(ComplexHeatmap)
+# library(grid)
+# 
+# # Ajusta el tamaño del PDF según la cantidad de filas y columnas
+# pdf("heatmap_GSEA.pdf", width = 14, height = 20)  # ancho y alto en pulgadas
+# 
+# Heatmap(
+#   mm.heatmap.NES,
+#   column_title = "GSEA",
+#   row_names_gp = gpar(fontsize = 4),        # reduce si son muchas filas
+#   column_dend_reorder = FALSE,
+#   column_names_gp = gpar(fontsize = 8), 
+#   name = "NES",
+#   column_title_gp = gpar(fontface = "bold"), 
+#   cluster_columns = TRUE, 
+#   cluster_rows = TRUE,
+#   show_row_dend = TRUE, 
+#   show_column_dend = FALSE,
+#   heatmap_legend_param = list(
+#     legend_height = unit(2, "cm"),
+#     legend_width = unit(1, "mm"), 
+#     border = "black"
+#   ),
+#   border_gp = gpar(col = "black"),
+#   row_title = NULL,
+#   heatmap_width = unit(160, "mm"),    # aumenta si quieres más espacio
+#   heatmap_height = unit(220, "mm"),
+#   cell_fun = function(j, i, x, y, width, height, fill) {
+#     grid.text(
+#       sprintf(
+#         "%s", case_when(
+#           mm.heatmap.padj[i, j] > 0.05 ~ "",
+#           mm.heatmap.padj[i, j] <= 0.001 ~ "****",
+#           mm.heatmap.padj[i, j] <= 0.005 ~ "***",
+#           mm.heatmap.padj[i, j] <= 0.01 ~ "**",
+#           mm.heatmap.padj[i, j] <= 0.05 ~ "*"
+#         )
+#       ), 
+#       x, y, gp = gpar(fontsize = 6)  # ajusta tamaño de asteriscos si hay muchas filas
+#     )
+#   }
+# )
+# 
+# dev.off()
+
+```
+Solo significativos (seleccionar)
+```{r}
+library(ComplexHeatmap)
+library(grid)
+library(dplyr)
+
+# Filtrar filas significativas (al menos un *) según mm.heatmap.padj
+# Creamos una máscara lógica donde alguna columna tenga padj <= 0.05
+filas_signif <- apply(mm.heatmap.padj, 1, function(x) any(x <= 0.05))
+mm.heatmap.NES.signif <- mm.heatmap.NES[filas_signif, ]
+mm.heatmap.padj.signif <- mm.heatmap.padj[filas_signif, ]
+
+# 2️⃣ Definir el orden exacto de columnas
+columnas_orden <- c("cDC1_miR.100_vsEmpty",
+                     "cDC1_miR.184_vsEmpty",
+                     "cDC1_miR.187_vsEmpty",
+                     "cDC1_miR.503b_vsEmpty")
+
+# 3️⃣ Ajustar tamaño de fuente según número de filas
+n_filas <- nrow(mm.heatmap.NES.signif)
+row_fontsize <- ifelse(n_filas > 200, 3, 6)
+
+# 4️⃣ Guardar PDF con altura dinámica
+pdf("MSigDB_C2_cDC1_heatmap_GSEA_signif.pdf", width = 14, height = max(20, n_filas * 0.25))
+
+# 5️⃣ Generar heatmap solo con filas significativas
+Heatmap(
+  mm.heatmap.NES.signif,
+  column_order = columnas_orden,   # Orden exacto de columnas
+  cluster_columns = FALSE,         # No reordenar columnas
+  cluster_rows = TRUE,             # Se puede clusterizar filas
+  row_names_gp = gpar(fontsize = row_fontsize),
+  column_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_title = "GSEA",
+  column_title_gp = gpar(fontface = "bold"),
+  name = "NES",
+  show_row_dend = TRUE,
+  show_column_dend = FALSE,
+  border_gp = gpar(col = "black"),
+  heatmap_width = unit(160, "mm"),
+  heatmap_height = unit(max(100, n_filas * 2), "mm"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"),
+    border = "black"
+  ),
+  layer_fun = function(j, i, x, y, width, height, fill) {
+    idx <- mm.heatmap.padj.signif[i, j]
+    label <- ifelse(idx > 0.05, "",
+                    ifelse(idx <= 0.001, "****",
+                           ifelse(idx <= 0.005, "***",
+                                  ifelse(idx <= 0.01, "**", "*"))))
+    grid.text(label, x, y, gp = gpar(fontsize = row_fontsize))
+  }
+)
+
+dev.off()
+
+```
+
+***Seleccionar algunos porque queda el heatmap muy grande
+
+#### cDC2s
+
+```{r, fig.width=12, fig.height=6, eval = FALSE}
+pdf("MSigDB_C2_cDC2_GSEA.pdf", width = 12, height = 7)
+
+pathways <- msigdb.mm.C2.CP.list
+
+listGSEA.MSigDB.C2.cDC2 <- lapply(
+  names(ranks.comparisons.cDC2), \(x) {
+    fgseaRes <- fgsea(
+      pathways, 
+      stats = ranks.comparisons.cDC2[[x]], 
+      minSize  = 15,
+      maxSize  = 500
+    )
+    topUp <- fgseaRes[NES > 0][head(order(padj), n = 10), pathway]
+    topDown <- fgseaRes[NES < 0][head(order(padj), n = 10), pathway]
+    topAll <- c(topUp, rev(topDown))
+    grid.newpage()
+    grDevices::dev.interactive()
+    print(
+      plotGseaTable(
+        pathways[topAll], ranks.comparisons.cDC2[[x]], fgseaRes, gseaParam = 0.5
+      )
+    )
+    return(fgseaRes)
+  }  
+) %>% setNames(names(ranks.comparisons.cDC2))
+
+dev.off()
+```
+
+
+```{r, eval = FALSE}
+pathways.sig <- listGSEA.MSigDB.C2.cDC2 %>% map(
+  \(x) {
+    x %>% filter(padj <= 0.05) %>% pull(pathway)
+  }
+) %>% unlist() %>% unique()
+
+df.C2Sig.GSEA.cDC2 <- names(listGSEA.MSigDB.C2.cDC2) %>% lapply(
+  \(x) {
+    listGSEA.MSigDB.C2.cDC2[[x]] %>% filter(pathway %in% pathways.sig) %>% 
+      select(pathway, NES, padj) %>% mutate(topic = x)
+  }
+) %>% do.call(rbind, .)
+```
+
+
+```{r, eval = FALSE}
+mm.heatmap.NES <- df.C2Sig.GSEA.cDC2 %>% 
+  reshape2::acast(pathway ~ topic, value.var = "NES") 
+mm.heatmap.NES[is.na(mm.heatmap.NES)] <- 0
+
+mm.heatmap.padj <- df.C2Sig.GSEA.cDC2 %>% 
+  reshape2::acast(pathway ~ topic, value.var = "padj") 
+mm.heatmap.padj[is.na(mm.heatmap.padj)] <- 1
+```
+
+
+```{r, fig.height=20, fig.width=8, eval = FALSE}
+Heatmap(
+  mm.heatmap.NES,
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = TRUE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(130, "mm"),
+  heatmap_height = unit(400, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          mm.heatmap.padj[i, j] > 0.05 ~ "",
+          mm.heatmap.padj[i, j] <= 0.001 ~ "****",
+          mm.heatmap.padj[i, j] <= 0.005 ~ "***",
+          mm.heatmap.padj[i, j] <= 0.01 ~ "**",
+          mm.heatmap.padj[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+Con las muestras ordenadass
+```{r}
+library(ComplexHeatmap)
+library(grid)
+library(dplyr)
+
+# 1️⃣ Orden deseado de columnas
+columnas_orden <- c(
+  "cDC2_miR.100_vsEmpty",
+  "cDC2_miR.184_vsEmpty",
+  "cDC2_miR.187_vsEmpty",
+  "cDC2_miR.486_vsEmpty",
+  "cDC2_miR.503b_vsEmpty"
+)
+
+# 2️⃣ Número de filas
+n_filas <- nrow(mm.heatmap.NES)
+
+# 3️⃣ Ajustar tamaño de fuente según número de filas
+row_fontsize <- ifelse(n_filas > 200, 3, ifelse(n_filas > 100, 4, 6))
+
+# 4️⃣ Ajustar altura del PDF según número de filas
+pdf_height <- max(20, n_filas * 0.25)  # cada fila ~0.25 pulgadas
+
+# 5️⃣ Guardar en PDF
+pdf("MSigDB_C2_cDC2_heatmap_GSEA_ordered.pdf", width = 14, height = pdf_height)
+
+# 6️⃣ Generar heatmap
+Heatmap(
+  mm.heatmap.NES,
+  column_order = columnas_orden,   # Orden exacto de columnas
+  cluster_columns = FALSE,         # No reordenar columnas
+  cluster_rows = TRUE,             # Clusterizar filas
+  row_names_gp = gpar(fontsize = row_fontsize),
+  column_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_title = "GSEA",
+  column_title_gp = gpar(fontface = "bold"),
+  name = "NES",
+  show_row_dend = TRUE,
+  show_column_dend = FALSE,
+  border_gp = gpar(col = "black"),
+  heatmap_width = unit(160, "mm"),
+  heatmap_height = unit(max(100, n_filas * 2), "mm"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"),
+    border = "black"
+  ),
+  # layer_fun para dibujar asteriscos de significancia
+  layer_fun = function(j, i, x, y, width, height, fill) {
+    idx <- mm.heatmap.padj[i, j]
+    label <- ifelse(idx > 0.05, "",
+                    ifelse(idx <= 0.001, "****",
+                           ifelse(idx <= 0.005, "***",
+                                  ifelse(idx <= 0.01, "**", "*"))))
+    grid.text(label, x, y, gp = gpar(fontsize = row_fontsize))
+  }
+)
+
+dev.off()
+
+```
+
+Solo las filas que tienen al menos en todas las muestras un asterisco
+```{r}
+
+```
+
+
+
+#### All cell types together
+
+```{r, eval = FALSE}
+pathways.sig.cDC1 <- listGSEA.MSigDB.C2.cDC1 %>% map(
+  \(x) {
+    x %>% filter(padj <= 0.05) %>% pull(pathway)
+  }
+) %>% unlist() %>% unique()
+
+pathways.sig.cDC2 <- listGSEA.MSigDB.C2.cDC2 %>% map(
+  \(x) {
+    x %>% filter(padj <= 0.05) %>% pull(pathway)
+  }
+) %>% unlist() %>% unique()
+```
+
+```{r, eval = FALSE}
+pathways.sig.both <- unique(
+  c(pathways.sig.cDC1, pathways.sig.cDC2))
+```
+
+```{r, eval = FALSE}
+names(listGSEA.MSigDB.C2.cDC1) <- paste0("cDC1.", names(listGSEA.MSigDB.C2.cDC1))
+names(listGSEA.MSigDB.C2.cDC2) <- paste0("cDC2.", names(listGSEA.MSigDB.C2.cDC2))
+```
+
+```{r, eval = FALSE}
+df.MSigDB.GSEA.cDC1 <- names(listGSEA.MSigDB.C2.cDC1) %>% lapply(
+  \(x) {
+    listGSEA.MSigDB.C2.cDC1[[x]] %>% filter(pathway %in% pathways.sig.both) %>% 
+      select(pathway, NES, padj) %>% mutate(topic = x)
+  }
+) %>% do.call(rbind, .) %>% mutate(
+  Cond = factor(topic, levels = names(listGSEA.MSigDB.C2.cDC1))
+)
+df.MSigDB.GSEA.cDC2 <- names(listGSEA.MSigDB.C2.cDC2) %>% lapply(
+  \(x) {
+    listGSEA.MSigDB.C2.cDC2[[x]] %>% filter(pathway %in% pathways.sig.both) %>% 
+      select(pathway, NES, padj) %>% mutate(topic = x)
+  }
+) %>% do.call(rbind, .) %>% mutate(
+  Cond = factor(topic, levels = names(listGSEA.MSigDB.C2.cDC2))
+)
+
+```
+
+```{r, eval = FALSE}
+intersect.recursive <- function(list.vecs) {
+  Reduce(intersect, list.vecs)
+}
+union.recursive <- function(list.vecs) {
+  Reduce(union, list.vecs)
+} 
+```
+
+
+```{r, eval = FALSE}
+# length(unique(df.KEGG.GSEA.cDC1[["pathway"]]))
+# length(unique(df.KEGG.GSEA.cDC2[["pathway"]]))
+final.pathways <- intersect.recursive(
+  list(
+    unique(df.MSigDB.GSEA.cDC1[["pathway"]]), 
+    unique(df.MSigDB.GSEA.cDC2[["pathway"]])
+  )
+)
+final.pathways.union <- union.recursive(
+  list(
+    unique(df.MSigDB.GSEA.cDC1[["pathway"]]), 
+    unique(df.MSigDB.GSEA.cDC2[["pathway"]])
+  )
+) %>% unique()
+```
+
+
+```{r, eval = FALSE}
+mm.heatmap.NES.cDC1 <- df.MSigDB.GSEA.cDC1 %>% 
+  filter(pathway %in% final.pathways.union) %>% 
+  reshape2::acast(pathway ~ Cond, value.var = "NES") 
+mm.heatmap.NES.cDC1[is.na(mm.heatmap.NES.cDC1)] <- 0
+
+mm.heatmap.padj.cDC1 <- df.MSigDB.GSEA.cDC1 %>% 
+  filter(pathway %in% final.pathways.union) %>% 
+  reshape2::acast(pathway ~ Cond, value.var = "padj") 
+mm.heatmap.padj.cDC1[is.na(mm.heatmap.padj.cDC1)] <- 1
+
+if (!all(final.pathways.union %in% rownames(mm.heatmap.NES.cDC1))) {
+  new.paths <- final.pathways.union[!final.pathways.union %in% rownames(mm.heatmap.NES.cDC1)]
+  mm.heatmap.NES.cDC1 <- matrix(
+    0, nrow = length(new.paths), ncol = ncol(mm.heatmap.NES.cDC1), 
+    dimnames = list(new.paths)
+  ) %>% rbind(mm.heatmap.NES.cDC1, .)
+  
+  mm.heatmap.padj.cDC1 <- matrix(
+    1, nrow = length(new.paths), ncol = ncol(mm.heatmap.padj.cDC1), 
+    dimnames = list(new.paths)
+  ) %>% rbind(mm.heatmap.padj.cDC1, .)
+}
+```
+
+```{r, eval = FALSE}
+mm.heatmap.NES.cDC2 <- df.MSigDB.GSEA.cDC2 %>% 
+  filter(pathway %in% final.pathways.union) %>% 
+  reshape2::acast(pathway ~ Cond, value.var = "NES") 
+mm.heatmap.NES.cDC2[is.na(mm.heatmap.NES.cDC2)] <- 0
+
+mm.heatmap.padj.cDC2 <- df.MSigDB.GSEA.cDC2 %>% 
+  filter(pathway %in% final.pathways.union) %>% 
+  reshape2::acast(pathway ~ Cond, value.var = "padj") 
+mm.heatmap.padj.cDC2[is.na(mm.heatmap.padj.cDC2)] <- 1
+
+if (!all(final.pathways.union %in% rownames(mm.heatmap.NES.cDC2))) {
+  new.paths <- final.pathways.union[!final.pathways.union %in% rownames(mm.heatmap.NES.cDC2)]
+  mm.heatmap.NES.cDC2 <- matrix(
+    0, nrow = length(new.paths), ncol = ncol(mm.heatmap.NES.cDC2), 
+    dimnames = list(new.paths)
+  ) %>% rbind(mm.heatmap.NES.cDC2, .)
+  
+  mm.heatmap.padj.cDC2 <- matrix(
+    1, nrow = length(new.paths), ncol = ncol(mm.heatmap.padj.cDC2), 
+    dimnames = list(new.paths)
+  ) %>% rbind(mm.heatmap.padj.cDC2, .)
+}
+```
+
+
+```{r, eval = FALSE}
+total.mm.NES <- cbind(
+  mm.heatmap.NES.cDC1, mm.heatmap.NES.cDC2
+)
+total.mm.padj <- cbind(
+  mm.heatmap.padj.cDC1, mm.heatmap.padj.cDC2
+)
+```
+
+```{r, eval = FALSE}
+samplesMetadata.heatmap <- data.frame(
+  Sample = colnames(total.mm.NES),
+  Cell_type = sapply(
+    strsplit(x = colnames(total.mm.NES), split = "\\."), \(x) x[[1]]
+  ),
+  Cond = sapply(
+    strsplit(x = colnames(total.mm.NES), split = "\\."), \(x) x[[3]]
+  )
+)
+
+ha <- HeatmapAnnotation(
+  df = samplesMetadata.heatmap,
+  col = list(
+    Cond = color.list()[1:length(unique(samplesMetadata.heatmap$Cond))] %>% 
+      setNames(unique(samplesMetadata.heatmap$Cond)),
+    Cell_type = colorsConditions$CellType
+  ),
+  annotation_name_gp = gpar(fontsize = 10)
+)
+```
+
+
+
+```{r, fig.height=10, fig.width=14, eval = FALSE}
+Heatmap(
+  total.mm.NES,
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE, 
+  column_split = samplesMetadata.heatmap$Cell_type,
+  top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(200, "mm"),
+  heatmap_height = unit(200, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          total.mm.padj[i, j] > 0.05 ~ "",
+          total.mm.padj[i, j] <= 0.001 ~ "****",
+          total.mm.padj[i, j] <= 0.005 ~ "***",
+          total.mm.padj[i, j] <= 0.01 ~ "**",
+          total.mm.padj[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+### MSigDB C7 [NOT DONE]
+
+#### cDC1
+```{r, fig.width=12, fig.height=6, eval = FALSE}
+pathways <- msigdb.gsea[[3]]
+listGSEA.MSigDB.C7 <- lapply(
+  names(ranks.comparisons.cDC1), \(x) {
+    fgseaRes <- fgsea(
+      pathways, 
+      stats = ranks.comparisons.cDC1[[x]], 
+      minSize  = 15,
+      maxSize  = 500
+    )
+    topUp <- fgseaRes[NES > 0][head(order(padj), n = 10), pathway]
+    topDown <- fgseaRes[NES < 0][head(order(padj), n = 10), pathway]
+    topAll <- c(topUp, rev(topDown))
+    grid.newpage()
+    grDevices::dev.interactive()
+    print(
+      plotGseaTable(
+        pathways[topAll], ranks.comparisons.cDC1[[x]], fgseaRes, gseaParam = 0.5
+      )
+    )
+    return(fgseaRes)
+  }  
+) %>% setNames(names(ranks.comparisons.cDC1))
+```
+
+```{r}
+# # Guardar el objeto en un archivo .rds
+# saveRDS(
+#   listGSEA.MSigDB.C7,
+#   file = file.path(objectsPath, paste0(prefix, ".listGSEA_MSigDB_C7.rds"))
+# )
+
+# aragar
+listGSEA.MSigDB.C7 <- readRDS(file = file.path(objectsPath, paste0(prefix, ".listGSEA_MSigDB_C7.rds")))
+```
+
+
+
+```{r, eval = FALSE}
+pathways.sig <- listGSEA.MSigDB.C7 %>% map(
+  \(x) {
+    x %>% filter(padj <= 0.05) %>% pull(pathway)
+  }
+) %>% unlist() %>% unique()
+
+df.C7Sig.GSEA <- names(listGSEA.MSigDB.C7) %>% lapply(
+  \(x) {
+    listGSEA.MSigDB.C7[[x]] %>% filter(pathway %in% pathways.sig) %>% 
+      select(pathway, NES, padj) %>% mutate(topic = x)
+  }
+) %>% do.call(rbind, .)
+```
+
+
+```{r, eval = FALSE}
+mm.heatmap.NES <- df.C7Sig.GSEA %>% 
+  reshape2::acast(pathway ~ topic, value.var = "NES") 
+mm.heatmap.NES[is.na(mm.heatmap.NES)] <- 0
+
+mm.heatmap.padj <- df.C7Sig.GSEA %>% 
+  reshape2::acast(pathway ~ topic, value.var = "padj") 
+mm.heatmap.padj[is.na(mm.heatmap.padj)] <- 1
+```
+
+
+```{r, fig.height=56, fig.width=8, eval = FALSE}
+pdf("MSigDB_C7_cDC1_heatmap_GSEA.pdf", width = 14, height = pdf_height)
+Heatmap(
+  mm.heatmap.NES,
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8),
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"),
+  cluster_columns = TRUE,
+  cluster_rows = TRUE,
+  show_row_dend = TRUE,
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(130, "mm"),
+  heatmap_height = unit(1300, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          mm.heatmap.padj[i, j] > 0.05 ~ "",
+          mm.heatmap.padj[i, j] <= 0.001 ~ "****",
+          mm.heatmap.padj[i, j] <= 0.005 ~ "***",
+          mm.heatmap.padj[i, j] <= 0.01 ~ "**",
+          mm.heatmap.padj[i, j] <= 0.05 ~ "*"
+        )
+      ),
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+dev.off()
+```
+
+Ordenar muestras
+Seleccionar
+
+
+
+#### cDC2
+```{r}
+
+```
+
+
+
+## Collections from MSigDB
+
+```{r}
+msigdb.mm <- getMsigdb(org = 'mm', id = 'SYM')
+listCollections(msigdb.mm)
+listSubCollections(msigdb.mm)
+msigdb.mm.int.sets <- subsetCollection(
+  gsc = msigdb.mm, 
+  collection = c("h", "c3"), 
+  subcollection = c(
+    'CP:REACTOME', 'CP:BIOCARTA', 'CP:WIKIPATHWAYS'
+  )
+)
+msigdb.mm.int.sets.list <- geneIds(msigdb.mm.int.sets)
+vec.length <- sapply(msigdb.mm.int.sets.list, length)
+keep <- vec.length > 5 & vec.length < 500
+msigdb.mm.int.sets.list.filt <- msigdb.mm.int.sets.list[keep]
+msigdb.mm.int.sets.df <- stack(msigdb.mm.int.sets.list.filt)[, c(2, 1)]
+# msigdb.mm.C2.CP.df <- msigdb.mm.C2.CP.df %>% dplyr::filter(grepl("^REACTOME", ind))
+```
+
+```{r}
+msigdb.mm.int.sets.list <- unstack(msigdb.mm.int.sets.df[, c(2, 1)])
+```
+
+
+```{r, eval = FALSE}
+reactome.tb <- toTable(reactomePATHID2EXTID)
+reactome.tb <- reactome.tb[grep("-MMU-", reactome.tb[, 1]), ]
+reactome.p2n <- toTable(reactomePATHID2NAME) %>% 
+  filter(DB_ID %in% reactome.tb[[1]]) %>% 
+  mutate(path_name = gsub("Mus musculus: ", "", path_name))
+rownames(reactome.p2n) <- reactome.p2n$DB_ID
+```
+
+```{r}
+genesMetadata <- readRDS(
+  file.path(objectsPath.prev1, paste0(prefix.prev1, ".genemetadata.rds"))
+)
+```
+
+
+```{r, eval = FALSE}
+genes.entrez <- suppressMessages(
+  AnnotationDbi::mapIds(
+    org.Mm.eg.db, 
+    keys = genesMetadata$external_gene_name, 
+    column = "ENTREZID",
+    keytype = "SYMBOL", 
+    multiVals = 'first'
+  )
+)
+genesAnnoDbi <- stack(genes.entrez)
+colnames(genesAnnoDbi) <- c("ENTREZID", "SYMBOL")
+```
+
+```{r, eval = FALSE}
+match.entrez <- genesAnnoDbi[match(reactome.tb$gene_id, genesAnnoDbi$ENTREZID), ]
+match.entrez[, 1] <- reactome.tb$gene_id
+reactome.tb[["gene_id"]] <- match.entrez$SYMBOL
+reactome.tb <- reactome.tb[!is.na(reactome.tb$gene_id), ]
+reactome.tb[["DB_ID"]] <- reactome.p2n[reactome.tb$DB_ID, "path_name"]
+```
+
+```{r, eval = FALSE}
+reactome.names <- reactome.tb %>% group_split(DB_ID) %>% sapply(\(x) unique(x$DB_ID))
+reactome.list <- reactome.tb %>% group_split(DB_ID) %>% map(\(x) x$gene_id)
+names(reactome.list) <- reactome.names
+```
+
+### cDC1
+
+```{r, fig.width=12, fig.height=6}
+pathways <- msigdb.mm.int.sets.list
+listGSEA.reactome.cDC1 <- lapply(
+  names(ranks.comparisons.cDC1), \(x) {
+    fgseaRes <- fgsea(
+      pathways, 
+      stats = ranks.comparisons.cDC1[[x]], 
+      eps = 0, 
+      minSize  = 15,
+      maxSize  = 500
+    )
+    topUp <- fgseaRes[NES > 0][head(order(padj), n = 10), pathway]
+    topDown <- fgseaRes[NES < 0][head(order(padj), n = 10), pathway]
+    topAll <- c(topUp, rev(topDown))
+    grid.newpage()
+    grDevices::dev.interactive()
+    print(
+      plotGseaTable(
+        pathways[topAll], ranks.comparisons.cDC1[[x]], fgseaRes, gseaParam = 0.5
+      )
+    )
+    return(fgseaRes)
+    # p
+    # grid.draw(p)
+  }  
+) %>% setNames(names(ranks.comparisons.cDC1))
+```
+
+
+
+```{r}
+pathways.sig <- listGSEA.reactome.cDC1 %>% map(
+  \(x) {
+    x %>% filter(padj <= 0.05) %>% pull(pathway)
+  }
+) %>% unlist() %>% unique()
+
+df.reactome.GSEA.cDC1 <- names(listGSEA.reactome.cDC1) %>% lapply(
+  \(x) {
+    listGSEA.reactome.cDC1[[x]] %>% filter(pathway %in% pathways.sig) %>% 
+      select(pathway, NES, padj) %>% 
+      mutate(topic = factor(x, levels = names(listGSEA.reactome.cDC1)))
+  }
+) %>% do.call(rbind, .)
+```
+
+
+```{r}
+mm.heatmap.NES.cDC1.all <- df.reactome.GSEA.cDC1 %>% 
+  reshape2::acast(pathway ~ topic, value.var = "NES") 
+mm.heatmap.NES.cDC1.all[is.na(mm.heatmap.NES.cDC1.all)] <- 0
+
+mm.heatmap.padj.cDC1.all <- df.reactome.GSEA.cDC1 %>% 
+  reshape2::acast(pathway ~ topic, value.var = "padj") 
+mm.heatmap.padj.cDC1.all[is.na(mm.heatmap.padj.cDC1.all)] <- 1
+```
+
+#### REACTOME
+
+```{r}
+mm.heatmap.NES.cDC1 <- mm.heatmap.NES.cDC1.all[grep("REACTOME_", rownames(mm.heatmap.NES.cDC1.all)), ]
+mm.heatmap.padj.cDC1 <- mm.heatmap.padj.cDC1.all[grep("REACTOME_", rownames(mm.heatmap.padj.cDC1.all)), ]
+```
+
+```{r, fig.height=18, fig.width=8}
+Heatmap(
+  mm.heatmap.NES.cDC1,
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = TRUE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(130, "mm"),
+  heatmap_height = unit(350, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          mm.heatmap.padj.cDC1[i, j] > 0.05 ~ "",
+          mm.heatmap.padj.cDC1[i, j] <= 0.001 ~ "****",
+          mm.heatmap.padj.cDC1[i, j] <= 0.005 ~ "***",
+          mm.heatmap.padj.cDC1[i, j] <= 0.01 ~ "**",
+          mm.heatmap.padj.cDC1[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+
+
+```{r, fig.height=18, fig.width=8}
+Heatmap(
+  mm.heatmap.NES.cDC1,
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = TRUE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(130, "mm"),
+  heatmap_height = unit(350, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          mm.heatmap.padj.cDC1[i, j] > 0.05 ~ "",
+          mm.heatmap.padj.cDC1[i, j] <= 0.001 ~ "****",
+          mm.heatmap.padj.cDC1[i, j] <= 0.005 ~ "***",
+          mm.heatmap.padj.cDC1[i, j] <= 0.01 ~ "**",
+          mm.heatmap.padj.cDC1[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+
+
+```{r, fig.height=14, fig.width=8}
+Heatmap(
+  mm.heatmap.NES.cDC1[, 1:3],
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(130, "mm"),
+  heatmap_height = unit(350, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          mm.heatmap.padj.cDC1[i, j] > 0.05 ~ "",
+          mm.heatmap.padj.cDC1[i, j] <= 0.001 ~ "****",
+          mm.heatmap.padj.cDC1[i, j] <= 0.005 ~ "***",
+          mm.heatmap.padj.cDC1[i, j] <= 0.01 ~ "**",
+          mm.heatmap.padj.cDC1[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+#### WP
+
+```{r}
+mm.heatmap.NES.cDC1 <- mm.heatmap.NES.cDC1.all[grep("WP_", rownames(mm.heatmap.NES.cDC1.all)), ]
+mm.heatmap.padj.cDC1 <- mm.heatmap.padj.cDC1.all[grep("WP_", rownames(mm.heatmap.padj.cDC1.all)), ]
+```
+
+```{r, fig.height=18, fig.width=8}
+Heatmap(
+  mm.heatmap.NES.cDC1,
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = TRUE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(130, "mm"),
+  heatmap_height = unit(350, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          mm.heatmap.padj.cDC1[i, j] > 0.05 ~ "",
+          mm.heatmap.padj.cDC1[i, j] <= 0.001 ~ "****",
+          mm.heatmap.padj.cDC1[i, j] <= 0.005 ~ "***",
+          mm.heatmap.padj.cDC1[i, j] <= 0.01 ~ "**",
+          mm.heatmap.padj.cDC1[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+
+
+```{r, fig.height=18, fig.width=8}
+Heatmap(
+  mm.heatmap.NES.cDC1,
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = TRUE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(130, "mm"),
+  heatmap_height = unit(350, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          mm.heatmap.padj.cDC1[i, j] > 0.05 ~ "",
+          mm.heatmap.padj.cDC1[i, j] <= 0.001 ~ "****",
+          mm.heatmap.padj.cDC1[i, j] <= 0.005 ~ "***",
+          mm.heatmap.padj.cDC1[i, j] <= 0.01 ~ "**",
+          mm.heatmap.padj.cDC1[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+#### BIOCARTA
+
+```{r}
+mm.heatmap.NES.cDC1 <- mm.heatmap.NES.cDC1.all[grep("BIOCARTA_", rownames(mm.heatmap.NES.cDC1.all)), ]
+mm.heatmap.padj.cDC1 <- mm.heatmap.padj.cDC1.all[grep("BIOCARTA_", rownames(mm.heatmap.padj.cDC1.all)), ]
+```
+
+```{r, fig.height=8, fig.width=8}
+Heatmap(
+  mm.heatmap.NES.cDC1,
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = TRUE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(130, "mm"),
+  heatmap_height = unit(80, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          mm.heatmap.padj.cDC1[i, j] > 0.05 ~ "",
+          mm.heatmap.padj.cDC1[i, j] <= 0.001 ~ "****",
+          mm.heatmap.padj.cDC1[i, j] <= 0.005 ~ "***",
+          mm.heatmap.padj.cDC1[i, j] <= 0.01 ~ "**",
+          mm.heatmap.padj.cDC1[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+
+
+```{r, fig.height=8, fig.width=8}
+Heatmap(
+  mm.heatmap.NES.cDC1,
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = TRUE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(130, "mm"),
+  heatmap_height = unit(80, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          mm.heatmap.padj.cDC1[i, j] > 0.05 ~ "",
+          mm.heatmap.padj.cDC1[i, j] <= 0.001 ~ "****",
+          mm.heatmap.padj.cDC1[i, j] <= 0.005 ~ "***",
+          mm.heatmap.padj.cDC1[i, j] <= 0.01 ~ "**",
+          mm.heatmap.padj.cDC1[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+
+#### Other 
+
+```{r}
+mm.heatmap.NES.cDC1 <- mm.heatmap.NES.cDC1.all[
+  grep(
+    "^BIOCARTA|^REACTOME|^KEGG|^HALLMARK|^WP", 
+    rownames(mm.heatmap.NES.cDC1.all), invert = T
+  ), 
+]
+mm.heatmap.padj.cDC1 <- mm.heatmap.padj.cDC1.all[
+  grep(
+    "^BIOCARTA|^REACTOME|^KEGG|^HALLMARK|^WP", 
+    rownames(mm.heatmap.padj.cDC1.all), invert = T
+  ), 
+]
+```
+
+```{r, fig.height=38, fig.width=8, eval = FALSE}
+Heatmap(
+  mm.heatmap.NES.cDC1,
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = TRUE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(130, "mm"),
+  heatmap_height = unit(1250, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          mm.heatmap.padj.cDC1[i, j] > 0.05 ~ "",
+          mm.heatmap.padj.cDC1[i, j] <= 0.001 ~ "****",
+          mm.heatmap.padj.cDC1[i, j] <= 0.005 ~ "***",
+          mm.heatmap.padj.cDC1[i, j] <= 0.01 ~ "**",
+          mm.heatmap.padj.cDC1[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+
+
+```{r, fig.height=38, fig.width=8, eval = FALSE}
+Heatmap(
+  mm.heatmap.NES.cDC1,
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = TRUE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(130, "mm"),
+  heatmap_height = unit(850, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          mm.heatmap.padj.cDC1[i, j] > 0.05 ~ "",
+          mm.heatmap.padj.cDC1[i, j] <= 0.001 ~ "****",
+          mm.heatmap.padj.cDC1[i, j] <= 0.005 ~ "***",
+          mm.heatmap.padj.cDC1[i, j] <= 0.01 ~ "**",
+          mm.heatmap.padj.cDC1[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+### cDC2
+
+```{r, fig.width=12, fig.height=6}
+pathways <- msigdb.mm.int.sets.list
+listGSEA.reactome.cDC2 <- lapply(
+  names(ranks.comparisons.cDC2), \(x) {
+    fgseaRes <- fgsea(
+      pathways, 
+      stats = ranks.comparisons.cDC2[[x]], 
+      eps = 0, 
+      minSize  = 15,
+      maxSize  = 500
+    )
+    topUp <- fgseaRes[NES > 0][head(order(padj), n = 10), pathway]
+    topDown <- fgseaRes[NES < 0][head(order(padj), n = 10), pathway]
+    topAll <- c(topUp, rev(topDown))
+    grid.newpage()
+    grDevices::dev.interactive()
+    print(
+      plotGseaTable(
+        pathways[topAll], ranks.comparisons.cDC2[[x]], fgseaRes, gseaParam = 0.5
+      )
+    )
+    return(fgseaRes)
+    # p
+    # grid.draw(p)
+  }  
+) %>% setNames(names(ranks.comparisons.cDC2))
+```
+
+
+
+```{r}
+pathways.sig <- listGSEA.reactome.cDC2 %>% map(
+  \(x) {
+    x %>% filter(padj <= 0.05) %>% pull(pathway)
+  }
+) %>% unlist() %>% unique()
+
+df.reactome.GSEA.cDC2 <- names(listGSEA.reactome.cDC2) %>% lapply(
+  \(x) {
+    listGSEA.reactome.cDC2[[x]] %>% filter(pathway %in% pathways.sig) %>% 
+      select(pathway, NES, padj) %>% 
+      mutate(topic = factor(x, levels = names(listGSEA.reactome.cDC2)))
+  }
+) %>% do.call(rbind, .)
+```
+
+
+```{r}
+mm.heatmap.NES.cDC2.all <- df.reactome.GSEA.cDC2 %>% 
+  reshape2::acast(pathway ~ topic, value.var = "NES") 
+mm.heatmap.NES.cDC2.all[is.na(mm.heatmap.NES.cDC2.all)] <- 0
+
+mm.heatmap.padj.cDC2.all <- df.reactome.GSEA.cDC2 %>% 
+  reshape2::acast(pathway ~ topic, value.var = "padj") 
+mm.heatmap.padj.cDC2.all[is.na(mm.heatmap.padj.cDC2.all)] <- 1
+```
+
+
+#### REACTOME
+
+```{r}
+mm.heatmap.NES.cDC2 <- mm.heatmap.NES.cDC2.all[grep("REACTOME_", rownames(mm.heatmap.NES.cDC2.all)), ]
+mm.heatmap.padj.cDC2 <- mm.heatmap.padj.cDC2.all[grep("REACTOME_", rownames(mm.heatmap.padj.cDC2.all)), ]
+```
+
+```{r, fig.height=8, fig.width=8}
+Heatmap(
+  mm.heatmap.NES.cDC2,
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = TRUE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(130, "mm"),
+  heatmap_height = unit(150, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          mm.heatmap.padj.cDC2[i, j] > 0.05 ~ "",
+          mm.heatmap.padj.cDC2[i, j] <= 0.001 ~ "****",
+          mm.heatmap.padj.cDC2[i, j] <= 0.005 ~ "***",
+          mm.heatmap.padj.cDC2[i, j] <= 0.01 ~ "**",
+          mm.heatmap.padj.cDC2[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+
+
+```{r, fig.height=10, fig.width=8}
+Heatmap(
+  mm.heatmap.NES.cDC2,
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = TRUE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(130, "mm"),
+  heatmap_height = unit(150, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          mm.heatmap.padj.cDC2A[i, j] > 0.05 ~ "",
+          mm.heatmap.padj.cDC2A[i, j] <= 0.001 ~ "****",
+          mm.heatmap.padj.cDC2A[i, j] <= 0.005 ~ "***",
+          mm.heatmap.padj.cDC2A[i, j] <= 0.01 ~ "**",
+          mm.heatmap.padj.cDC2A[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+
+
+```{r, fig.height=10, fig.width=8}
+Heatmap(
+  mm.heatmap.NES.cDC2[, 1:3],
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(130, "mm"),
+  heatmap_height = unit(150, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          mm.heatmap.padj.cDC2A[i, j] > 0.05 ~ "",
+          mm.heatmap.padj.cDC2A[i, j] <= 0.001 ~ "****",
+          mm.heatmap.padj.cDC2A[i, j] <= 0.005 ~ "***",
+          mm.heatmap.padj.cDC2A[i, j] <= 0.01 ~ "**",
+          mm.heatmap.padj.cDC2A[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+#### WP
+
+```{r}
+mm.heatmap.NES.cDC2 <- mm.heatmap.NES.cDC2.all[grep("WP_", rownames(mm.heatmap.NES.cDC2.all)), ]
+mm.heatmap.padj.cDC2 <- mm.heatmap.padj.cDC2.all[grep("WP_", rownames(mm.heatmap.padj.cDC2.all)), ]
+```
+
+```{r, fig.height=10, fig.width=8}
+Heatmap(
+  mm.heatmap.NES.cDC2,
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = TRUE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(130, "mm"),
+  heatmap_height = unit(150, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          mm.heatmap.padj.cDC2A[i, j] > 0.05 ~ "",
+          mm.heatmap.padj.cDC2A[i, j] <= 0.001 ~ "****",
+          mm.heatmap.padj.cDC2A[i, j] <= 0.005 ~ "***",
+          mm.heatmap.padj.cDC2A[i, j] <= 0.01 ~ "**",
+          mm.heatmap.padj.cDC2A[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+
+
+```{r, fig.height=10, fig.width=8}
+Heatmap(
+  mm.heatmap.NES.cDC2,
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = TRUE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(130, "mm"),
+  heatmap_height = unit(150, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          mm.heatmap.padj.cDC2[i, j] > 0.05 ~ "",
+          mm.heatmap.padj.cDC2[i, j] <= 0.001 ~ "****",
+          mm.heatmap.padj.cDC2[i, j] <= 0.005 ~ "***",
+          mm.heatmap.padj.cDC2[i, j] <= 0.01 ~ "**",
+          mm.heatmap.padj.cDC2[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+
+
+```{r, fig.height=10, fig.width=8}
+Heatmap(
+  mm.heatmap.NES.cDC2[, 1:3],
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(130, "mm"),
+  heatmap_height = unit(150, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          mm.heatmap.padj.cDC2[i, j] > 0.05 ~ "",
+          mm.heatmap.padj.cDC2[i, j] <= 0.001 ~ "****",
+          mm.heatmap.padj.cDC2[i, j] <= 0.005 ~ "***",
+          mm.heatmap.padj.cDC2[i, j] <= 0.01 ~ "**",
+          mm.heatmap.padj.cDC2[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+#### BIOCARTA
+
+```{r, eval = FALSE}
+mm.heatmap.NES.cDC2 <- mm.heatmap.NES.cDC2.all[grep("BIOCARTA_", rownames(mm.heatmap.NES.cDC2.all)), ]
+mm.heatmap.padj.cDC2 <- mm.heatmap.padj.cDC2.all[grep("BIOCARTA_", rownames(mm.heatmap.padj.cDC2.all)), ]
+```
+
+```{r, fig.height=8, fig.width=8, eval = FALSE}
+Heatmap(
+  mm.heatmap.NES.cDC2,
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = TRUE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(130, "mm"),
+  heatmap_height = unit(80, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          mm.heatmap.padj.cDC2[i, j] > 0.05 ~ "",
+          mm.heatmap.padj.cDC2[i, j] <= 0.001 ~ "****",
+          mm.heatmap.padj.cDC2[i, j] <= 0.005 ~ "***",
+          mm.heatmap.padj.cDC2[i, j] <= 0.01 ~ "**",
+          mm.heatmap.padj.cDC2[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+
+
+```{r, fig.height=12, fig.width=8, eval = FALSE}
+Heatmap(
+  mm.heatmap.NES.cDC1,
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = TRUE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(130, "mm"),
+  heatmap_height = unit(80, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          mm.heatmap.padj.cDC1[i, j] > 0.05 ~ "",
+          mm.heatmap.padj.cDC1[i, j] <= 0.001 ~ "****",
+          mm.heatmap.padj.cDC1[i, j] <= 0.005 ~ "***",
+          mm.heatmap.padj.cDC1[i, j] <= 0.01 ~ "**",
+          mm.heatmap.padj.cDC1[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+
+
+```{r, fig.height=8, fig.width=8, eval = FALSE}
+Heatmap(
+  mm.heatmap.NES.cDC1[, 1:4],
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(130, "mm"),
+  heatmap_height = unit(80, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          mm.heatmap.padj.cDC1[i, j] > 0.05 ~ "",
+          mm.heatmap.padj.cDC1[i, j] <= 0.001 ~ "****",
+          mm.heatmap.padj.cDC1[i, j] <= 0.005 ~ "***",
+          mm.heatmap.padj.cDC1[i, j] <= 0.01 ~ "**",
+          mm.heatmap.padj.cDC1[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+
+#### Other 
+
+```{r}
+mm.heatmap.NES.cDC2 <- mm.heatmap.NES.cDC2.all[
+  grep(
+    "^BIOCARTA|^REACTOME|^KEGG|^HALLMARK|^WP", 
+    rownames(mm.heatmap.NES.cDC2.all), invert = T
+  ), 
+]
+mm.heatmap.padj.cDC2 <- mm.heatmap.padj.cDC2.all[
+  grep(
+    "^BIOCARTA|^REACTOME|^KEGG|^HALLMARK|^WP", 
+    rownames(mm.heatmap.padj.cDC2.all), invert = T
+  ), 
+]
+```
+
+```{r, fig.height=18, fig.width=8}
+Heatmap(
+  mm.heatmap.NES.cDC2,
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = TRUE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(130, "mm"),
+  heatmap_height = unit(350, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          mm.heatmap.padj.cDC2[i, j] > 0.05 ~ "",
+          mm.heatmap.padj.cDC2[i, j] <= 0.001 ~ "****",
+          mm.heatmap.padj.cDC2[i, j] <= 0.005 ~ "***",
+          mm.heatmap.padj.cDC2[i, j] <= 0.01 ~ "**",
+          mm.heatmap.padj.cDC2A[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+
+
+```{r, fig.height=38, fig.width=8, eval = FALSE}
+Heatmap(
+  mm.heatmap.NES.cDC2,
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = TRUE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(130, "mm"),
+  heatmap_height = unit(850, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          mm.heatmap.padj.cDC2[i, j] > 0.05 ~ "",
+          mm.heatmap.padj.cDC2[i, j] <= 0.001 ~ "****",
+          mm.heatmap.padj.cDC2[i, j] <= 0.005 ~ "***",
+          mm.heatmap.padj.cDC2[i, j] <= 0.01 ~ "**",
+          mm.heatmap.padj.cDC2[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+
+
+```{r, fig.height=34, fig.width=8, eval = FALSE}
+Heatmap(
+  mm.heatmap.NES.cDC2[, 1:4],
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE,
+  # top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(130, "mm"),
+  heatmap_height = unit(850, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          mm.heatmap.padj.cDC2[i, j] > 0.05 ~ "",
+          mm.heatmap.padj.cDC2[i, j] <= 0.001 ~ "****",
+          mm.heatmap.padj.cDC2[i, j] <= 0.005 ~ "***",
+          mm.heatmap.padj.cDC2[i, j] <= 0.01 ~ "**",
+          mm.heatmap.padj.cDC2[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+
+
+### All cell types together
+
+```{r}
+pathways.sig.cDC1 <- listGSEA.reactome.cDC1 %>% map(
+  \(x) {
+    x %>% filter(padj <= 0.05) %>% pull(pathway)
+  }
+) %>% unlist() %>% unique()
+pathways.sig.cDC2A <- listGSEA.reactome.cDC2A %>% map(
+  \(x) {
+    x %>% filter(padj <= 0.05) %>% pull(pathway)
+  }
+) %>% unlist() %>% unique()
+pathways.sig.cDC2B <- listGSEA.reactome.cDC2B %>% map(
+  \(x) {
+    x %>% filter(padj <= 0.05) %>% pull(pathway)
+  }
+) %>% unlist() %>% unique()
+pathways.sig.DC3 <- listGSEA.reactome.DC3 %>% map(
+  \(x) {
+    x %>% filter(padj <= 0.05) %>% pull(pathway)
+  }
+) %>% unlist() %>% unique()
+```
+
+```{r}
+pathways.sig.both <- unique(
+  c(pathways.sig.cDC1, pathways.sig.cDC2A, pathways.sig.cDC2B, pathways.sig.DC3)
+)
+```
+
+```{r}
+names(listGSEA.reactome.cDC1) <- paste0("cDC1.", names(listGSEA.reactome.cDC1))
+names(listGSEA.reactome.cDC2A) <- paste0("cDC2A.", names(listGSEA.reactome.cDC2A))
+names(listGSEA.reactome.cDC2B) <- paste0("cDC2B.", names(listGSEA.reactome.cDC2B))
+names(listGSEA.reactome.DC3) <- paste0("DC3.", names(listGSEA.reactome.DC3))
+```
+
+```{r}
+df.reactome.GSEA.cDC1 <- names(listGSEA.reactome.cDC1) %>% lapply(
+  \(x) {
+    listGSEA.reactome.cDC1[[x]] %>% filter(pathway %in% pathways.sig.both) %>% 
+      select(pathway, NES, padj) %>% mutate(topic = x)
+  }
+) %>% do.call(rbind, .) %>% mutate(
+  Cond = factor(topic, levels = names(listGSEA.reactome.cDC1))
+)
+df.reactome.GSEA.cDC2A <- names(listGSEA.reactome.cDC2A) %>% lapply(
+  \(x) {
+    listGSEA.reactome.cDC2A[[x]] %>% filter(pathway %in% pathways.sig.both) %>% 
+      select(pathway, NES, padj) %>% mutate(topic = x)
+  }
+) %>% do.call(rbind, .) %>% mutate(
+  Cond = factor(topic, levels = names(listGSEA.reactome.cDC2A))
+)
+df.reactome.GSEA.cDC2B <- names(listGSEA.reactome.cDC2B) %>% lapply(
+  \(x) {
+    listGSEA.reactome.cDC2B[[x]] %>% filter(pathway %in% pathways.sig.both) %>% 
+      select(pathway, NES, padj) %>% mutate(topic = x)
+  }
+) %>% do.call(rbind, .) %>% mutate(
+  Cond = factor(topic, levels = names(listGSEA.reactome.cDC2B))
+)
+df.reactome.GSEA.DC3 <- names(listGSEA.reactome.DC3) %>% lapply(
+  \(x) {
+    listGSEA.reactome.DC3[[x]] %>% filter(pathway %in% pathways.sig.both) %>% 
+      select(pathway, NES, padj) %>% mutate(topic = x)
+  }
+) %>% do.call(rbind, .) %>% mutate(
+  Cond = factor(topic, levels = names(listGSEA.reactome.DC3))
+)
+```
+
+```{r}
+intersect.recursive <- function(list.vecs) {
+  Reduce(intersect, list.vecs)
+}
+union.recursive <- function(list.vecs) {
+  Reduce(union, list.vecs)
+} 
+```
+
+
+```{r}
+# length(unique(df.KEGG.GSEA.cDC1[["pathway"]]))
+# length(unique(df.KEGG.GSEA.cDC2[["pathway"]]))
+final.pathways <- intersect.recursive(
+  list(
+    unique(df.reactome.GSEA.cDC1[["pathway"]]), 
+    unique(df.reactome.GSEA.cDC2A[["pathway"]]),
+    unique(df.reactome.GSEA.cDC2B[["pathway"]]),
+    unique(df.reactome.GSEA.DC3[["pathway"]])
+  )
+)
+final.pathways.union <- union.recursive(
+  list(
+    unique(df.reactome.GSEA.cDC1[["pathway"]]), 
+    unique(df.reactome.GSEA.cDC2A[["pathway"]]),
+    unique(df.reactome.GSEA.cDC2B[["pathway"]]),
+    unique(df.reactome.GSEA.DC3[["pathway"]])
+  )
+) %>% unique()
+```
+
+
+```{r}
+mm.heatmap.NES.cDC1 <- df.reactome.GSEA.cDC1 %>% 
+  filter(pathway %in% final.pathways.union) %>% 
+  reshape2::acast(pathway ~ Cond, value.var = "NES") 
+mm.heatmap.NES.cDC1[is.na(mm.heatmap.NES.cDC1)] <- 0
+
+mm.heatmap.padj.cDC1 <- df.reactome.GSEA.cDC1 %>% 
+  filter(pathway %in% final.pathways.union) %>% 
+  reshape2::acast(pathway ~ Cond, value.var = "padj") 
+mm.heatmap.padj.cDC1[is.na(mm.heatmap.padj.cDC1)] <- 1
+
+if (!all(final.pathways.union %in% rownames(mm.heatmap.NES.cDC1))) {
+  new.paths <- final.pathways.union[!final.pathways.union %in% rownames(mm.heatmap.NES.cDC1)]
+  mm.heatmap.NES.cDC1 <- matrix(
+    0, nrow = length(new.paths), ncol = ncol(mm.heatmap.NES.cDC1), 
+    dimnames = list(new.paths)
+  ) %>% rbind(mm.heatmap.NES.cDC1, .)
+  
+  mm.heatmap.padj.cDC1 <- matrix(
+    1, nrow = length(new.paths), ncol = ncol(mm.heatmap.padj.cDC1), 
+    dimnames = list(new.paths)
+  ) %>% rbind(mm.heatmap.padj.cDC1, .)
+}
+```
+
+```{r}
+mm.heatmap.NES.cDC2A <- df.reactome.GSEA.cDC2A %>% 
+  filter(pathway %in% final.pathways.union) %>% 
+  reshape2::acast(pathway ~ Cond, value.var = "NES") 
+mm.heatmap.NES.cDC2A[is.na(mm.heatmap.NES.cDC2A)] <- 0
+
+mm.heatmap.padj.cDC2A <- df.reactome.GSEA.cDC2A %>% 
+  filter(pathway %in% final.pathways.union) %>% 
+  reshape2::acast(pathway ~ Cond, value.var = "padj") 
+mm.heatmap.padj.cDC2A[is.na(mm.heatmap.padj.cDC2A)] <- 1
+
+if (!all(final.pathways.union %in% rownames(mm.heatmap.NES.cDC2A))) {
+  new.paths <- final.pathways.union[!final.pathways.union %in% rownames(mm.heatmap.NES.cDC2A)]
+  mm.heatmap.NES.cDC2A <- matrix(
+    0, nrow = length(new.paths), ncol = ncol(mm.heatmap.NES.cDC2A), 
+    dimnames = list(new.paths)
+  ) %>% rbind(mm.heatmap.NES.cDC2A, .)
+  
+  mm.heatmap.padj.cDC2A <- matrix(
+    1, nrow = length(new.paths), ncol = ncol(mm.heatmap.padj.cDC2A), 
+    dimnames = list(new.paths)
+  ) %>% rbind(mm.heatmap.padj.cDC2A, .)
+}
+```
+
+
+```{r}
+mm.heatmap.NES.cDC2B <- df.reactome.GSEA.cDC2B %>% 
+  filter(pathway %in% final.pathways.union) %>% 
+  reshape2::acast(pathway ~ Cond, value.var = "NES") 
+mm.heatmap.NES.cDC2B[is.na(mm.heatmap.NES.cDC2B)] <- 0
+
+mm.heatmap.padj.cDC2B <- df.reactome.GSEA.cDC2B %>% 
+  filter(pathway %in% final.pathways.union) %>% 
+  reshape2::acast(pathway ~ Cond, value.var = "padj") 
+mm.heatmap.padj.cDC2B[is.na(mm.heatmap.padj.cDC2B)] <- 1
+
+if (!all(final.pathways.union %in% rownames(mm.heatmap.NES.cDC2B))) {
+  new.paths <- final.pathways.union[!final.pathways.union %in% rownames(mm.heatmap.NES.cDC2B)]
+  mm.heatmap.NES.cDC2B <- matrix(
+    0, nrow = length(new.paths), ncol = ncol(mm.heatmap.NES.cDC2B), 
+    dimnames = list(new.paths)
+  ) %>% rbind(mm.heatmap.NES.cDC2B, .)
+  
+  mm.heatmap.padj.cDC2B <- matrix(
+    1, nrow = length(new.paths), ncol = ncol(mm.heatmap.padj.cDC2B), 
+    dimnames = list(new.paths)
+  ) %>% rbind(mm.heatmap.padj.cDC2B, .)
+}
+```
+
+```{r}
+mm.heatmap.NES.DC3 <- df.reactome.GSEA.DC3 %>% 
+  filter(pathway %in% final.pathways.union) %>% 
+  reshape2::acast(pathway ~ Cond, value.var = "NES") 
+mm.heatmap.NES.DC3[is.na(mm.heatmap.NES.DC3)] <- 0
+
+mm.heatmap.padj.DC3 <- df.reactome.GSEA.DC3 %>% 
+  filter(pathway %in% final.pathways.union) %>% 
+  reshape2::acast(pathway ~ Cond, value.var = "padj") 
+mm.heatmap.padj.DC3[is.na(mm.heatmap.padj.DC3)] <- 1
+
+if (!all(final.pathways.union %in% rownames(mm.heatmap.NES.DC3))) {
+  new.paths <- final.pathways.union[!final.pathways.union %in% rownames(mm.heatmap.NES.DC3)]
+  mm.heatmap.NES.DC3 <- matrix(
+    0, nrow = length(new.paths), ncol = ncol(mm.heatmap.NES.DC3), 
+    dimnames = list(new.paths)
+  ) %>% rbind(mm.heatmap.NES.DC3, .)
+  
+  mm.heatmap.padj.DC3 <- matrix(
+    1, nrow = length(new.paths), ncol = ncol(mm.heatmap.padj.DC3), 
+    dimnames = list(new.paths)
+  ) %>% rbind(mm.heatmap.padj.DC3, .)
+}
+```
+
+```{r}
+total.mm.NES.all <- cbind(
+  mm.heatmap.NES.cDC1, mm.heatmap.NES.cDC2A, 
+  mm.heatmap.NES.cDC2B, mm.heatmap.NES.DC3
+)
+total.mm.padj.all <- cbind(
+  mm.heatmap.padj.cDC1, mm.heatmap.padj.cDC2A, 
+  mm.heatmap.padj.cDC2B, mm.heatmap.padj.DC3
+)
+```
+
+#### REACTOME
+
+```{r}
+total.mm.NES <- total.mm.NES.all[grep("REACTOME_", rownames(total.mm.NES.all)), ]
+total.mm.padj <- total.mm.padj.all[grep("REACTOME_", rownames(total.mm.padj.all)), ]
+```
+
+```{r}
+samplesMetadata.heatmap <- data.frame(
+  Sample = colnames(total.mm.NES),
+  Cell_type = sapply(
+    strsplit(x = colnames(total.mm.NES), split = "\\."), \(x) x[[1]]
+  ),
+  Cond = sapply(
+    strsplit(x = colnames(total.mm.NES), split = "\\."), \(x) x[[3]]
+  )
+)
+
+ha <- HeatmapAnnotation(
+  df = samplesMetadata.heatmap,
+  col = list(
+    Cond = color.list()[1:length(unique(samplesMetadata.heatmap$Cond))] %>% 
+      setNames(unique(samplesMetadata.heatmap$Cond)),
+    Cell_type = colorsConditions$CellType
+  ),
+  annotation_name_gp = gpar(fontsize = 10)
+)
+```
+
+
+
+```{r, fig.height=16, fig.width=14}
+Heatmap(
+  total.mm.NES,
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE, 
+  column_split = samplesMetadata.heatmap$Cell_type,
+  top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(200, "mm"),
+  heatmap_height = unit(350, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          total.mm.padj[i, j] > 0.05 ~ "",
+          total.mm.padj[i, j] <= 0.001 ~ "****",
+          total.mm.padj[i, j] <= 0.005 ~ "***",
+          total.mm.padj[i, j] <= 0.01 ~ "**",
+          total.mm.padj[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+
+
+
+```{r, fig.height=15, fig.width=14, eval = FALSE}
+sel.samples <-  c(
+  "cDC1.C.1hvs0h", "cDC1.C.3hvs0h", "cDC1.C.6hvs0h", "cDC1.C.16hvs0h",
+  "cDC2.C.1hvs0h", "cDC2.C.3hvs0h", "cDC2.C.6hvs0h", "cDC2.C.16hvs0h"
+)
+total.mm.padj.mod <- total.mm.padj[, sel.samples]
+
+samplesMetadata.heatmap <- data.frame(
+  Sample = colnames(total.mm.NES),
+  Cell_type = sapply(
+    strsplit(x = colnames(total.mm.NES), split = "\\."), \(x) x[[1]]
+  ),
+  Cond = sapply(
+    strsplit(x = colnames(total.mm.NES), split = "\\."), \(x) x[[3]]
+  )
+) %>% filter(Sample %in% sel.samples)
+
+ha <- HeatmapAnnotation(
+  df = samplesMetadata.heatmap,
+  col = list(
+    Cond = color.list()[1:length(unique(samplesMetadata.heatmap$Cond))] %>% 
+      setNames(unique(samplesMetadata.heatmap$Cond)),
+    Cell_type = colorsConditions$CellType
+  ),
+  annotation_name_gp = gpar(fontsize = 10)
+)
+
+Heatmap(
+  total.mm.NES[, sel.samples],
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE, 
+  column_split = samplesMetadata.heatmap %>% 
+    filter(Sample %in% sel.samples) %>% pull(Cell_type),
+  top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(200, "mm"),
+  heatmap_height = unit(300, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          total.mm.padj.mod[i, j] > 0.05 ~ "",
+          total.mm.padj.mod[i, j] <= 0.001 ~ "****",
+          total.mm.padj.mod[i, j] <= 0.005 ~ "***",
+          total.mm.padj.mod[i, j] <= 0.01 ~ "**",
+          total.mm.padj.mod[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+
+```{r, fig.height=15, fig.width=14, eval = FALSE}
+sel.samples <-  c(
+  "cDC1.C.1hvs0h", "cDC1.C.3hvs0h", "cDC1.C.6hvs0h", "cDC1.C.16hvs0h",
+  "cDC2.C.1hvs0h", "cDC2.C.3hvs0h", "cDC2.C.6hvs0h", "cDC2.C.16hvs0h"
+)
+total.mm.padj.mod <- total.mm.padj[, sel.samples]
+
+samplesMetadata.heatmap <- data.frame(
+  Sample = colnames(total.mm.NES),
+  Cell_type = sapply(
+    strsplit(x = colnames(total.mm.NES), split = "\\."), \(x) x[[1]]
+  ),
+  Cond = sapply(
+    strsplit(x = colnames(total.mm.NES), split = "\\."), \(x) x[[3]]
+  )
+) %>% filter(Sample %in% sel.samples)
+
+ha <- HeatmapAnnotation(
+  df = samplesMetadata.heatmap,
+  col = list(
+    Cond = color.list()[1:length(unique(samplesMetadata.heatmap$Cond))] %>% 
+      setNames(unique(samplesMetadata.heatmap$Cond)),
+    Cell_type = colorsConditions$CellType
+  ),
+  annotation_name_gp = gpar(fontsize = 10)
+)
+
+Heatmap(
+  total.mm.NES[, sel.samples],
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE, 
+  column_split = samplesMetadata.heatmap %>% 
+    filter(Sample %in% sel.samples) %>% pull(Cell_type),
+  top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(200, "mm"),
+  heatmap_height = unit(300, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          total.mm.padj.mod[i, j] > 0.05 ~ "",
+          total.mm.padj.mod[i, j] <= 0.001 ~ "****",
+          total.mm.padj.mod[i, j] <= 0.005 ~ "***",
+          total.mm.padj.mod[i, j] <= 0.01 ~ "**",
+          total.mm.padj.mod[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+
+```{r, fig.height=15, fig.width=14, eval = FALSE}
+sel.samples <-  c(
+  "cDC1.C.1hvs0h", "cDC1.C.3hvs1h", "cDC1.C.6hvs3h", "cDC1.C.16hvs6h",
+  "cDC2.C.1hvs0h", "cDC2.C.3hvs1h", "cDC2.C.6hvs3h", "cDC2.C.16hvs6h"
+)
+total.mm.padj.mod <- total.mm.padj[, sel.samples]
+
+samplesMetadata.heatmap <- data.frame(
+  Sample = colnames(total.mm.NES),
+  Cell_type = sapply(
+    strsplit(x = colnames(total.mm.NES), split = "\\."), \(x) x[[1]]
+  ),
+  Cond = sapply(
+    strsplit(x = colnames(total.mm.NES), split = "\\."), \(x) x[[3]]
+  )
+) %>% filter(Sample %in% sel.samples)
+
+ha <- HeatmapAnnotation(
+  df = samplesMetadata.heatmap,
+  col = list(
+    Cond = color.list()[1:length(unique(samplesMetadata.heatmap$Cond))] %>% 
+      setNames(unique(samplesMetadata.heatmap$Cond)),
+    Cell_type = colorsConditions$CellType
+  ),
+  annotation_name_gp = gpar(fontsize = 10)
+)
+
+Heatmap(
+  total.mm.NES[, sel.samples],
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE, 
+  column_split = samplesMetadata.heatmap %>% 
+    filter(Sample %in% sel.samples) %>% pull(Cell_type),
+  top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(200, "mm"),
+  heatmap_height = unit(300, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          total.mm.padj.mod[i, j] > 0.05 ~ "",
+          total.mm.padj.mod[i, j] <= 0.001 ~ "****",
+          total.mm.padj.mod[i, j] <= 0.005 ~ "***",
+          total.mm.padj.mod[i, j] <= 0.01 ~ "**",
+          total.mm.padj.mod[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+
+
+
+```{r, eval = FALSE}
+sel.samples <-  c(
+  "cDC1.C.1hvs0h", "cDC1.C.3hvs0h", "cDC1.C.6hvs0h", "cDC1.C.16hvs0h",
+  "cDC2.C.1hvs0h", "cDC2.C.3hvs0h", "cDC2.C.6hvs0h", "cDC2.C.16hvs0h"
+)
+
+total.mm.NES.int <- cbind(
+  total.mm.NES[, sel.samples], cDC1.C.0hvs0h = 0, cDC2.C.0hvs0h = 0
+)
+msigDB.Halmarks.GSVA.df <- total.mm.NES.int %>% 
+  reshape2::melt() %>% group_by(Var1, Var2) %>% 
+  summarise(Mean = mean(value), SD = sd(value)) %>% mutate(
+    Cell_type = sapply(strsplit(x = as.vector(Var2), split = "\\."), \(x) x[[1]]),
+    Stimulation = case_when(
+    Var2 == "cDC1.C.0hvs0h" ~ "0h", 
+    Var2 == "cDC1.C.1hvs0h" ~ "1h", 
+    Var2 == "cDC1.C.3hvs0h" ~ "3h", 
+    Var2 == "cDC1.C.6hvs0h" ~ "6h", 
+    Var2 == "cDC1.C.16hvs0h" ~ "16h",
+    
+    Var2 == "cDC2.C.0hvs0h" ~ "0h", 
+    Var2 == "cDC2.C.1hvs0h" ~ "1h", 
+    Var2 == "cDC2.C.3hvs0h" ~ "3h", 
+    Var2 == "cDC2.C.6hvs0h" ~ "6h", 
+    Var2 == "cDC2.C.16hvs0h" ~ "16h",
+    TRUE ~ Var2
+  )
+)
+```
+
+
+```{r, fig.height=12, fig.width=20, eval = FALSE}
+msigDB.Halmarks.GSVA.df %>% mutate(
+  Stimulation = factor(
+    Stimulation, levels = levels(samplesMetadata$Stimulation)
+  )
+) %>% 
+  ggplot(aes(x = Stimulation, y = Mean, color = Cell_type, group = Cell_type)) +
+  geom_point() + geom_line() + facet_wrap(~ Var1) + 
+  # geom_errorbar(
+  #   aes(ymin = Mean - SD, ymax = Mean + SD), width = .2, position=position_dodge(0.05)
+  # ) + 
+  geom_hline(yintercept = 0, linetype = "dashed") + 
+  scale_color_manual(values = colorsConditions$CellType) + 
+  theme_classic()
+```
+
+#### BIOCARTA
+
+```{r}
+total.mm.NES <- total.mm.NES.all[grep("BIOCARTA_", rownames(total.mm.NES.all)), ]
+total.mm.padj <- total.mm.padj.all[grep("BIOCARTA_", rownames(total.mm.padj.all)), ]
+```
+
+```{r}
+samplesMetadata.heatmap <- data.frame(
+  Sample = colnames(total.mm.NES),
+  Cell_type = sapply(
+    strsplit(x = colnames(total.mm.NES), split = "\\."), \(x) x[[1]]
+  ),
+  Cond = sapply(
+    strsplit(x = colnames(total.mm.NES), split = "\\."), \(x) x[[3]]
+  )
+)
+
+ha <- HeatmapAnnotation(
+  df = samplesMetadata.heatmap,
+  col = list(
+    Cond = color.list()[1:length(unique(samplesMetadata.heatmap$Cond))] %>% 
+      setNames(unique(samplesMetadata.heatmap$Cond)),
+    Cell_type = colorsConditions$CellType
+  ),
+  annotation_name_gp = gpar(fontsize = 10)
+)
+```
+
+
+
+```{r, fig.height=8, fig.width=14}
+Heatmap(
+  total.mm.NES,
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE, 
+  column_split = samplesMetadata.heatmap$Cell_type,
+  top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(200, "mm"),
+  heatmap_height = unit(80, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          total.mm.padj[i, j] > 0.05 ~ "",
+          total.mm.padj[i, j] <= 0.001 ~ "****",
+          total.mm.padj[i, j] <= 0.005 ~ "***",
+          total.mm.padj[i, j] <= 0.01 ~ "**",
+          total.mm.padj[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+
+
+
+```{r, fig.height=8, fig.width=14, eval = FALSE}
+sel.samples <-  c(
+  "cDC1.C.1hvs0h", "cDC1.C.3hvs0h", "cDC1.C.6hvs0h", "cDC1.C.16hvs0h",
+  "cDC2.C.1hvs0h", "cDC2.C.3hvs0h", "cDC2.C.6hvs0h", "cDC2.C.16hvs0h"
+)
+total.mm.padj.mod <- total.mm.padj[, sel.samples]
+
+samplesMetadata.heatmap <- data.frame(
+  Sample = colnames(total.mm.NES),
+  Cell_type = sapply(
+    strsplit(x = colnames(total.mm.NES), split = "\\."), \(x) x[[1]]
+  ),
+  Cond = sapply(
+    strsplit(x = colnames(total.mm.NES), split = "\\."), \(x) x[[3]]
+  )
+) %>% filter(Sample %in% sel.samples)
+
+ha <- HeatmapAnnotation(
+  df = samplesMetadata.heatmap,
+  col = list(
+    Cond = color.list()[1:length(unique(samplesMetadata.heatmap$Cond))] %>% 
+      setNames(unique(samplesMetadata.heatmap$Cond)),
+    Cell_type = colorsConditions$CellType
+  ),
+  annotation_name_gp = gpar(fontsize = 10)
+)
+
+Heatmap(
+  total.mm.NES[, sel.samples],
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE, 
+  column_split = samplesMetadata.heatmap %>% 
+    filter(Sample %in% sel.samples) %>% pull(Cell_type),
+  top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(200, "mm"),
+  heatmap_height = unit(80, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          total.mm.padj.mod[i, j] > 0.05 ~ "",
+          total.mm.padj.mod[i, j] <= 0.001 ~ "****",
+          total.mm.padj.mod[i, j] <= 0.005 ~ "***",
+          total.mm.padj.mod[i, j] <= 0.01 ~ "**",
+          total.mm.padj.mod[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+
+```{r, fig.height=8, fig.width=14, eval = FALSE}
+sel.samples <-  c(
+  "cDC1.C.1hvs0h", "cDC1.C.3hvs0h", "cDC1.C.6hvs0h", "cDC1.C.16hvs0h",
+  "cDC2.C.1hvs0h", "cDC2.C.3hvs0h", "cDC2.C.6hvs0h", "cDC2.C.16hvs0h"
+)
+total.mm.padj.mod <- total.mm.padj[, sel.samples]
+
+samplesMetadata.heatmap <- data.frame(
+  Sample = colnames(total.mm.NES),
+  Cell_type = sapply(
+    strsplit(x = colnames(total.mm.NES), split = "\\."), \(x) x[[1]]
+  ),
+  Cond = sapply(
+    strsplit(x = colnames(total.mm.NES), split = "\\."), \(x) x[[3]]
+  )
+) %>% filter(Sample %in% sel.samples)
+
+ha <- HeatmapAnnotation(
+  df = samplesMetadata.heatmap,
+  col = list(
+    Cond = color.list()[1:length(unique(samplesMetadata.heatmap$Cond))] %>% 
+      setNames(unique(samplesMetadata.heatmap$Cond)),
+    Cell_type = colorsConditions$CellType
+  ),
+  annotation_name_gp = gpar(fontsize = 10)
+)
+
+Heatmap(
+  total.mm.NES[, sel.samples],
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE, 
+  column_split = samplesMetadata.heatmap %>% 
+    filter(Sample %in% sel.samples) %>% pull(Cell_type),
+  top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(200, "mm"),
+  heatmap_height = unit(80, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          total.mm.padj.mod[i, j] > 0.05 ~ "",
+          total.mm.padj.mod[i, j] <= 0.001 ~ "****",
+          total.mm.padj.mod[i, j] <= 0.005 ~ "***",
+          total.mm.padj.mod[i, j] <= 0.01 ~ "**",
+          total.mm.padj.mod[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+
+```{r, fig.height=8, fig.width=14, eval = FALSE}
+sel.samples <-  c(
+  "cDC1.C.1hvs0h", "cDC1.C.3hvs1h", "cDC1.C.6hvs3h", "cDC1.C.16hvs6h",
+  "cDC2.C.1hvs0h", "cDC2.C.3hvs1h", "cDC2.C.6hvs3h", "cDC2.C.16hvs6h"
+)
+total.mm.padj.mod <- total.mm.padj[, sel.samples]
+
+samplesMetadata.heatmap <- data.frame(
+  Sample = colnames(total.mm.NES),
+  Cell_type = sapply(
+    strsplit(x = colnames(total.mm.NES), split = "\\."), \(x) x[[1]]
+  ),
+  Cond = sapply(
+    strsplit(x = colnames(total.mm.NES), split = "\\."), \(x) x[[3]]
+  )
+) %>% filter(Sample %in% sel.samples)
+
+ha <- HeatmapAnnotation(
+  df = samplesMetadata.heatmap,
+  col = list(
+    Cond = color.list()[1:length(unique(samplesMetadata.heatmap$Cond))] %>% 
+      setNames(unique(samplesMetadata.heatmap$Cond)),
+    Cell_type = colorsConditions$CellType
+  ),
+  annotation_name_gp = gpar(fontsize = 10)
+)
+
+Heatmap(
+  total.mm.NES[, sel.samples],
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE, 
+  column_split = samplesMetadata.heatmap %>% 
+    filter(Sample %in% sel.samples) %>% pull(Cell_type),
+  top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(200, "mm"),
+  heatmap_height = unit(80, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          total.mm.padj.mod[i, j] > 0.05 ~ "",
+          total.mm.padj.mod[i, j] <= 0.001 ~ "****",
+          total.mm.padj.mod[i, j] <= 0.005 ~ "***",
+          total.mm.padj.mod[i, j] <= 0.01 ~ "**",
+          total.mm.padj.mod[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+
+
+
+```{r, eval = FALSE}
+sel.samples <-  c(
+  "cDC1.C.1hvs0h", "cDC1.C.3hvs0h", "cDC1.C.6hvs0h", "cDC1.C.16hvs0h",
+  "cDC2.C.1hvs0h", "cDC2.C.3hvs0h", "cDC2.C.6hvs0h", "cDC2.C.16hvs0h"
+)
+
+total.mm.NES.int <- cbind(
+  total.mm.NES[, sel.samples], cDC1.C.0hvs0h = 0, cDC2.C.0hvs0h = 0
+)
+msigDB.Halmarks.GSVA.df <- total.mm.NES.int %>% 
+  reshape2::melt() %>% group_by(Var1, Var2) %>% 
+  summarise(Mean = mean(value), SD = sd(value)) %>% mutate(
+    Cell_type = sapply(strsplit(x = as.vector(Var2), split = "\\."), \(x) x[[1]]),
+    Stimulation = case_when(
+    Var2 == "cDC1.C.0hvs0h" ~ "0h", 
+    Var2 == "cDC1.C.1hvs0h" ~ "1h", 
+    Var2 == "cDC1.C.3hvs0h" ~ "3h", 
+    Var2 == "cDC1.C.6hvs0h" ~ "6h", 
+    Var2 == "cDC1.C.16hvs0h" ~ "16h",
+    
+    Var2 == "cDC2.C.0hvs0h" ~ "0h", 
+    Var2 == "cDC2.C.1hvs0h" ~ "1h", 
+    Var2 == "cDC2.C.3hvs0h" ~ "3h", 
+    Var2 == "cDC2.C.6hvs0h" ~ "6h", 
+    Var2 == "cDC2.C.16hvs0h" ~ "16h",
+    TRUE ~ Var2
+  )
+)
+```
+
+
+```{r, fig.height=6, fig.width=7, eval = FALSE}
+msigDB.Halmarks.GSVA.df %>% mutate(
+  Stimulation = factor(
+    Stimulation, levels = levels(samplesMetadata$Stimulation)
+  )
+) %>% 
+  ggplot(aes(x = Stimulation, y = Mean, color = Cell_type, group = Cell_type)) +
+  geom_point() + geom_line() + facet_wrap(~ Var1) + 
+  # geom_errorbar(
+  #   aes(ymin = Mean - SD, ymax = Mean + SD), width = .2, position=position_dodge(0.05)
+  # ) + 
+  geom_hline(yintercept = 0, linetype = "dashed") + 
+  scale_color_manual(values = colorsConditions$CellType) + 
+  theme_classic()
+```
+
+#### WP
+
+```{r}
+total.mm.NES <- total.mm.NES.all[grep("WP_", rownames(total.mm.NES.all)), ]
+total.mm.padj <- total.mm.padj.all[grep("WP_", rownames(total.mm.padj.all)), ]
+```
+
+```{r}
+samplesMetadata.heatmap <- data.frame(
+  Sample = colnames(total.mm.NES),
+  Cell_type = sapply(
+    strsplit(x = colnames(total.mm.NES), split = "\\."), \(x) x[[1]]
+  ),
+  Cond = sapply(
+    strsplit(x = colnames(total.mm.NES), split = "\\."), \(x) x[[3]]
+  )
+)
+
+ha <- HeatmapAnnotation(
+  df = samplesMetadata.heatmap,
+  col = list(
+    Cond = color.list()[1:length(unique(samplesMetadata.heatmap$Cond))] %>% 
+      setNames(unique(samplesMetadata.heatmap$Cond)),
+    Cell_type = colorsConditions$CellType
+  ),
+  annotation_name_gp = gpar(fontsize = 10)
+)
+```
+
+
+
+```{r, fig.height=15, fig.width=14}
+Heatmap(
+  total.mm.NES,
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE, 
+  column_split = samplesMetadata.heatmap$Cell_type,
+  top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(200, "mm"),
+  heatmap_height = unit(380, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          total.mm.padj[i, j] > 0.05 ~ "",
+          total.mm.padj[i, j] <= 0.001 ~ "****",
+          total.mm.padj[i, j] <= 0.005 ~ "***",
+          total.mm.padj[i, j] <= 0.01 ~ "**",
+          total.mm.padj[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+
+
+
+```{r, fig.height=15, fig.width=14, eval = FALSE}
+sel.samples <-  c(
+  "cDC1.C.1hvs0h", "cDC1.C.3hvs0h", "cDC1.C.6hvs0h", "cDC1.C.16hvs0h",
+  "cDC2.C.1hvs0h", "cDC2.C.3hvs0h", "cDC2.C.6hvs0h", "cDC2.C.16hvs0h"
+)
+total.mm.padj.mod <- total.mm.padj[, sel.samples]
+
+samplesMetadata.heatmap <- data.frame(
+  Sample = colnames(total.mm.NES),
+  Cell_type = sapply(
+    strsplit(x = colnames(total.mm.NES), split = "\\."), \(x) x[[1]]
+  ),
+  Cond = sapply(
+    strsplit(x = colnames(total.mm.NES), split = "\\."), \(x) x[[3]]
+  )
+) %>% filter(Sample %in% sel.samples)
+
+ha <- HeatmapAnnotation(
+  df = samplesMetadata.heatmap,
+  col = list(
+    Cond = color.list()[1:length(unique(samplesMetadata.heatmap$Cond))] %>% 
+      setNames(unique(samplesMetadata.heatmap$Cond)),
+    Cell_type = colorsConditions$CellType
+  ),
+  annotation_name_gp = gpar(fontsize = 10)
+)
+
+Heatmap(
+  total.mm.NES[, sel.samples],
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE, 
+  column_split = samplesMetadata.heatmap %>% 
+    filter(Sample %in% sel.samples) %>% pull(Cell_type),
+  top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(200, "mm"),
+  heatmap_height = unit(380, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          total.mm.padj.mod[i, j] > 0.05 ~ "",
+          total.mm.padj.mod[i, j] <= 0.001 ~ "****",
+          total.mm.padj.mod[i, j] <= 0.005 ~ "***",
+          total.mm.padj.mod[i, j] <= 0.01 ~ "**",
+          total.mm.padj.mod[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+
+```{r, fig.height=15, fig.width=14, eval = FALSE}
+sel.samples <-  c(
+  "cDC1.C.1hvs0h", "cDC1.C.3hvs0h", "cDC1.C.6hvs0h", "cDC1.C.16hvs0h",
+  "cDC2.C.1hvs0h", "cDC2.C.3hvs0h", "cDC2.C.6hvs0h", "cDC2.C.16hvs0h"
+)
+total.mm.padj.mod <- total.mm.padj[, sel.samples]
+
+samplesMetadata.heatmap <- data.frame(
+  Sample = colnames(total.mm.NES),
+  Cell_type = sapply(
+    strsplit(x = colnames(total.mm.NES), split = "\\."), \(x) x[[1]]
+  ),
+  Cond = sapply(
+    strsplit(x = colnames(total.mm.NES), split = "\\."), \(x) x[[3]]
+  )
+) %>% filter(Sample %in% sel.samples)
+
+ha <- HeatmapAnnotation(
+  df = samplesMetadata.heatmap,
+  col = list(
+    Cond = color.list()[1:length(unique(samplesMetadata.heatmap$Cond))] %>% 
+      setNames(unique(samplesMetadata.heatmap$Cond)),
+    Cell_type = colorsConditions$CellType
+  ),
+  annotation_name_gp = gpar(fontsize = 10)
+)
+
+Heatmap(
+  total.mm.NES[, sel.samples],
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE, 
+  column_split = samplesMetadata.heatmap %>% 
+    filter(Sample %in% sel.samples) %>% pull(Cell_type),
+  top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(200, "mm"),
+  heatmap_height = unit(380, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          total.mm.padj.mod[i, j] > 0.05 ~ "",
+          total.mm.padj.mod[i, j] <= 0.001 ~ "****",
+          total.mm.padj.mod[i, j] <= 0.005 ~ "***",
+          total.mm.padj.mod[i, j] <= 0.01 ~ "**",
+          total.mm.padj.mod[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+
+```{r, fig.height=15, fig.width=14, eval = FALSE}
+sel.samples <-  c(
+  "cDC1.C.1hvs0h", "cDC1.C.3hvs1h", "cDC1.C.6hvs3h", "cDC1.C.16hvs6h",
+  "cDC2.C.1hvs0h", "cDC2.C.3hvs1h", "cDC2.C.6hvs3h", "cDC2.C.16hvs6h"
+)
+total.mm.padj.mod <- total.mm.padj[, sel.samples]
+
+samplesMetadata.heatmap <- data.frame(
+  Sample = colnames(total.mm.NES),
+  Cell_type = sapply(
+    strsplit(x = colnames(total.mm.NES), split = "\\."), \(x) x[[1]]
+  ),
+  Cond = sapply(
+    strsplit(x = colnames(total.mm.NES), split = "\\."), \(x) x[[3]]
+  )
+) %>% filter(Sample %in% sel.samples)
+
+ha <- HeatmapAnnotation(
+  df = samplesMetadata.heatmap,
+  col = list(
+    Cond = color.list()[1:length(unique(samplesMetadata.heatmap$Cond))] %>% 
+      setNames(unique(samplesMetadata.heatmap$Cond)),
+    Cell_type = colorsConditions$CellType
+  ),
+  annotation_name_gp = gpar(fontsize = 10)
+)
+
+Heatmap(
+  total.mm.NES[, sel.samples],
+  column_title = "GSEA",
+  row_names_gp = gpar(fontsize = 8),
+  column_dend_reorder = FALSE,
+  column_names_gp = gpar(fontsize = 8), 
+  name = "NES",
+  column_title_gp = gpar(fontface = "bold"), 
+  cluster_columns = FALSE, 
+  cluster_rows = TRUE,
+  show_row_dend = TRUE, 
+  show_column_dend = FALSE, 
+  column_split = samplesMetadata.heatmap %>% 
+    filter(Sample %in% sel.samples) %>% pull(Cell_type),
+  top_annotation = ha,
+  # column_title = paste0("cDC1s: all significant genes between any time (", length(diff.expr.genes.cDC1), " genes)"),
+  heatmap_legend_param = list(
+    legend_height = unit(2, "cm"),
+    legend_width = unit(1, "mm"), border = "black"
+  ),
+  border_gp = gpar(col = "black"),
+  row_title = NULL,
+  heatmap_width = unit(200, "mm"),
+  heatmap_height = unit(380, "mm"),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(
+      sprintf(
+        "%s", case_when(
+          total.mm.padj.mod[i, j] > 0.05 ~ "",
+          total.mm.padj.mod[i, j] <= 0.001 ~ "****",
+          total.mm.padj.mod[i, j] <= 0.005 ~ "***",
+          total.mm.padj.mod[i, j] <= 0.01 ~ "**",
+          total.mm.padj.mod[i, j] <= 0.05 ~ "*"
+        )
+      ), 
+      x, y, gp = gpar(fontsize = 8)
+    )
+  }
+)
+```
+
+
+
+
+```{r, eval = FALSE}
+sel.samples <-  c(
+  "cDC1.C.1hvs0h", "cDC1.C.3hvs0h", "cDC1.C.6hvs0h", "cDC1.C.16hvs0h",
+  "cDC2.C.1hvs0h", "cDC2.C.3hvs0h", "cDC2.C.6hvs0h", "cDC2.C.16hvs0h"
+)
+
+total.mm.NES.int <- cbind(
+  total.mm.NES[, sel.samples], cDC1.C.0hvs0h = 0, cDC2.C.0hvs0h = 0
+)
+msigDB.Halmarks.GSVA.df <- total.mm.NES.int %>% 
+  reshape2::melt() %>% group_by(Var1, Var2) %>% 
+  summarise(Mean = mean(value), SD = sd(value)) %>% mutate(
+    Cell_type = sapply(strsplit(x = as.vector(Var2), split = "\\."), \(x) x[[1]]),
+    Stimulation = case_when(
+    Var2 == "cDC1.C.0hvs0h" ~ "0h", 
+    Var2 == "cDC1.C.1hvs0h" ~ "1h", 
+    Var2 == "cDC1.C.3hvs0h" ~ "3h", 
+    Var2 == "cDC1.C.6hvs0h" ~ "6h", 
+    Var2 == "cDC1.C.16hvs0h" ~ "16h",
+    
+    Var2 == "cDC2.C.0hvs0h" ~ "0h", 
+    Var2 == "cDC2.C.1hvs0h" ~ "1h", 
+    Var2 == "cDC2.C.3hvs0h" ~ "3h", 
+    Var2 == "cDC2.C.6hvs0h" ~ "6h", 
+    Var2 == "cDC2.C.16hvs0h" ~ "16h",
+    TRUE ~ Var2
+  )
+)
+```
+
+
+```{r, fig.height=12, fig.width=20, eval = FALSE}
+msigDB.Halmarks.GSVA.df %>% mutate(
+  Stimulation = factor(
+    Stimulation, levels = levels(samplesMetadata$Stimulation)
+  )
+) %>% 
+  ggplot(aes(x = Stimulation, y = Mean, color = Cell_type, group = Cell_type)) +
+  geom_point() + geom_line() + facet_wrap(~ Var1) + 
+  # geom_errorbar(
+  #   aes(ymin = Mean - SD, ymax = Mean + SD), width = .2, position=position_dodge(0.05)
+  # ) + 
+  geom_hline(yintercept = 0, linetype = "dashed") + 
+  scale_color_manual(values = colorsConditions$CellType) + 
+  theme_classic()
+```
+
+
+

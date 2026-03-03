@@ -1,0 +1,1169 @@
+---
+title: "01_create_seurat_GSE253586.Rmd"
+author: "Tania Gonzalo Santana"
+date: "2025-10-29"
+output: html_document
+---
+
+# Proceaso de GSE253586: Melanoma mregDC CITE-seq Data
+
+## Introducción
+
+Este conjunto de datos proviene de **Plebanek et al. (2024)**, publicado en *Science Immunology*:  
+**"Un eje de señalización lactato-SREBP2 impulsa la maduración de células dendríticas tolerogénicas y promueve la progresión del cáncer"**
+
+
+## Contexto del estudio
+
+En este articulo se investigan las células dendríticas reguladoras maduras (mregDCs) en melanoma. El estudio utiliza **CITE-seq** para medir simultáneamente:
+
+- **Transcriptoma**: Perfiles de expresión génica  
+- **Proteínas de superficie**: Marcadores de DC (CD63, CD11c, MHC-II, etc.)
+
+
+**Principales descubrimientos científicos:**
+
+1. **Nueva población de DCs**: Se identificó un nuevo subconjunto de DCs inmunosupresoras llamado **células dendríticas reguladoras maduras (mregDCs)**, marcadas por una alta expresión de **CD63** en la superficie.
+
+2. **Reprogramación metabólica inducida por el tumor**:  
+   - Los tumores de melanoma producen altos niveles de **lactato** (producto de desecho metabólico).  
+   - Este lactato activa **SREBP2** (Proteína de Unión al Elemento Regulador de Esteroles 2) en las DCs.  
+   - SREBP2 impulsa la vía de **biosíntesis de mevalonato/colesterol**.  
+   - Este programa metabólico convierte DCs sanas en mregDCs inmunosupresoras.
+
+3. **Mecanismo inmunosupresor**:  
+   - Las mregDCs **migran del tumor a los ganglios linfáticos drenantes**.  
+   - **Suprimen la activación de células T CD8+** (inmunidad antitumoral).  
+   - **Promueven células T reguladoras (Tregs)** y respuestas TH2 (inmunosupresión).  
+   - Inhiben la **presentación cruzada de antígenos** (bloqueando el reconocimiento de antígenos tumorales).
+
+4. **Implicaciones terapéuticas**:  
+   - Bloquear SREBP2 o la producción de lactato tumoral restaura la inmunidad antitumoral.  
+   - Se encontraron mregDCs CD63+ en **ganglios linfáticos de pacientes con melanoma humano**.
+   - Posible diana terapéutica para superar la evasión inmunitaria.
+
+
+¿Por qué este artículo?
+Podemos identificar programas de expresión génica (GEPs) asociados al tumor en DCs. Estos GEPs podrían solaparse con los inducidos por tus miRNAs.  
+
+**Hipótesis**: Algunos miRNAs podrían imitar o contrarrestar la reprogramación tumoral de las DCs.
+
+## Diseño experimental
+
+### Modelo de ratón
+- **Cepa**: Fondo genético C57BL/6  
+- **Modelo tumoral**: BRAF^V600E^, PTEN^-/-^ (modelo agresivo de melanoma)  
+- **Inducción**: Recombinasa Cre dirigida por tirosinasa  
+- **Localización**: Inyección subcutánea en el flanco
+
+### Grupos de muestras
+
+El conjunto de datos contiene **6 muestras** distribuidas en **3 condiciones**:
+
+| ID de muestra | Condición | Nombre completo | Significado biológico | N |
+|---------------|-----------|------------------|------------------------|---|
+| **ctrl1, ctrl2** | Control | Ganglio linfático inguinal de ratones sanos | Estado basal de DCs sanas | 2 |
+| **tdln1, tdln2** | Ganglio drenante del tumor | Ganglio linfático que drena el tumor de melanoma | DCs expuestas a señales tumorales (incluye mregDCs) | 2 |
+| **tumor1, tumor2** | Tumor | DCs infiltradas en el tumor | DCs en microambiente tumoral (rico en lactato, hipóxico) | 2 |
+
+## Objetivo
+Identificar y caracterizar las mregDCs CD63+
+
+
+## Tecnología: CITE-seq
+
+**CITE-seq = Indexación Celular de Transcriptomas y Epítopos mediante Secuenciación**
+
+Esta técnica revolucionaria mide simultáneamente:
+
+1. **ARN (Transcriptoma)**  
+   - Expresión génica mediante scRNA-seq estándar  
+   - Captura ~20.000 genes de ratón  
+   - Identifica estados celulares a través de programas transcripcionales
+
+2. **ADT (Etiquetas derivadas de anticuerpos)**  
+   - Proteínas de superficie mediante conjugados anticuerpo-oligonucleótido  
+   - ~30-50 anticuerpos dirigidos a marcadores inmunitarios clave  
+   - Cuantificación directa de proteínas (no inferida desde el ARN)
+
+**¿Por qué CITE-seq para este estudio?**
+
+- Los subtipos de DCs se definen tradicionalmente por **proteínas de superficie** (CD11c, MHC-II, CD8α, CD103, etc.)  
+- **CD63** es el marcador novedoso que identifica las mregDCs  
+- Es necesario correlacionar la expresión proteica con el estado transcripcional  
+- Permite validar: ¿La proteína CD63^alta^ se correlaciona con la firma transcripcional de mregDCs?
+
+## Estructura de archivos de datos descargados
+
+Los datos descargados están en formato **Matrix Market** (salida estándar de 10X Genomics):
+
+### Ej para cada muestra (ej. ctrl1):
+
+| Nombre de archivo                             | Descripción                                 |
+|-----------------------------------------------|---------------------------------------------|
+| GSM8023905_cite_ctrl1.barcodes.tsv.gz         | Códigos de barras celulares (filas)         |
+| GSM8023905_cite_ctrl1.features.tsv.gz         | Nombres de genes/anticuerpos (columnas)     |
+| GSM8023905_cite_ctrl1.matrix.mtx.gz           | Matriz de conteo dispersa                   |
+
+#### Estructura del archivo `features.tsv`
+
+El archivo contiene **dos tipos de características**:
+
+| ID                      | Nombre             | Tipo de dato             |
+|-------------------------|--------------------|---------------------------|
+| ENSMUSG00000000001      | Gnai3              | Expresión génica          |
+| ENSMUSG00000000003      | Pbsn               | Expresión génica          |
+| CD11c-TotalSeqC         | CD11c-TotalSeqC    | Captura de anticuerpos    |
+| CD63-TotalSeqC          | CD63-TotalSeqC     | Captura de anticuerpos    |
+| MHC-II-TotalSeqC        | MHC-II-TotalSeqC   | Captura de anticuerpos    |
+
+La **columna 3** indica la modalidad:
+- `"Expresión génica"` → Datos de ARN
+- `"Captura de anticuerpos"` → Datos de proteínas / ADT
+
+## Objetivos del análisis
+1. Cargar los datos CITE-seq desde el formato Matrix Market  
+2. Separar en dos matrices:
+   - Matriz de ARN (genes × células)
+   - Matriz ADT (anticuerpos × células)  
+3. Crear un objeto Seurat con ambos ensayos  
+4. Realizar control de calidad básico para entender los datos  
+5. Guardar el objeto para análisis posteriores  
+
+(más adelante)
+- Normalización e integración  
+- Clustering y anotación de tipos celulares  
+- Identificar la población mregDC (células CD63^altas^)  
+- Aplicar NMF para extraer programas de expresión génica  
+- Comparar con tus programas inducidos por miRNA  
+
+## Setup
+```{r setup, include=FALSE}
+# Core single-cell analysis
+library(Seurat)           # Single-cell RNA-seq analysis framework
+library(SeuratObject)     # Seurat object structure
+
+# Data manipulation
+library(dplyr)            # Data wrangling
+library(tidyr)            # Data tidying
+library(tibble)           # Modern data frames
+
+# Visualization
+library(ggplot2)          # Plotting
+library(patchwork)        # Combine plots
+library(RColorBrewer)     # Color palettes
+library(viridis)          # Colorblind-friendly palettes
+
+# File paths
+library(here)             # Reproducible file paths
+
+# Utilities
+library(Matrix)           # Sparse matrices
+library(data.table)       # Fast data reading
+```
+
+#### Definir paths
+```{r}
+## paths
+projectPath <- here::here()
+dataPath <- here::here("data")
+# metadataPath <- here::here("metadata")
+# sourceCode <- here::here("src")
+objectsPath <- here::here("objects", "01_create_seurat_GSE253586")
+reportsPath <- here::here("reports/01_create_seurat_GSE253586")
+prefix <- "01_create_seurat_GSE253586"
+
+# # Create output directories if they don't exist
+# dir.create(objectsPath, showWarnings = FALSE, recursive = TRUE)
+# dir.create(reportsPath, showWarnings = FALSE, recursive = TRUE)
+# dir.create(file.path(reportsPath, "figures"), showWarnings = FALSE, recursive = TRUE)
+```
+
+#### rmarkdown settings
+```{r}
+# ## rmarkdown settings
+# knitr::opts_chunk$set(
+#   echo = FALSE,
+#   fig.align = "center",
+#   fig.path = file.path(reportsPath, "plots/"),
+#   fig.pos = "H",
+#   message = FALSE,
+#   warning = FALSE,
+#   comment = NA,
+#   dev = c("png"),
+#   dpi = 300
+# )
+# 
+# ## global options
+# options(encoding = 'UTF-8')
+```
+
+
+### Set analysis parameters
+
+```{r parameters}
+# # Random seed for reproducibility
+# set.seed(12345)
+# 
+# # QC thresholds (will be refined after inspection)
+# min.features <- 200      # Minimum genes per cell
+# min.cells <- 3           # Minimum cells per gene
+# max.mt.percent <- 20     # Maximum mitochondrial percentage
+
+# Sample metadata
+sample_info <- data.frame(
+  sample_id = c("ctrl1", "ctrl2", "tdln1", "tdln2", "tumor1", "tumor2"),
+  gsm_id = c("GSM8023905", "GSM8023905", "GSM8023906", "GSM8023906", 
+             "GSM8023907", "GSM8023907"),
+  condition = c("Control", "Control", "TDLN", "TDLN", "Tumor", "Tumor"),
+  tissue = c("Inguinal_LN", "Inguinal_LN", "TDLN", "TDLN", "Tumor", "Tumor"),
+  mouse_status = c("Healthy", "Healthy", "Tumor_bearing", "Tumor_bearing", 
+                   "Tumor_bearing", "Tumor_bearing"),
+  replicate = c(1, 2, 1, 2, 1, 2),
+  stringsAsFactors = FALSE
+)
+
+sample_info
+
+# saveRDS(sample_info, file.path(objectsPath, paste0(prefix, "sample_info.rds")))
+```
+## Load seurat objetct already generated
+
+```{r}
+seurat_obj <- readRDS("objects/01_create_seurat_GSE253586/01_create_seurat_GSE253586_seurat_raw.rds")
+
+```
+
+
+## Carga de datos
+
+Estructura de datos de CITE-seq
+
+CITE-seq combina:
+1. **Expresión génica**: Medición estándar de scRNA-seq del ARNm  
+2. **Etiquetas derivadas de anticuerpos (ADT)**: Cuantificación de proteínas de superficie
+
+Ambos tipos de datos se almacenan en el mismo archivo de salida de 10X, pero deben separarse para su análisis.
+
+El formato de los datos está en Matrix Market
+
+Matrix Market (`.mtx`) es un **formato de matriz dispersa** utilizado en scRNA-seq:
+- Solo almacena valores distintos de cero (la mayoría de los conteos de genes son 0)
+- Ahorra memoria: una matriz de 20,000 genes × 5,000 células tendría 100 millones de valores, pero solo ~5 millones son distintos de cero
+- Formato estándar de CellRanger (10X Genomics)
+
+**Estructura de Archivos:**
+```
+barcodes.tsv → IDs de células (uno por línea)
+features.tsv → Nombres de características (genes + anticuerpos)
+matrix.mtx   → Matriz dispersa (fila, columna, valor)
+```
+Function to load CITE-seq data
+
+```{r load-function}
+#' Load CITE-seq data from Matrix Market format
+#'
+#' @param sample_id Sample identifier (e.g., "ctrl1")
+#' @param gsm_id GEO sample ID (e.g., "GSM8023905")
+#' @param data_dir Directory containing the data files
+#' @return List with RNA and ADT count matrices
+
+load_citeseq_mtx <- function(sample_id, gsm_id, data_dir) {
+
+  cat("Loading sample:", sample_id, "(", gsm_id, ")\n")
+
+  # Construct file paths
+  prefix_pattern <- paste0(gsm_id, "_cite_", sample_id)
+  
+  barcode_file <- file.path(data_dir, paste0(prefix_pattern, ".barcodes.tsv.gz"))
+  features_file <- file.path(data_dir, paste0(prefix_pattern, ".features.tsv.gz"))
+  matrix_file <- file.path(data_dir, paste0(prefix_pattern, ".matrix.mtx.gz"))
+  
+  # Check files exist
+  if (!all(file.exists(c(barcode_file, features_file, matrix_file)))) {
+    stop("One or more files missing for sample: ", sample_id)
+  }
+  
+  # Read files
+  cat("Reading barcodes...\n")
+  barcodes <- read.table(barcode_file, header = FALSE, stringsAsFactors = FALSE)
+  barcodes <- barcodes$V1
+  
+  cat("Reading features...\n")
+  features <- read.table(features_file, header = FALSE, stringsAsFactors = FALSE, 
+                        sep = "\t", quote = "")
+  colnames(features) <- c("ensembl_id", "gene_name", "feature_type")
+  
+  cat("Reading count matrix...\n")
+  counts <- readMM(matrix_file)
+  
+  # Assign row and column names
+  rownames(counts) <- features$gene_name
+  colnames(counts) <- barcodes
+  
+  # Print dimensions
+  cat("\nTotal features:", nrow(counts), "\n")
+  cat("Total cells:", ncol(counts), "\n")
+  
+  # Separate into RNA and ADT based on feature_type
+  rna_idx <- features$feature_type == "Gene Expression"
+  adt_idx <- features$feature_type == "Antibody Capture"
+  
+  rna_counts <- counts[rna_idx, ]
+  adt_counts <- counts[adt_idx, ]
+  
+  cat("\nRNA features:", nrow(rna_counts), "\n")
+  cat("ADT features:", nrow(adt_counts), "\n")
+  
+  # Calculate sparsity
+  rna_sparsity <- 100 * (1 - Matrix::nnzero(rna_counts) / length(rna_counts))
+  adt_sparsity <- 100 * (1 - Matrix::nnzero(adt_counts) / length(adt_counts))
+  
+  cat("\nRNA matrix sparsity:", round(rna_sparsity, 2), "%\n")
+  cat("ADT matrix sparsity:", round(adt_sparsity, 2), "%\n")
+  
+  return(list(
+    RNA = rna_counts,
+    ADT = adt_counts,
+    features = features
+  ))
+}
+```
+
+```{r load-all-samples}
+# Initialize list to store data
+sample_data_list <- list()
+
+# Loop through each sample
+for (i in 1:nrow(sample_info)) {
+  sample_id <- sample_info$sample_id[i]
+  gsm_id <- sample_info$gsm_id[i]
+  
+  sample_data_list[[sample_id]] <- load_citeseq_mtx(
+    sample_id = sample_id,
+    gsm_id = gsm_id,
+    data_dir = dataPath
+  )
+}
+
+cat("All samples loaded successfully!\n")
+```
+## Inspeccionar caracteristicas
+Se extraen las features (características) del primer sample (ctrl1) para analizar su distribución y contenido. Estas características están clasificadas por tipo, lo cual es esencial para entender qué tipo de datos contiene cada matriz.
+
+
+```{r inspect-features}
+# Get features from first sample
+features_df <- sample_data_list[[1]]$features
+
+# Summary
+table(features_df$feature_type)
+
+# Show first 10 RNA genes
+head(features_df[features_df$feature_type == "Gene Expression", ], 10)
+
+# Show ALL antibodies -- ADT
+adt_features <- features_df[features_df$feature_type == "Antibody Capture", ]
+
+# # Save antibody list for reference
+# write.csv(adt_features,
+#           file.path(reportsPath, "antibody_panel.csv"),
+#           row.names = FALSE)
+
+```
+Resultado:
+
+- Gene Expression: 32,285 genes codificados como expresión génica (RNA).
+- Antibody Capture: 12 anticuerpos utilizados para medir proteínas en la superficie celular (ADT).
+- Multiplexing Capture: 2 características relacionadas con técnicas de multiplexado (probablemente etiquetas de hashing para distinguir muestras).
+
+* Ejemplo de genes RNA
+Se muestran los primeros 10 genes de tipo "Gene Expression", lo que permite verificar que los nombres están correctamente asignados y que la matriz RNA está bien estructurada.
+
+*Lista completa de anticuerpos (ADT)
+Se extraen los 12 anticuerpos utilizados en el experimento. Esta información es crítica para:
+- Interpretar los datos ADT.
+- Realizar análisis inmunofenotípicos.
+- Comparar perfiles proteicos entre condiciones.
+
+La lista se guarda como archivo CSV para referencia futura.
+
+## Crear objetos Seurat
+
+Function to Create Seurat Object
+
+```{r create-seurat-function}
+create_citeseq_seurat_raw <- function(rna_counts, adt_counts, sample_id, metadata) {
+  cat("\nCreating RAW Seurat object for:", sample_id, "\n")
+  
+  # Detectar duplicados y renombrar manteniendo info original
+  if (any(duplicated(rownames(rna_counts)))) {
+    old <- rownames(rna_counts)
+    rownames(rna_counts) <- make.unique(old)
+  }
+  
+  if (any(duplicated(rownames(adt_counts)))) {
+    old <- rownames(adt_counts)
+    rownames(adt_counts) <- make.unique(old)
+  }
+  
+  # Crear Seurat sin filtros
+  seurat_obj <- CreateSeuratObject(
+    counts = rna_counts,
+    project = "GSE253586",
+    assay = "RNA",
+    min.cells = 0,
+    min.features = 0
+  )
+  
+  # Metadata
+  for (col in colnames(metadata)) {
+    seurat_obj@meta.data[[col]] <- metadata[[col]]
+  }
+  
+  # Alinear celdas para ADT
+  common_cells <- intersect(colnames(seurat_obj), colnames(adt_counts))
+  adt_counts <- adt_counts[, common_cells, drop = FALSE]
+  
+  # Añadir ADT
+  seurat_obj[["ADT"]] <- CreateAssayObject(counts = adt_counts)
+  
+  return(seurat_obj)
+}
+
+```
+
+Creación de objetos Seurat para datos CITE-seq
+
+Se procesaron 6 muestras del estudio GSE253586.
+Para cada muestra se generó un objeto Seurat que incluye:
+
+Un assay RNA con los datos raw, sin filtrado de genes ni células.
+
+Un assay ADT con los 12 anticuerpos originales.
+
+Metadatos por célula (p. ej., ID de muestra, condición experimental).
+
+Los nombres de genes y anticuerpos fueron mantenidos sin eliminación; únicamente se asignaron nombres únicos en los casos de duplicados, sin modificar los valores de expresión.
+
+
+```{r}
+# #' Create Seurat object from CITE-seq data
+# #'
+# #' @param rna_counts RNA count matrix
+# #' @param adt_counts ADT count matrix
+# #' @param sample_id Sample identifier
+# #' @param metadata Additional metadata for cells
+# #' @param min.cells Minimum number of cells expressing a feature (default: 3)
+# #' @param min.features Minimum number of features per cell (default: 200)
+# #' @return Seurat object with RNA and ADT assays
+# create_citeseq_seurat <- function(rna_counts, adt_counts, sample_id, metadata,
+#                                   min.cells = 3, min.features = 200) {
+#   
+#   cat("\nCreating Seurat object for:", sample_id, "\n")
+#   
+#   # Asegurar nombres únicos
+#   if (any(duplicated(rownames(rna_counts)))) {
+#     cat("Duplicated RNA feature names found — renaming...\n")
+#     rownames(rna_counts) <- make.unique(rownames(rna_counts))
+#   }
+#   if (any(duplicated(rownames(adt_counts)))) {
+#     cat("Duplicated ADT feature names found — renaming...\n")
+#     rownames(adt_counts) <- make.unique(rownames(adt_counts))
+#   }
+#   
+#   # Crear objeto Seurat con RNA assay
+#   seurat_obj <- CreateSeuratObject(
+#     counts = rna_counts,
+#     project = "GSE253586",
+#     assay = "RNA",
+#     min.cells = min.cells,
+#     min.features = min.features
+#   )
+#   
+#   cat("RNA assay created:", ncol(seurat_obj), "cells passed filters\n")
+#   
+#   # Agregar metadata ---
+#   for (col in colnames(metadata)) {
+#     seurat_obj@meta.data[[col]] <- metadata[[col]]
+#   }
+#   
+#   # Agregar ADT assay ---
+#   adt_counts_filtered <- adt_counts[, colnames(seurat_obj), drop = FALSE]
+#   
+#   adt_assay <- CreateAssayObject(counts = adt_counts_filtered)
+#   seurat_obj[["ADT"]] <- adt_assay
+#   
+#   cat("ADT assay added:", nrow(adt_assay), "antibodies\n")
+#   
+#   #  Retornar objeto final
+#   return(seurat_obj)
+# }
+
+```
+
+
+Crear objetos Seurat individuales
+
+```{r create-individual-objects}
+# Initialize list
+seurat_list <- list()
+
+# Create Seurat object for each sample
+for (i in 1:nrow(sample_info)) {
+  sample_id <- sample_info$sample_id[i]
+  
+  # Get count matrices
+  rna_counts <- sample_data_list[[sample_id]]$RNA
+  adt_counts <- sample_data_list[[sample_id]]$ADT
+  
+  # Prepare metadata
+  meta <- sample_info[i, ]
+  
+  # Create RAW Seurat object
+  seurat_list[[sample_id]] <- create_citeseq_seurat_raw(
+    rna_counts = rna_counts,
+    adt_counts = adt_counts,
+    sample_id = sample_id,
+    metadata = meta
+  )
+}
+
+cat("Created", length(seurat_list), "RAW Seurat objects\n")
+
+```
+Con esto lo que he hecho es crear objetos Seurat a partir de datos CITE-seq para cada una de tus muestras, integrando tanto la matriz de expresión génica (RNA) como la de proteínas (ADT). 
+
+Concretamente
+1. Definí una función create_citeseq_seurat
+
+- Crea un objeto Seurat con los datos de RNA.
+- Añade metadatos por célula.
+- Añade la matriz ADT como un segundo assay (ensayo) en el objeto Seurat.
+- Renombra genes duplicados y reemplaza guiones bajos en nombres de features.
+
+2. Aplicaqué esta función a cada muestra
+Para cada muestra (ctrl1, ctrl2, tdln1, tdln2, tumor1, tumor2):
+
+- Extraje las matrices RNA y ADT.
+- Preparé los metadatos desde sample_info.
+- Creé un objeto Seurat y lo guardé en seurat_list.
+
+
+Merge All Samples:
+
+Aquí lo se hace es fusionar todos los objetos Seurat individuales (uno por muestra) en un único objeto combinado, lo cual es un paso clave para realizar análisis integrados de múltiples condiciones o muestras.
+
+Concretamente uso merge() para combinar los 6 objetos Seurat:
+
+- x = seurat_list[[1]]: primer objeto como base.
+- y = seurat_list[2:length(seurat_list)]: los demás objetos.
+- add.cell.ids = names(seurat_list): añade un prefijo a cada célula para identificar su muestra de origen.
+- merge.data = TRUE: conserva los datos originales sin normalizar.
+
+Guardo el resultado en seurat_merged, que ahora contiene todas las células de las 6 muestras y dos assays ("RNA" y "ADT").
+
+```{r merge-samples}
+# Merge all samples
+# add.cell.ids adds prefix to cell barcodes to make them unique across samples
+seurat_merged <- merge(
+  x = seurat_list[[1]],
+  y = seurat_list[2:length(seurat_list)],
+  add.cell.ids = names(seurat_list),
+  project = "GSE253586_mregDC",
+  merge.data = TRUE
+)
+```
+
+
+```{r}
+cat("MERGED SEURAT OBJECT SUMMARY\n")
+cat("Total cells:", ncol(seurat_merged), "\n")
+cat("RNA features:", nrow(seurat_merged[["RNA"]]), "\n")
+cat("ADT features:", nrow(seurat_merged[["ADT"]]), "\n")
+
+cat("\nAssays available:\n")
+Assays(seurat_merged)
+
+cat("\nSamples per condition:\n")
+table(seurat_merged$condition)
+```
+```{r}
+saveRDS(seurat_merged, file.path(objectsPath, paste0(prefix, "seurat_merged.rds")))
+```
+
+
+# Quality Control
+A continuación se calculan las siguiente métricas:
+
+| Acción                          | Propósito                          |
+| ------------------------------- | ---------------------------------- |
+| Calcular % mito                 | Detectar células muertas        |
+| Calcular % ribo                 | Evaluar actividad de traducción    |
+| Calcular % hemoglobina          | Detectar contaminación de sangre   |
+| Calcular métricas ADT           | Señal proteica por célula          |
+| Resumen estadístico por muestra | Evaluación QC previa a filtrado    |
+| Guardar resultados              | Para reportes y control de calidad |
+
+## QC Metrics
+
+```{r calculate-qc}
+# Mitochondrial genes (mouse: start with "mt-")
+seurat_merged[["percent.mt"]] <- PercentageFeatureSet(
+  seurat_merged, 
+  pattern = "^mt-",
+  assay = "RNA"
+)
+
+# Ribosomal genes (mouse: start with "Rps" or "Rpl")
+seurat_merged[["percent.ribo"]] <- PercentageFeatureSet(
+  seurat_merged, 
+  pattern = "^Rp[sl]",
+  assay = "RNA"
+)
+
+# Hemoglobin genes (potential contamination)
+seurat_merged[["percent.hb"]] <- PercentageFeatureSet(
+  seurat_merged, 
+  pattern = "^Hb[^(p)]",
+  assay = "RNA"
+)
+
+# ADT counts
+DefaultAssay(seurat_merged) <- "ADT"
+seurat_merged[["nCount_ADT"]] <- colSums(seurat_merged[["ADT"]]@counts)
+seurat_merged[["nFeature_ADT"]] <- colSums(seurat_merged[["ADT"]]@counts > 0)
+
+# Switch back to RNA
+DefaultAssay(seurat_merged) <- "RNA"
+```
+
+## QC Summary Statistics
+
+```{r qc-summary}
+# Calculate summary statistics per sample
+qc_stats <- seurat_merged@meta.data %>%
+  group_by(sample_id, condition) %>%
+  summarise(
+    n_cells = n(),
+    median_genes = median(nFeature_RNA),
+    mean_genes = round(mean(nFeature_RNA), 0),
+    median_UMIs = median(nCount_RNA),
+    mean_UMIs = round(mean(nCount_RNA), 0),
+    median_mt = round(median(percent.mt), 2),
+    mean_mt = round(mean(percent.mt), 2),
+    median_ADT_counts = median(nCount_ADT),
+    .groups = "drop"
+  )
+
+qc_stats
+
+# # Save summary
+# write.csv(qc_stats,
+#           file.path(reportsPath, "qc_summary_stats.csv"),
+#           row.names = FALSE)
+```
+
+## QC Visualizations
+
+### Violin Plots
+
+```{r qc-violin-plots, fig.width=14, fig.height=8}
+# RNA QC metrics
+# Threshold for mitochondrial percentage (adjust to your dataset)
+max.mt.percent <- 0  # SIN FILTRO
+
+# RNA QC metrics
+p1 <- VlnPlot(seurat_merged, features = "nFeature_RNA",
+              group.by = "sample_id", pt.size = 0.1) +
+  ggtitle("Genes Detected per Cell") +
+  theme(legend.position = "none")
+
+p2 <- VlnPlot(seurat_merged, features = "nCount_RNA",
+              group.by = "sample_id", pt.size = 0.1) +
+  ggtitle("UMI Counts per Cell") +
+  theme(legend.position = "none")
+
+p3 <- VlnPlot(seurat_merged, features = "percent.mt",
+              group.by = "sample_id", pt.size = 0.1) +
+  ggtitle("Mitochondrial %") +
+  geom_hline(yintercept = max.mt.percent, linetype = "dashed") +
+  theme(legend.position = "none")
+
+p4 <- VlnPlot(seurat_merged, features = "percent.ribo",
+              group.by = "sample_id", pt.size = 0.1) +
+  ggtitle("Ribosomal %") +
+  theme(legend.position = "none")
+
+# ADT QC metrics
+p5 <- VlnPlot(seurat_merged, features = "nCount_ADT",
+              group.by = "sample_id", pt.size = 0.1) +
+  ggtitle("ADT UMI Counts") +
+  theme(legend.position = "none")
+
+p6 <- VlnPlot(seurat_merged, features = "nFeature_ADT",
+              group.by = "sample_id", pt.size = 0.1) +
+  ggtitle("ADT Features Detected") +
+  theme(legend.position = "none")
+
+# Combine plots
+combined_qc <- (p1 | p2 | p3) / (p4 | p5 | p6)
+combined_qc
+
+ggsave(file.path(reportsPath, "figures", "qc_violin_plots.png"),
+       plot = combined_qc, width = 14, height = 10, dpi = 300)
+
+```
+
+1) nFeature_RNA — Genes detectados por célula
+Este mide cuántos genes están expresados en cada célula.
+
+- Muy bajo → células muertas, vacías o gotículas sin células (ambient RNA)
+- Muy alto → dobletes (dos células juntas) o problemas de multipletos
+
+Tipo	Valores típicos
+PBMC	200 – 2,500 genes
+Tejido	200 – 5,000 genes
+Doble potencial	>5,000
+
+2) nCount_RNA — UMIs por célula
+Mide la cantidad total de transcritos detectados por célula.
+
+- Bajo → célula pobre / ruido
+- Muy alto → dobletes o célula activada muy grande
+
+Tipo	Normal	Posible doblete
+PBMC	500 – 20,000	>40,000
+Tejido	1,000 – 50,000	>80,000
+
+3) percent.mt — % genes mitocondriales
+Mide la proporción de transcritos que vienen de mitocondria.
+
+- Alto → células estresadas / apoptóticas
+- Muy bajo → normal
+
+Umbrales típicos:
+PBMC sanos	5–10%
+Tejido inflamatorio / estrés	15–20%
+
+Si ves muestras con distribuciones mucho más altas que otras: mala calidad.
+
+4) percent.ribo — % genes ribosomales
+Mide la proporción de transcritos de ribosomas.
+
+Ribosomal moderado = normal
+
+Altísimo puede sugerir:
+- célula en división / activada (biológico)
+- ruido técnico si coincide con baja calidad arriba)
+- No es tan duro para filtrar — más un indicador contextual.
+
+5) nCount_ADT — Señal proteica (anticuerpos)
+Mide el total de lecturas ADT (proteínas) por célula.
+
+- Bajo → señal débil / problemas de marcado
+- Muy alto → doblete o gota con dos células
+
+Comparas entre muestras: deben verse distribuciones similares.
+
+6) nFeature_ADT — Número de anticuerpos detectados
+Mide cuántos marcadores de superficie tienen expresión detectada por célula.
+
+Valor	Significado
+0–2	célula muerta / ruido
+Moderado	normal
+Muy alto	doblete / 2 células
+
+
+### Feature-Feature Scatter Plots
+
+```{r qc-scatter, fig.width=12, fig.height=8}
+p1 <- FeatureScatter(seurat_merged, 
+                     feature1 = "nCount_RNA", 
+                     feature2 = "nFeature_RNA",
+                     group.by = "condition") +
+  ggtitle("RNA: UMIs vs Genes")
+
+p2 <- FeatureScatter(seurat_merged, 
+                     feature1 = "nCount_RNA", 
+                     feature2 = "percent.mt",
+                     group.by = "condition") +
+  ggtitle("RNA: UMIs vs Mitochondrial %")
+
+p3 <- FeatureScatter(seurat_merged, 
+                     feature1 = "nCount_RNA", 
+                     feature2 = "nCount_ADT",
+                     group.by = "condition") +
+  ggtitle("RNA vs ADT Counts")
+
+p4 <- FeatureScatter(seurat_merged, 
+                     feature1 = "nFeature_RNA", 
+                     feature2 = "nFeature_ADT",
+                     group.by = "condition") +
+  ggtitle("RNA vs ADT Features")
+
+combined_scatter <- (p1 | p2) / (p3 | p4)
+combined_scatter
+
+ggsave(file.path(reportsPath, "figures", "qc_scatter_plots.png"),
+       plot = combined_scatter, width = 12, height = 8, dpi = 300)
+```
+
+
+
+## Identify Outliers
+
+con raw data no tiene sentido
+```{r}
+## Calculos genes mitocondriales
+seurat_merged[["percent.mt"]] <- PercentageFeatureSet(
+  seurat_merged,
+  pattern = "(?i)^MT-"
+)
+
+```
+
+
+```{r identify-outliers}
+# # Define outlier thresholds using MAD (Median Absolute Deviation)
+# # This is more robust than mean ± SD for skewed distributions
+# 
+# calculate_outliers <- function(x, n_mad = 3) {
+#   med <- median(x)
+#   mad_val <- mad(x)
+#   lower <- med - n_mad * mad_val
+#   upper <- med + n_mad * mad_val
+#   return(list(lower = lower, upper = upper))
+# }
+# 
+# # RNA genes
+# genes_thresh <- calculate_outliers(seurat_merged$nFeature_RNA)
+# cat("\nGenes per cell:\n")
+# cat("  Lower threshold:", round(genes_thresh$lower, 0), "\n")
+# cat("  Upper threshold:", round(genes_thresh$upper, 0), "\n")
+# 
+# # UMI counts
+# umi_thresh <- calculate_outliers(seurat_merged$nCount_RNA)
+# cat("\nUMIs per cell:\n")
+# cat("  Lower threshold:", round(umi_thresh$lower, 0), "\n")
+# cat("  Upper threshold:", round(umi_thresh$upper, 0), "\n")
+# 
+# # Mitochondrial percentage (use fixed threshold)
+# cat("\nMitochondrial percentage:\n")
+# cat("  Maximum threshold:", max.mt.percent, "%\n")
+# 
+# # Identify cells to potentially remove
+# low_quality_cells <- sum(
+#   seurat_merged$nFeature_RNA < genes_thresh$lower |
+#   seurat_merged$nFeature_RNA > genes_thresh$upper |
+#   seurat_merged$nCount_RNA < umi_thresh$lower |
+#   seurat_merged$nCount_RNA > umi_thresh$upper |
+#   seurat_merged$percent.mt > max.mt.percent
+# )
+# 
+# cat("\nCells flagged as potential outliers:", low_quality_cells, 
+#     "(", round(100*low_quality_cells/ncol(seurat_merged), 2), "%)\n")
+```
+# ADT Expression analysis
+
+## ADT Expression Heatmap
+
+```{r adt-heatmap, fig.width=8, fig.height=8}
+# Get ADT counts
+DefaultAssay(seurat_merged) <- "ADT"
+
+# Normalize ADT data (CLR transformation is standard for CITE-seq)
+seurat_merged <- NormalizeData(
+  seurat_merged, 
+  assay = "ADT", 
+  normalization.method = "CLR",
+  margin = 2  # Normalize across cells
+)
+
+# Calculate average ADT expression per sample
+avg_adt <- AverageExpression(seurat_merged, 
+                             assays = "ADT", 
+                             group.by = "sample_id",
+                             slot = "data")
+
+
+# Convertir a matriz si es necesario
+adt_matrix <- as.matrix(avg_adt$ADT)
+
+# Eliminar filas con varianza cero (que causan NA al escalar)
+adt_matrix_filtered <- adt_matrix[apply(adt_matrix, 1, function(x) var(x, na.rm = TRUE) != 0), ]
+
+
+# Create heatmap
+library(pheatmap)
+
+pheatmap(adt_matrix_filtered,
+         scale = "row",
+         cluster_rows = TRUE,
+         cluster_cols = TRUE,
+         color = colorRampPalette(c("blue", "white", "red"))(50),
+         main = "Average ADT Expression per Sample",
+         fontsize = 10,
+         angle_col = 45,
+         filename = file.path(reportsPath, "figures", "adt_heatmap.png"),
+         width = 8,
+         height = 10)
+
+# Also display in notebook
+pheatmap(adt_matrix_filtered,
+         scale = "row",
+         cluster_rows = TRUE,
+         cluster_cols = TRUE,
+         color = colorRampPalette(c("blue", "white", "red"))(50),
+         main = "Average ADT Expression per Sample",
+         fontsize = 10,
+         angle_col = 45)
+```
+
+Se realizó un análisis preliminar de calidad y exploración de datos sobre el objeto Seurat integrado que contiene mediciones transcriptómicas (RNA) y proteicas (ADT) provenientes de un experimento CITE-seq.
+
+1. Cálculo de porcentaje de genes mitocondriales
+
+Se cuantificó el porcentaje de transcripciones mitocondriales por célula, identificando genes cuyo nombre comienza con MT-. Esta métrica se utiliza como indicador de estrés celular o daño, dado que células apoptóticas suelen presentar un aumento en la proporción de transcritos mitocondriales.
+
+2. Selección del assay proteico (ADT)
+
+Se estableció el assay ADT como activo para las siguientes operaciones, indicando que los análisis se realizan sobre datos derivados de anticuerpos conjugados a oligonucleótidos.
+
+3. Normalización CLR de los datos ADT
+
+Los datos proteicos fueron normalizados mediante el método CLR (Centered Log-Ratio), que es el procedimiento estándar para CITE-seq. Esta normalización se realizó a nivel de célula, permitiendo corregir diferencias en profundidad de secuenciación proteica y mejorar la comparabilidad entre células y anticuerpos.
+
+4. Expresión promedio de proteínas por muestra
+
+Se calculó la expresión proteica promedio por muestra (AverageExpression agrupando por sample_id), obteniendo un perfil proteómico resumido. Este análisis permite observar patrones globales de expresión y diferencias inmunológicas entre condiciones o donantes.
+
+5. Filtrado de anticuerpos sin variabilidad
+
+Se eliminaron anticuerpos con varianza cero tras el cálculo de medias, dado que estos no aportan información y generan valores no computables durante la normalización y visualización.
+
+6. Generación de un heatmap de señal ADT
+
+Se construyó un heatmap de la señal proteica promedio, con:
+
+Escalado por proteína (fila)
+
+Agrupamiento jerárquico
+
+Gradiente de color azul-blanco-rojo
+
+Este heatmap permite identificar:
+
+Marcadores diferenciales entre muestras
+
+Relaciones globales entre perfiles inmunológicos
+
+Potenciales efectos biológicos o técnicos entre condiciones
+
+## Key DC Marker Expression
+
+```{r dc-markers, fig.width=8, fig.height=14}
+# Define key DC markers to visualize
+dc_markers <- c(
+  "IA-IE-TotalSeqB",     # MHC-II = pan DC
+  "CD63-TotalSeqB",      # mregDC marker
+  "CD11b-TotalSeqB",     # cDC2
+  "CD172a-TotalSeqB",    # cDC2
+  "CD103-TotalSeqB",     # cDC1
+  "XCR1-TotalSeqB",      # cDC1
+  "CD83-TotalSeqB",      # activation marker
+  "CD197-TotalSeqB"      # CCR7 = migratory DCs
+)
+
+
+# Check which markers are available
+available_markers <- intersect(dc_markers, rownames(seurat_merged[["ADT"]]))
+cat("\nAvailable DC markers:\n")
+print(available_markers)
+
+# Violin plots for key markers
+if (length(available_markers) > 0) {
+  marker_plots <- VlnPlot(seurat_merged, 
+                         features = available_markers,
+                         group.by = "condition",
+                         ncol = 2,
+                         pt.size = 0)
+  
+  print(marker_plots)
+  
+  ggsave(file.path(reportsPath, "figures", "dc_marker_violins.png"),
+         plot = marker_plots, width = 12, height = 10, dpi = 300)
+}
+```
+
+## CD63 Expression Analysis
+
+```{r cd63-analysis, fig.width=12, fig.height=5}
+# CD63 is THE critical marker for mregDCs
+# According to the paper, CD63-high DCs are the immunosuppressive population
+
+cd63_marker <- grep("CD63", rownames(seurat_merged[["ADT"]]), 
+                    value = TRUE, ignore.case = TRUE)
+
+if (length(cd63_marker) > 0) {
+  cat("\nCD63 marker found:", cd63_marker, "\n")
+  
+  # Violin plot by condition
+  p1 <- VlnPlot(seurat_merged, 
+                features = cd63_marker,
+                group.by = "condition",
+                pt.size = 0.1) +
+    ggtitle("CD63 Expression by Condition") +
+    theme(legend.position = "none")
+  
+  # Violin plot by sample
+  p2 <- VlnPlot(seurat_merged, 
+                features = cd63_marker,
+                group.by = "sample_id",
+                pt.size = 0.1) +
+    ggtitle("CD63 Expression by Sample") +
+    theme(legend.position = "none")
+  
+  combined <- p1 | p2
+  print(combined)
+  
+  ggsave(file.path(reportsPath, "figures", "cd63_expression.png"),
+         plot = combined, width = 12, height = 5, dpi = 300)
+  
+  # Summary statistics
+  cd63_summary <- seurat_merged@meta.data %>%
+    mutate(CD63 = FetchData(seurat_merged, vars = cd63_marker)[,1]) %>%
+    group_by(condition) %>%
+    summarise(
+      n_cells = n(),
+      median_CD63 = round(median(CD63), 2),
+      mean_CD63 = round(mean(CD63), 2),
+      high_CD63_cells = sum(CD63 > quantile(CD63, 0.75)),
+      percent_high = round(100 * sum(CD63 > quantile(CD63, 0.75)) / n(), 2)
+    )
+  
+  cat("\nCD63 Expression Summary:\n")
+  print(cd63_summary)
+}
+```
+
+
+# Save seurat object
+ Final Object Summary
+
+```{r final-summary}
+cat("Project:", Project(seurat_merged), "\n")
+cat("Total cells:", ncol(seurat_merged), "\n")
+cat("\nAssays:\n")
+for (assay_name in Assays(seurat_merged)) {
+  assay_obj <- seurat_merged[[assay_name]]
+  cat("  -", assay_name, ":", nrow(assay_obj), "features\n")
+}
+
+cat("\nMetadata columns:\n")
+colnames(seurat_merged@meta.data)
+
+cat("\nCells per condition:\n")
+table(seurat_merged$condition)
+
+cat("\nCells per sample:\n")
+table(seurat_merged$sample_id)
+```
+
+## Save Object
+
+```{r save-object}
+# saveRDS(seurat_merged, file.path(objectsPath, paste0(prefix, "seurat_merged_def.rds")))
+```
+
+## Save Metadata
+
+```{r save-metadata}
+# Save metadata as CSV for reference
+metadata_file <- file.path(reportsPath, "cell_metadata.csv")
+write.csv(seurat_merged@meta.data, 
+          file = metadata_file,
+          row.names = TRUE)
+
+cat("Metadata saved to:", metadata_file, "\n")
+```
+
+# Summary
+
+This Seurat object contains:
+
+1. **RNA Assay** (Gene Expression)
+   - ~20,000 mouse genes
+   - Count data (raw UMI counts)
+   - Ready for normalization and analysis
+
+2. **ADT Assay** (Surface Proteins)
+   - ~30-50 antibodies
+   - CLR-normalized data (already done)
+   - Includes CD63 (mregDC marker)
+
+3. **Metadata** (Cell-level information)
+   - Sample ID
+   - Condition (Control, TDLN, Tumor)
+   - Tissue origin
+   - QC metrics (genes, UMIs, % mito, etc.)
+
+
+Transcriptional Programs Expected
+
+1. **SREBP2-Cholesterol Biosynthesis Pathway**
+   - Genes: *Hmgcr*, *Hmgcs1*, *Mvd*, *Mvk*, *Fdps*, *Sqle*, *Dhcr7*
+   - Upregulated in mregDCs (CD63^high^ cells)
+   - Driven by tumor lactate
+
+2. **Regulatory/Tolerogenic Program**
+   - *Il10*, *Tgfb1*, *Ido1*, *Cd274* (PD-L1)
+   - Suppression of IL-12 (*Il12a*, *Il12b*)
+   - Reduced co-stimulation
+
+3. **Migration/Maturation Program**
+   - *Ccr7*, *Ccl22*, *Cd83*, *Fscn1*
+   - Should be present in TDLN samples
+
+4. **Metabolic Stress Response**
+   - Lactate response genes
+   - Hypoxia response (*Hif1a* targets)
+   - Present in Tumor samples
+
+
+What We Accomplished
+
+*Loaded CITE-seq data* from Matrix Market format (6 samples)  
+*Separated RNA and ADT* matrices based on feature type  
+*Created Seurat object* with both RNA and ADT assays  
+*Performed QC analysis* to understand data quality  
+*Visualized key markers* especially CD63 (mregDC marker)  
+*Saved raw Seurat object* for downstream analysis  
+
+
+Files Generated
+
+| File | Location | Description |
+|------|----------|-------------|
+| `seurat_raw.rds` | `objects/` | Raw Seurat object with RNA + ADT |
+| `qc_summary_stats.csv` | `reports/` | QC statistics per sample |
+| `cell_metadata.csv` | `reports/` | Complete cell metadata |
+| `antibody_panel.csv` | `reports/` | List of antibodies used |
+| Multiple QC plots | `reports/figures/` | Quality control visualizations |
+
+Object Ready For
+
+- Quality filtering
+- Normalization (RNA needs SCTransform)
+- Dimensionality reduction and clustering
+- DC subset identification
+- NMF analysis to extract GEPs
+- Comparison with your miRNA-induced GEPs
+
+## Questions to Answer Next
+
+1. How many DCs passed quality filters?
+2. What percentage are CD63^high^ (mregDCs)?
+3. Are mregDCs enriched in TDLN vs Control?
+4. What are the major DC subpopulations?
+5. What gene programs drive these populations? (NMF)

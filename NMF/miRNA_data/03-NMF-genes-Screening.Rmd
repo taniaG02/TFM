@@ -1,0 +1,572 @@
+---
+title: "NMF-genes-screening"
+author: "Tania Gonzalo Santana"
+date: "2026-01-08"
+output: html_document
+---
+# Librerías
+```{r setup, include=FALSE}
+## packages that will be used
+## rna-seq packages
+library("limma")
+library("DESeq2")
+library("edgeR")
+library("tximport")
+library("SummarizedExperiment")
+library("dplyr")
+library("purrr")
+library("Matrix")
+
+## genes
+library("biomaRt")
+library("org.Mm.eg.db")
+
+## visualization
+library("ggplot2")
+library("RColorBrewer")
+library("plotly")
+library("ggpubr")
+library("cowplot")
+library("ComplexHeatmap")
+library("circlize")
+library("ggvenn")
+library("cowplot")
+
+## enrichment analysis
+# library("decoupleR")
+# library("OmnipathR")
+# library("fgsea")
+# library("msigdbr")
+# library("msigdb")
+# library("reactome.db")
+# library("clusterProfiler")
+
+## clustering analysis
+library("dendextend")
+library("factoextra")
+library("cluster")
+
+## factor analysis
+library("fastTopics")
+# library("NMF")
+# library("umap")
+
+library(readxl)
+library(stringr)
+library(scales)
+
+library(ComplexHeatmap)
+library(circlize)        # para colorRamp2
+library(tidyverse)
+library(grid)
+
+library(dplyr)
+library(ggplot2)
+library(VennDiagram)
+library(grid)
+
+library(tidyverse)
+library(VennDiagram)
+library(grid)
+library(ggthemes)
+library(RColorBrewer)
+```
+
+# Definir paths
+```{r}
+## paths
+projectPath <- here::here()
+dataPath <- here::here("data")
+metadataPath <- here::here("metadata")
+sourceCode <- here::here("src")
+objectsPath <- here::here("objects", "01.NMF.screening")
+reportsPath <- here::here("reports/01.NMF.screening")
+prefix <- "01.NMF.Screening"
+prefix.prev <- "01.2.Combat_seq"
+objectsPath.prev <- here::here("objects", "01.2.Combat_seq")
+dataPath.combat <- "data/01.3.Combat"
+objectsPath.combat <- here::here("objects", "01.NMF.screening.DEGs.ComBat")
+objectsPath.prev4 <- here::here("objects", "01.NMF.screening.DEGs.ComBat")
+
+## scr code
+source(file.path(sourceCode, "helperFunctions.R"))
+```
+
+# rmarkdown settings
+```{r}
+## rmarkdown settings
+knitr::opts_chunk$set(
+  echo = FALSE,
+  fig.align = "center",
+  fig.path = file.path(reportsPath, "plots/"),
+  fig.pos = "H",
+  message = FALSE,
+  warning = FALSE,
+  comment = NA,
+  dev = c("png"),
+  dpi = 300
+)
+
+## global options
+options(encoding = 'UTF-8')
+```
+
+
+# Load data
+
+```{r}
+samplesMetadata <- readRDS(file = file.path(dataPath, "01.Preprocessing.without42.clean.samplesMetadata.rds"))
+
+genesMetadata <- readRDS(file = file.path(dataPath, "01.Preprocessing.without42.clean.genemetadata.rds"))
+
+colorsConditions <- readRDS(
+  "C:/Users/Tania/Desktop/TFM/TFM/NMF/NMF-Workflow/objects/01.1.Preprocessing.without42.clean/01.Preprocessing.without42.clean.colorsConditions.rds")
+
+```
+
+#### Cargar datos
+
+```{r}
+# unique_deg_genes_cDC1 <- readRDS(file = file.path(objectsPath, "01.4.removeBathEffect.unique_deg_genes_cDC1.rds"))
+
+unique_deg_genes_cDC1 <- read.table(
+  "C:/Users/Tania/Desktop/TFM/TFM/NMF/NMF-Workflow/Resultados_PUBLIC_GENES/public_genes_list.txt",
+  header = TRUE,
+  stringsAsFactors = FALSE
+)
+
+lcpmTMM_corrected <- readRDS( file.path(objectsPath, paste0(prefix, ".lcpmTMM_corrected_batch.rds")))
+
+genes_cDC1 <- unique_deg_genes_cDC1$Gene
+
+lcpm_deg_cDC1_corrected <- lcpmTMM_corrected[rownames(lcpmTMM_corrected) %in% genes_cDC1, ]
+
+expr_corr_all_cpm <- readRDS(file = file.path(objectsPath, "01.4.removeBathEffectexpr_corr_all_cpm.rds"))
+
+expr_corr_deg_cDC1 <- expr_corr_all_cpm[rownames(expr_corr_all_cpm) %in% genes_cDC1, ]
+
+
+# samplesMetadata.cDC1 <- readRDS(file = file.path(objectsPath, paste0(prefix, "samplesMetadata.cDC1.rds")))
+
+k.grid.search.CPMs.DEGs.genes.cDC1 <- readRDS(
+    file.path("C:/Users/Tania/Desktop/TFM/TFM/NMF/NMF-Workflow/Resultados_PUBLIC_GENES/k.grid.search.CPMs.PUBLIC.genes.cDC1.rds")
+  )
+
+names(k.grid.search.CPMs.DEGs.genes.cDC1) <- paste0("k", 5:20)
+
+
+
+# lcpm_deg_cDC1_corrected <- readRDS( file.path(objectsPath, paste0(prefix, ".lcpm_deg_cDC1_corrected.rds")))
+
+samplesMetadata_all_c <- readRDS(file.path(objectsPath, paste0(prefix, ".samplesMetadata_all_collapsed.rds"))
+)
+
+samplesMetadata_all_c <- readRDS(file.path(objectsPath, paste0(prefix, ".samplesMetadata_all_collapsed.rds"))
+)
+
+samplesMetadata_cDC1_corrected <- samplesMetadata_all_c %>%
+  dplyr::filter(Cell_type == "cDC1")
+
+lcpm_deg_cDC1_corrected <- lcpm_deg_cDC1_corrected[, rownames(samplesMetadata_cDC1_corrected)]
+
+samplesMetadata.cDC1 <- samplesMetadata_cDC1_corrected
+```
+
+
+```{r}
+set.seed(1234)
+  topic_colors <- sample(ggthemes::tableau_color_pal("Tableau 20")(k)) %>% 
+    setNames(paste0("k", 1:k))
+```
+
+
+```{r}
+fit.k <- k.grid.search.CPMs.DEGs.genes.cDC1[[paste0("k", 11)]]
+
+# Calcular Z-scores de la matriz corregida por batch
+  cpmTMM.zscore <- scale(t(lcpm_deg_cDC1_corrected))
+  
+  # Obtener cell usages
+  cellusages <- fit.k$L
+  
+  # Modelo lineal
+  model.cpm <- lm(cpmTMM.zscore ~ . + 0, data = as.data.frame(cellusages))
+  
+  # Matriz de Z-scores de coeficientes
+  zscores.matrix <- t(model.cpm$coefficients)
+
+```
+
+```{r}
+# ============================================================================
+# HEATMAP PARA NUEVO MODELO CON DATOS CORREGIDOS POR BATCH - MODELO LM
+# ============================================================================
+
+# CAMBIA AQUÍ: Nombre de tu objeto de modelos y matriz corregida
+# k.grid.search.CPMs.DEGs.genes.NUEVO_MODELO
+# lcpm_deg_NUEVO_MODELO_corrected
+# samplesMetadata_NUEVO_MODELO_corrected
+
+pdf("heatmaps_NUEVO_MODELO_batch_corrected_lm.pdf", width = 10, height = 12)
+
+for (k in 5:20) {
+  cat("Procesando NUEVO_MODELO k =", k, "\n")
+  
+  # Verificar que el modelo existe
+  if (!paste0("k", k) %in% names(k.grid.search.CPMs.DEGs.genes.cDC1)) {
+    cat("Modelo k =", k, "no encontrado\n")
+    next
+  }
+  
+  # Asignación de tópicos usando regresión lineal
+  fit.k <- k.grid.search.CPMs.DEGs.genes.cDC1[[paste0("k", k)]]
+  
+  if (is.null(fit.k) || !"L" %in% names(fit.k)) {
+    cat("Modelo k =", k, "no válido\n")
+    next
+  }
+  
+  # Calcular Z-scores de la matriz corregida por batch
+  cpmTMM.zscore <- scale(t(lcpm_deg_cDC1_corrected))
+  
+  # Obtener cell usages
+  cellusages <- fit.k$L
+  
+  # Modelo lineal
+  model.cpm <- lm(cpmTMM.zscore ~ . + 0, data = as.data.frame(cellusages))
+  
+  # Matriz de Z-scores de coeficientes
+  zscores.matrix <- t(model.cpm$coefficients)
+  
+  # Asignación de genes a tópicos
+  topic.assignment.df <- apply(zscores.matrix, 1, \(x) which.max(x)) %>%
+    tibble::enframe(name = "Gene", value = "topic") %>%
+    mutate(topic = factor(paste0("k", topic), levels = paste0("k", 1:k)))
+  
+  topic.assignment.vec <- topic.assignment.df %>%
+    tibble::deframe()
+  
+  # Verificar genes disponibles
+  genes_available <- intersect(names(topic.assignment.vec), rownames(lcpm_deg_cDC1_corrected))
+  
+  if (length(genes_available) == 0) {
+    cat("No hay genes disponibles para k =", k, "\n")
+    next
+  }
+  
+  # Preparar metadata para heatmap
+  samplesMetadata.heatmap <- samplesMetadata_cDC1_corrected %>%
+    arrange(microRNA)
+  
+  # Calcular matriz de expresión con Z-scores (datos corregidos)
+  # Solo con las muestras que están en samplesMetadata.heatmap
+  samples_common <- intersect(colnames(lcpm_deg_cDC1_corrected), rownames(samplesMetadata.heatmap))
+  
+  if (length(samples_common) == 0) {
+    cat("No hay muestras comunes para k =", k, "\n")
+    next
+  }
+  
+  # Filtrar metadata para muestras comunes y reordenar
+  samplesMetadata.heatmap <- samplesMetadata.heatmap[samples_common, , drop = FALSE] %>%
+    arrange(microRNA)
+  
+  # Crear matriz de expresión solo con genes y muestras disponibles
+  matrix.expr <- lcpm_deg_cDC1_corrected[genes_available, rownames(samplesMetadata.heatmap), drop = FALSE]
+  matrix.expr <- t(scale(t(matrix.expr)))
+  
+  # Verificar dimensiones
+  if (nrow(matrix.expr) == 0 || ncol(matrix.expr) == 0) {
+    cat("Matriz vacía para k =", k, "\n")
+    next
+  }
+  
+  # Filtrar topic.assignment.vec para genes en matrix.expr
+  topic.assignment.vec.filtered <- topic.assignment.vec[rownames(matrix.expr)]
+  
+  # Obtener los tópicos únicos presentes después del filtrado
+  topics_present <- unique(topic.assignment.vec.filtered)
+  topics_present <- sort(as.numeric(gsub("k", "", topics_present)))
+  topics_labels <- paste0("k", topics_present)
+  
+  # Colores para los tópicos
+  set.seed(1234)
+  topic_colors <- sample(ggthemes::tableau_color_pal("Tableau 20")(20)) %>%
+    setNames(paste0("k", 1:20))
+  
+  # Anotación superior (microRNA)
+  ha <- HeatmapAnnotation(
+    df = samplesMetadata.heatmap %>% select(microRNA),
+    col = list(microRNA = colorsConditions$microRNA),
+    annotation_name_gp = gpar(fontsize = 10)
+  )
+  
+  # Anotación lateral (tópicos) - solo con tópicos presentes
+  hl <- rowAnnotation(
+    foo = anno_block(
+      gp = gpar(fill = topic_colors[topics_labels]),
+      labels = topics_labels,
+      labels_gp = gpar(col = "white", fontsize = 10)
+    )
+  )
+  
+  # Crear heatmap
+  hh <- Heatmap(
+    matrix.expr,
+    row_split = topic.assignment.vec.filtered[rownames(matrix.expr)],
+    left_annotation = hl,
+    row_names_gp = gpar(fontsize = 8),
+    column_dend_reorder = FALSE,
+    column_names_gp = gpar(fontsize = 8),
+    name = "Z-score",
+    column_title_gp = gpar(fontface = "bold"),
+    cluster_columns = FALSE,
+    cluster_rows = FALSE,
+    show_row_dend = TRUE,
+    show_column_dend = FALSE,
+    show_row_names = FALSE,
+    show_column_names = FALSE,
+    top_annotation = ha,
+    column_title = paste0("NUEVO_MODELO - LM Model k = ", k, " (Batch corrected)"),
+    heatmap_legend_param = list(
+      legend_height = unit(4, "cm"),
+      legend_width = unit(2, "mm"),
+      border = "black"
+    ),
+    column_split = samplesMetadata.heatmap[["microRNA"]],
+    border_gp = gpar(col = "black"),
+    row_title = NULL,
+    heatmap_width = unit(100, "mm"),
+    heatmap_height = unit(170, "mm")
+  )
+  
+  print(hh)
+}
+
+dev.off()
+
+cat("\n=== Archivo generado: heatmaps_NUEVO_MODELO_batch_corrected_lm.pdf ===\n")
+```
+
+## cDC2
+
+```{r}
+unique_deg_genes_cDC2 <- read.table(
+  "C:/Users/Tania/Desktop/TFM/TFM/NMF/NMF-Workflow/Resultados_PUBLIC_GENES/public_genes_list.txt",
+  header = TRUE,
+  stringsAsFactors = FALSE
+)
+
+lcpmTMM_corrected <- readRDS( file.path(objectsPath, paste0(prefix, ".lcpmTMM_corrected_batch.rds")))
+
+genes_cDC2 <- unique_deg_genes_cDC2$Gene
+
+lcpm_deg_cDC2_corrected <- lcpmTMM_corrected[rownames(lcpmTMM_corrected) %in% genes_cDC2, ]
+
+expr_corr_all_cpm <- readRDS(file = file.path(objectsPath, "01.4.removeBathEffectexpr_corr_all_cpm.rds"))
+
+expr_corr_deg_cDC2 <- expr_corr_all_cpm[rownames(expr_corr_all_cpm) %in% genes_cDC2, ]
+
+
+k.grid.search.CPMs.DEGs.genes.cDC2 <- readRDS(
+    file.path("C:/Users/Tania/Desktop/TFM/TFM/NMF/NMF-Workflow/Resultados_PUBLIC_GENES/k.grid.search.CPMs.PUBLIC.genes.cDC2.rds")
+  )
+
+names(k.grid.search.CPMs.DEGs.genes.cDC2) <- paste0("k", 5:20)
+
+samplesMetadata_all_c <- readRDS(file.path(objectsPath, paste0(prefix, ".samplesMetadata_all_collapsed.rds"))
+)
+
+samplesMetadata_all_c <- readRDS(file.path(objectsPath, paste0(prefix, ".samplesMetadata_all_collapsed.rds"))
+)
+
+samplesMetadata_cDC2_corrected <- samplesMetadata_all_c %>%
+  dplyr::filter(Cell_type == "cDC2")
+
+lcpm_deg_cDC2_corrected <- lcpm_deg_cDC2_corrected[, rownames(samplesMetadata_cDC2_corrected)]
+
+
+```
+
+
+```{r}
+set.seed(1234)
+  topic_colors <- sample(ggthemes::tableau_color_pal("Tableau 20")(k)) %>% 
+    setNames(paste0("k", 1:k))
+```
+
+
+```{r}
+fit.k <- k.grid.search.CPMs.DEGs.genes.cDC2[[paste0("k", 11)]]
+
+# Calcular Z-scores de la matriz corregida por batch
+  cpmTMM.zscore <- scale(t(lcpm_deg_cDC2_corrected))
+  
+  # Obtener cell usages
+  cellusages <- fit.k$L
+  
+  # Modelo lineal
+  model.cpm <- lm(cpmTMM.zscore ~ . + 0, data = as.data.frame(cellusages))
+  
+  # Matriz de Z-scores de coeficientes
+  zscores.matrix <- t(model.cpm$coefficients)
+
+```
+
+```{r}
+# HEATMAP PARA NUEVO MODELO CON DATOS CORREGIDOS POR BATCH - MODELO LM
+
+# CAMBIA AQUÍ: Nombre de tu objeto de modelos y matriz corregida
+# k.grid.search.CPMs.DEGs.genes.NUEVO_MODELO
+# lcpm_deg_NUEVO_MODELO_corrected
+# samplesMetadata_NUEVO_MODELO_corrected
+
+pdf("cDC2_heatmaps_NUEVO_MODELO_batch_corrected_lm.pdf", width = 10, height = 12)
+
+for (k in 5:20) {
+  cat("Procesando NUEVO_MODELO k =", k, "\n")
+  
+  # Verificar que el modelo existe
+  if (!paste0("k", k) %in% names(k.grid.search.CPMs.DEGs.genes.cDC2)) {
+    cat("Modelo k =", k, "no encontrado\n")
+    next
+  }
+  
+  # Asignación de tópicos usando regresión lineal
+  fit.k <- k.grid.search.CPMs.DEGs.genes.cDC2[[paste0("k", k)]]
+  
+  if (is.null(fit.k) || !"L" %in% names(fit.k)) {
+    cat("Modelo k =", k, "no válido\n")
+    next
+  }
+  
+  # Calcular Z-scores de la matriz corregida por batch
+  cpmTMM.zscore <- scale(t(lcpm_deg_cDC2_corrected))
+  
+  # Obtener cell usages
+  cellusages <- fit.k$L
+  
+  # Modelo lineal
+  model.cpm <- lm(cpmTMM.zscore ~ . + 0, data = as.data.frame(cellusages))
+  
+  # Matriz de Z-scores de coeficientes
+  zscores.matrix <- t(model.cpm$coefficients)
+  
+  # Asignación de genes a tópicos
+  topic.assignment.df <- apply(zscores.matrix, 1, \(x) which.max(x)) %>%
+    tibble::enframe(name = "Gene", value = "topic") %>%
+    mutate(topic = factor(paste0("k", topic), levels = paste0("k", 1:k)))
+  
+  topic.assignment.vec <- topic.assignment.df %>%
+    tibble::deframe()
+  
+  # Verificar genes disponibles
+  genes_available <- intersect(names(topic.assignment.vec), rownames(lcpm_deg_cDC2_corrected))
+  
+  if (length(genes_available) == 0) {
+    cat("No hay genes disponibles para k =", k, "\n")
+    next
+  }
+  
+  # Preparar metadata para heatmap
+  samplesMetadata.heatmap <- samplesMetadata_cDC2_corrected %>%
+    arrange(microRNA)
+  
+  # Calcular matriz de expresión con Z-scores (datos corregidos)
+  # Solo con las muestras que están en samplesMetadata.heatmap
+  samples_common <- intersect(colnames(lcpm_deg_cDC2_corrected), rownames(samplesMetadata.heatmap))
+  
+  if (length(samples_common) == 0) {
+    cat("No hay muestras comunes para k =", k, "\n")
+    next
+  }
+  
+  # Filtrar metadata para muestras comunes y reordenar
+  samplesMetadata.heatmap <- samplesMetadata.heatmap[samples_common, , drop = FALSE] %>%
+    arrange(microRNA)
+  
+  # Crear matriz de expresión solo con genes y muestras disponibles
+  matrix.expr <- lcpm_deg_cDC2_corrected[genes_available, rownames(samplesMetadata.heatmap), drop = FALSE]
+  matrix.expr <- t(scale(t(matrix.expr)))
+  
+  # Verificar dimensiones
+  if (nrow(matrix.expr) == 0 || ncol(matrix.expr) == 0) {
+    cat("Matriz vacía para k =", k, "\n")
+    next
+  }
+  
+  # Filtrar topic.assignment.vec para genes en matrix.expr
+  topic.assignment.vec.filtered <- topic.assignment.vec[rownames(matrix.expr)]
+  
+  # Obtener los tópicos únicos presentes después del filtrado
+  topics_present <- unique(topic.assignment.vec.filtered)
+  topics_present <- sort(as.numeric(gsub("k", "", topics_present)))
+  topics_labels <- paste0("k", topics_present)
+  
+  # Colores para los tópicos
+  set.seed(1234)
+  topic_colors <- sample(ggthemes::tableau_color_pal("Tableau 20")(20)) %>%
+    setNames(paste0("k", 1:20))
+  
+  # Anotación superior (microRNA)
+  ha <- HeatmapAnnotation(
+    df = samplesMetadata.heatmap %>% select(microRNA),
+    col = list(microRNA = colorsConditions$microRNA),
+    annotation_name_gp = gpar(fontsize = 10)
+  )
+  
+  # Anotación lateral (tópicos) - solo con tópicos presentes
+  hl <- rowAnnotation(
+    foo = anno_block(
+      gp = gpar(fill = topic_colors[topics_labels]),
+      labels = topics_labels,
+      labels_gp = gpar(col = "white", fontsize = 10)
+    )
+  )
+  
+  # Crear heatmap
+  hh <- Heatmap(
+    matrix.expr,
+    row_split = topic.assignment.vec.filtered[rownames(matrix.expr)],
+    left_annotation = hl,
+    row_names_gp = gpar(fontsize = 8),
+    column_dend_reorder = FALSE,
+    column_names_gp = gpar(fontsize = 8),
+    name = "Z-score",
+    column_title_gp = gpar(fontface = "bold"),
+    cluster_columns = FALSE,
+    cluster_rows = FALSE,
+    show_row_dend = TRUE,
+    show_column_dend = FALSE,
+    show_row_names = FALSE,
+    show_column_names = FALSE,
+    top_annotation = ha,
+    column_title = paste0("NUEVO_MODELO - LM Model k = ", k, " (Batch corrected)"),
+    heatmap_legend_param = list(
+      legend_height = unit(4, "cm"),
+      legend_width = unit(2, "mm"),
+      border = "black"
+    ),
+    column_split = samplesMetadata.heatmap[["microRNA"]],
+    border_gp = gpar(col = "black"),
+    row_title = NULL,
+    heatmap_width = unit(100, "mm"),
+    heatmap_height = unit(170, "mm")
+  )
+  
+  print(hh)
+}
+
+dev.off()
+
+cat("\n=== Archivo generado: heatmaps_NUEVO_MODELO_batch_corrected_lm.pdf ===\n")
+```
+
+Seleccionamos de cDC1 k=11. 
+Para cDC2 no podemos elegir ninguna k. No se ve claro en ningun caso.
+
+##cDC1 con k=11
+```{r}
+
+```
+

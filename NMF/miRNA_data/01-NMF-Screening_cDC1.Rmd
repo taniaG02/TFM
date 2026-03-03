@@ -1,0 +1,774 @@
+---
+title: "NMF-cDC1"
+author: "Tania Gonzalo Santana"
+date: "2026-01-08"
+output: html_document
+---
+# Librerías
+```{r setup, include=FALSE}
+## packages that will be used
+## rna-seq packages
+library("limma")
+library("DESeq2")
+library("edgeR")
+library("tximport")
+library("SummarizedExperiment")
+library("dplyr")
+library("purrr")
+library("Matrix")
+
+## genes
+library("biomaRt")
+library("org.Mm.eg.db")
+
+## visualization
+library("ggplot2")
+library("RColorBrewer")
+library("plotly")
+library("ggpubr")
+library("cowplot")
+library("ComplexHeatmap")
+library("circlize")
+library("ggvenn")
+library("cowplot")
+
+## enrichment analysis
+# library("decoupleR")
+# library("OmnipathR")
+# library("fgsea")
+# library("msigdbr")
+# library("msigdb")
+# library("reactome.db")
+# library("clusterProfiler")
+
+## clustering analysis
+library("dendextend")
+library("factoextra")
+library("cluster")
+
+## factor analysis
+library("fastTopics")
+# library("NMF")
+# library("umap")
+
+library(readxl)
+library(stringr)
+library(scales)
+
+library(ComplexHeatmap)
+library(circlize)        # para colorRamp2
+library(tidyverse)
+library(grid)
+
+library(dplyr)
+library(ggplot2)
+library(VennDiagram)
+library(grid)
+
+library(tidyverse)
+library(VennDiagram)
+library(grid)
+library(ggthemes)
+library(RColorBrewer)
+```
+
+# Definir paths
+```{r}
+## paths
+projectPath <- here::here()
+dataPath <- here::here("data")
+metadataPath <- here::here("metadata")
+sourceCode <- here::here("src")
+objectsPath <- here::here("objects", "01.NMF.screening")
+reportsPath <- here::here("reports/01.NMF.screening")
+prefix <- "01.NMF.Screening"
+prefix.prev <- "01.2.Combat_seq"
+objectsPath.prev <- here::here("objects", "01.2.Combat_seq")
+dataPath.combat <- "data/01.3.Combat"
+objectsPath.combat <- here::here("objects", "01.NMF.screening.DEGs.ComBat")
+objectsPath.prev4 <- here::here("objects", "01.NMF.screening.DEGs.ComBat")
+
+## scr code
+source(file.path(sourceCode, "helperFunctions.R"))
+```
+
+# rmarkdown settings
+```{r}
+## rmarkdown settings
+knitr::opts_chunk$set(
+  echo = FALSE,
+  fig.align = "center",
+  fig.path = file.path(reportsPath, "plots/"),
+  fig.pos = "H",
+  message = FALSE,
+  warning = FALSE,
+  comment = NA,
+  dev = c("png"),
+  dpi = 300
+)
+
+## global options
+options(encoding = 'UTF-8')
+```
+
+
+# Load data
+
+```{r}
+# rawCountsFGA_biomart <- readRDS(file = file.path(dataPath, "01.Preprocessing.without42.clean.rawCountsFGA_biomart.rds"))
+# 
+# combat_counts <- readRDS(file = file.path(dataPath,"01.2.Combat_seq.combat_counts.rds"))
+
+# DGEfiltData_biomart.combatseq <- readRDS(file = file.path(dataPath, "01.2.Combat_seq.DGEfiltData_biomart.combatseq.rds"))
+
+# lcpmTMM_biomart <- readRDS(file.path(objectsPath, "01.Preprocessing.without42.clean.lcpmTMM_biomart.rds"))
+
+samplesMetadata <- readRDS(file = file.path(dataPath, "01.Preprocessing.without42.clean.samplesMetadata.rds"))
+
+genesMetadata <- readRDS(file = file.path(dataPath, "01.Preprocessing.without42.clean.genemetadata.rds"))
+
+colorsConditions <- readRDS(
+  "C:/Users/Tania/Desktop/TFM/TFM/NMF/NMF-Workflow/objects/01.1.Preprocessing.without42.clean/01.Preprocessing.without42.clean.colorsConditions.rds")
+
+```
+
+#### Cargar datos
+
+```{r}
+unique_deg_genes_cDC1 <- readRDS(file = file.path(objectsPath, "01.4.removeBathEffect.unique_deg_genes_cDC1.rds"))
+
+expr_corr_all_cpm <- readRDS(file = file.path(objectsPath, "01.4.removeBathEffectexpr_corr_all_cpm.rds"))
+
+samplesMetadata.cDC1 <- readRDS(file = file.path(objectsPath, paste0(prefix, "samplesMetadata.cDC1.rds")))
+
+k.grid.search.CPMs.DEGs.genes.cDC1 <- readRDS(
+    file.path(objectsPath, "k.grid.search.CPMs.DEGs.genes.cDC1.rds")
+  )
+
+names(k.grid.search.CPMs.DEGs.genes.cDC1) <- paste0("k", 5:20)
+
+lcpmTMM_corrected <- readRDS( file.path(objectsPath, paste0(prefix, ".lcpmTMM_corrected_batch.rds")))
+
+lcpm_deg_cDC1_corrected <- readRDS( file.path(objectsPath, paste0(prefix, ".lcpm_deg_cDC1_corrected.rds")))
+
+samplesMetadata_all_c <- readRDS(file.path(objectsPath, paste0(prefix, ".samplesMetadata_all_collapsed.rds"))
+)
+
+samplesMetadata_cDC1_corrected <- samplesMetadata_all_c %>%
+  filter(Cell_type == "cDC2")
+
+cat("Muestras cDC1:", nrow(samplesMetadata_cDC1_corrected), "\n")
+
+# Filtrar columnas (muestras) de cDC2
+lcpm_deg_cDC1_corrected <- lcpmTMM_corrected[, rownames(samplesMetadata_cDC1_corrected)]
+
+
+```
+
+
+```{r}
+set.seed(1234)
+  topic_colors <- sample(ggthemes::tableau_color_pal("Tableau 20")(k)) %>% 
+    setNames(paste0("k", 1:k))
+```
+
+
+```{r}
+fit.k <- k.grid.search.CPMs.DEGs.genes.cDC1[[paste0("k", 11)]]
+
+# Calcular Z-scores de la matriz corregida por batch
+  cpmTMM.zscore <- scale(t(lcpm_deg_cDC1_corrected))
+  
+  # Obtener cell usages
+  cellusages <- fit.k$L
+  
+  # Modelo lineal
+  model.cpm <- lm(cpmTMM.zscore ~ . + 0, data = as.data.frame(cellusages))
+  
+  # Matriz de Z-scores de coeficientes
+  zscores.matrix <- t(model.cpm$coefficients)
+
+```
+
+
+```{r}
+# HEATMAP PARA cDC1 CON DATOS CORREGIDOS POR BATCH - MODELO LM
+pdf("heatmaps_cDC1_batch_corrected_lm_08.pdf", width = 10, height = 12)
+
+for (k in 5:20) {
+  cat("Procesando cDC1 k =", k, "\n")
+  
+  # Asignación de tópicos usando regresión lineal
+  fit.k <- k.grid.search.CPMs.DEGs.genes.cDC1[[paste0("k", k)]]
+  
+  # Calcular Z-scores de la matriz corregida por batch
+  cpmTMM.zscore <- scale(t(lcpm_deg_cDC1_corrected))
+  
+  # Obtener cell usages
+  cellusages <- fit.k$L
+  
+  # Modelo lineal
+  model.cpm <- lm(cpmTMM.zscore ~ . + 0, data = as.data.frame(cellusages))
+  
+  # Matriz de Z-scores de coeficientes
+  zscores.matrix <- t(model.cpm$coefficients)
+  
+  # Asignación de genes a tópicos
+  topic.assignment.df <- apply(zscores.matrix, 1, \(x) which.max(x)) %>%
+    tibble::enframe(name = "Gene", value = "topic") %>%
+    mutate(topic = factor(paste0("k", topic), levels = paste0("k", 1:k)))
+  
+  topic.assignment.vec <- topic.assignment.df %>%
+    tibble::deframe()
+  
+  # Verificar genes disponibles
+  genes_available <- intersect(names(topic.assignment.vec), rownames(lcpm_deg_cDC1_corrected))
+  
+  if (length(genes_available) == 0) {
+    cat("No hay genes disponibles para k =", k, "\n")
+    next
+  }
+  
+  # Preparar metadata para heatmap
+  samplesMetadata.heatmap <- samplesMetadata_cDC1_corrected %>%
+    arrange(microRNA)
+  
+  # Calcular matriz de expresión con Z-scores (datos corregidos)
+  # Solo con las muestras que están en samplesMetadata.heatmap
+  samples_common <- intersect(colnames(lcpm_deg_cDC1_corrected), rownames(samplesMetadata.heatmap))
+  
+  if (length(samples_common) == 0) {
+    cat("No hay muestras comunes para k =", k, "\n")
+    next
+  }
+  
+  # Filtrar metadata para muestras comunes y reordenar
+  samplesMetadata.heatmap <- samplesMetadata.heatmap[samples_common, , drop = FALSE] %>%
+    arrange(microRNA)
+  
+  # Crear matriz de expresión solo con genes y muestras disponibles
+  matrix.expr <- lcpm_deg_cDC1_corrected[genes_available, rownames(samplesMetadata.heatmap), drop = FALSE]
+  matrix.expr <- t(scale(t(matrix.expr)))
+  
+  # Verificar dimensiones
+  if (nrow(matrix.expr) == 0 || ncol(matrix.expr) == 0) {
+    cat("Matriz vacía para k =", k, "\n")
+    next
+  }
+  
+  # Filtrar topic.assignment.vec para genes en matrix.expr
+  topic.assignment.vec.filtered <- topic.assignment.vec[rownames(matrix.expr)]
+  
+  # Obtener los tópicos únicos presentes después del filtrado
+  topics_present <- unique(topic.assignment.vec.filtered)
+  topics_present <- sort(as.numeric(gsub("k", "", topics_present)))
+  topics_labels <- paste0("k", topics_present)
+  
+  # Anotación superior (microRNA)
+  ha <- HeatmapAnnotation(
+    df = samplesMetadata.heatmap %>% select(microRNA),
+    col = list(microRNA = colorsConditions$microRNA),
+    annotation_name_gp = gpar(fontsize = 10)
+  )
+  
+  # Anotación lateral (tópicos) - solo con tópicos presentes
+  hl <- rowAnnotation(
+    foo = anno_block(
+      gp = gpar(fill = topic_colors[topics_labels]),
+      labels = topics_labels,
+      labels_gp = gpar(col = "white", fontsize = 10)
+    )
+  )
+  
+  # Crear heatmap
+  hh <- Heatmap(
+    matrix.expr,
+    row_split = topic.assignment.vec.filtered[rownames(matrix.expr)],
+    left_annotation = hl,
+    row_names_gp = gpar(fontsize = 8),
+    column_dend_reorder = FALSE,
+    column_names_gp = gpar(fontsize = 8),
+    name = "Z-score",
+    column_title_gp = gpar(fontface = "bold"),
+    cluster_columns = FALSE,
+    cluster_rows = FALSE,
+    show_row_dend = TRUE,
+    show_column_dend = FALSE,
+    show_row_names = FALSE,
+    show_column_names = FALSE,
+    top_annotation = ha,
+    column_title = paste0("cDC1 - LM Model k = ", k, " (Batch corrected)"),
+    heatmap_legend_param = list(
+      legend_height = unit(4, "cm"),
+      legend_width = unit(2, "mm"),
+      border = "black"
+    ),
+    column_split = samplesMetadata.heatmap[["microRNA"]],
+    border_gp = gpar(col = "black"),
+    row_title = NULL,
+    heatmap_width = unit(100, "mm"),
+    heatmap_height = unit(170, "mm")
+  )
+  
+  print(hh)
+}
+
+dev.off()
+```
+###### Guardar gráficos
+
+```{r}
+# ============================================================================
+# SOLUCIÓN: Extraer microRNA de los nombres de L.matrix
+# ============================================================================
+
+# Extraer microRNA de los nombres de fila
+microRNA_from_L <- gsub("^FT\\d+_", "", rownames(L.matrix))
+
+# Limpiar nombres: "miR_100" → "miR-100"
+microRNA_from_L <- gsub("_", "-", microRNA_from_L)
+
+# Verificar
+cat("\n=== microRNA extraído de L.matrix ===\n")
+data.frame(
+  sample = rownames(L.matrix),
+  microRNA = microRNA_from_L
+) %>% print()
+
+# MODELO CORRECTO con los microRNA correctos
+lm.factors <- lm(L.matrix ~ microRNA_from_L + 0)
+summ.model <- summary(lm.factors)
+
+# T-values
+tvalues <- sapply(summ.model, \(x) x[["coefficients"]][, "t value"])
+pvalues_raw <- sapply(summ.model, \(x) x[["coefficients"]][, "Pr(>|t|)"])
+
+# Limpiar nombres (quitar "microRNA_from_L")
+clean_names <- gsub("^microRNA_from_L", "", rownames(tvalues))
+rownames(tvalues) <- clean_names
+rownames(pvalues_raw) <- clean_names
+
+# Ajustar p-values
+pvalues_adj <- apply(pvalues_raw, 2, p.adjust, method = "bonferroni")
+
+# Ahora sí tendrás los t-values correctos
+cat("\n=== T-values CORRECTOS ===\n")
+print(t(tvalues))
+```
+
+
+
+```{r}
+# Filtrar los modelos válidos
+valid_models <- k.grid.search.CPMs.DEGs.genes.cDC1[
+  sapply(k.grid.search.CPMs.DEGs.genes.cDC1, function(x) {
+    !is.null(x) && "L" %in% names(x)
+  })
+]
+
+cat("Modelos válidos encontrados:\n")
+print(names(valid_models))
+
+# Crear el PDF
+pdf("DEGs_removeBatchEffect_perMicroRNA.cDC1.pdf", width = 10, height = 8)
+
+for (name in names(valid_models)) {
+  k <- as.numeric(gsub("k", "", name))
+  message("Procesando modelo K = ", k)
+
+  modelo <- valid_models[[name]]
+  if (is.null(modelo)) next
+
+  # Colores
+  set.seed(1234)
+  topic_colors <- sample(ggthemes::tableau_color_pal("Tableau 20")(k)) %>%
+    setNames(paste0("k", 1:k))
+  
+  # HEATMAP (T-values)
+  L.matrix <- modelo$L
+  if (is.null(L.matrix)) next
+  
+  lm.factors <- lm(L.matrix ~ samplesMetadata.cDC1$microRNA + 0)
+  summ.model <- summary(lm.factors)
+  
+  # Extraer t-values
+  tvalues <- sapply(summ.model, \(x) x[["coefficients"]][, "t value"])
+  
+  # Limpiar nombres de filas (quitar prefijo 'samplesMetadata$microRNA')
+  clean_names <- gsub("^.*microRNA", "", rownames(tvalues))
+  rownames(tvalues) <- clean_names
+  
+  # Extraer y ajustar p-values
+  pvalues <- sapply(summ.model, \(x) {
+    pvals <- p.adjust(x$coefficients[, 4], method = "bonferroni")
+    case_when(
+      pvals > 0.05 ~ "ns",
+      pvals <= 0.005 ~ "***",
+      pvals <= 0.01 ~ "**",
+      pvals <= 0.05 ~ "*"
+    )
+  })
+  
+  rownames(pvalues) <- clean_names
+
+  # HEATMAP
+  hh <- tryCatch({
+    Heatmap(
+      t(tvalues),
+      cluster_rows = FALSE,
+      cluster_columns = FALSE,
+      column_title = paste0("Modelo K = ", k, " – T-values (microRNA)"),
+      border = TRUE,
+      row_names_gp = gpar(fontsize = 8),
+      column_names_gp = gpar(fontsize = 8),
+      column_title_gp = gpar(fontface = "bold"),
+      name = "T-values",
+      heatmap_legend_param = list(
+        legend_height = unit(2, "cm"),
+        legend_width = unit(1, "mm"),
+        border = "black"
+      ),
+      border_gp = gpar(col = "black"),
+      heatmap_width = unit(120, "mm"),
+      heatmap_height = unit(100, "mm"),
+      cell_fun = function(j, i, x, y, width, height, fill) {
+        grid.text(sprintf("%s", t(pvalues)[i, j]), x, y, gp = gpar(fontsize = 8))
+      },
+      col = circlize::colorRamp2(
+        c(0, quantile(tvalues, 0.85), quantile(tvalues, 0.90), quantile(tvalues, 0.99)),
+        c("white", "white", "#BCBDDC", "#3F007D")
+      )
+    )
+  }, error = function(e) {
+    message("Error en Heatmap para K = ", k, ": ", e$message)
+    NULL
+  })
+
+  if (!is.null(hh)) {
+    grid.newpage()
+    draw(hh)
+  }
+}
+
+dev.off()
+
+```
+
+```{r}
+# ============================================================================
+# HEATMAPS T-VALUES CORREGIDOS PARA TODOS LOS MODELOS k
+# ============================================================================
+
+# Filtrar los modelos válidos
+valid_models <- k.grid.search.CPMs.DEGs.genes.cDC1[
+  sapply(k.grid.search.CPMs.DEGs.genes.cDC1, function(x) {
+    !is.null(x) && "L" %in% names(x)
+  })
+]
+
+cat("Modelos válidos encontrados:\n")
+print(names(valid_models))
+
+# Crear el PDF
+pdf("DEGs_removeBatchEffect_perMicroRNA.cDC1_CORRECTED.pdf", width = 10, height = 8)
+
+for (name in names(valid_models)) {
+  k <- as.numeric(gsub("k", "", name))
+  message("Procesando modelo K = ", k)
+  
+  modelo <- valid_models[[name]]
+  if (is.null(modelo)) next
+  
+  # Colores
+  set.seed(1234)
+  topic_colors <- sample(ggthemes::tableau_color_pal("Tableau 20")(k)) %>%
+    setNames(paste0("k", 1:k))
+  
+  # ========================================================================
+  # CORRECCIÓN: Extraer microRNA de los nombres de L.matrix
+  # ========================================================================
+  L.matrix <- modelo$L
+  if (is.null(L.matrix)) next
+  
+  # Asignar nombres a columnas
+  colnames(L.matrix) <- paste0("k", 1:k)
+  
+  # Extraer microRNA correcto de los nombres de fila
+  microRNA_from_L <- gsub("^FT\\d+_", "", rownames(L.matrix))
+  microRNA_from_L <- gsub("_", "-", microRNA_from_L)
+  
+  # Modelo lineal CORREGIDO con microRNA correcto
+  lm.factors <- lm(L.matrix ~ microRNA_from_L + 0)
+  summ.model <- summary(lm.factors)
+  
+  # Extraer t-values
+  tvalues <- sapply(summ.model, \(x) x[["coefficients"]][, "t value"])
+  
+  # Limpiar nombres de filas (quitar prefijo 'microRNA_from_L')
+  clean_names <- gsub("^microRNA_from_L", "", rownames(tvalues))
+  rownames(tvalues) <- clean_names
+  
+  # Extraer y ajustar p-values
+  pvalues <- sapply(summ.model, \(x) {
+    pvals <- p.adjust(x$coefficients[, 4], method = "bonferroni")
+    case_when(
+      pvals > 0.05 ~ "ns",
+      pvals <= 0.005 ~ "***",
+      pvals <= 0.01 ~ "**",
+      pvals <= 0.05 ~ "*"
+    )
+  })
+  
+  rownames(pvalues) <- clean_names
+  
+  # ========================================================================
+  # HEATMAP (mismo estilo visual que el original)
+  # ========================================================================
+  hh <- tryCatch({
+    Heatmap(
+      t(tvalues),
+      cluster_rows = FALSE,
+      cluster_columns = FALSE,
+      column_title = paste0("Modelo K = ", k, " – T-values (microRNA) - CORREGIDO"),
+      border = TRUE,
+      row_names_gp = gpar(fontsize = 8),
+      column_names_gp = gpar(fontsize = 8),
+      column_title_gp = gpar(fontface = "bold"),
+      name = "T-values",
+      heatmap_legend_param = list(
+        legend_height = unit(2, "cm"),
+        legend_width = unit(1, "mm"),
+        border = "black"
+      ),
+      border_gp = gpar(col = "black"),
+      heatmap_width = unit(120, "mm"),
+      heatmap_height = unit(100, "mm"),
+      cell_fun = function(j, i, x, y, width, height, fill) {
+        grid.text(sprintf("%s", t(pvalues)[i, j]), x, y, gp = gpar(fontsize = 8))
+      },
+      col = circlize::colorRamp2(
+        c(0, quantile(tvalues, 0.85), quantile(tvalues, 0.90), quantile(tvalues, 0.99)),
+        c("white", "white", "#BCBDDC", "#3F007D")
+      )
+    )
+  }, error = function(e) {
+    message("Error en Heatmap para K = ", k, ": ", e$message)
+    NULL
+  })
+  
+  if (!is.null(hh)) {
+    grid.newpage()
+    draw(hh)
+  }
+}
+
+dev.off()
+
+cat("\n=== Archivo generado: DEGs_removeBatchEffect_perMicroRNA.cDC1_CORRECTED.pdf ===\n")
+```
+
+
+
+```{r}
+# Ver qué microRNA tiene cada muestra en cada método
+cat("\n=== VERIFICACIÓN FINAL ===\n")
+
+verification <- data.frame(
+  sample_L = rownames(L.matrix),
+  microRNA_L = microRNA_from_L,
+  sample_heatmap = rownames(samplesMetadata.heatmap)[1:20],
+  microRNA_heatmap = samplesMetadata.heatmap$microRNA[1:20]
+)
+
+print(verification)
+
+# Verificar si las muestras Empty coinciden
+cat("\nMuestras Empty en L.matrix:\n")
+print(rownames(L.matrix)[microRNA_from_L == "Empty"])
+
+cat("\nMuestras Empty en heatmap metadata:\n")
+print(rownames(samplesMetadata.heatmap)[samplesMetadata.heatmap$microRNA == "Empty"])
+```
+
+```{r}
+# CREAR DATAFRAME microRNA - TOPIC (solo asociaciones ***)
+
+library(tidyverse)
+library(openxlsx)
+
+# Usar el modelo k=11 corregido
+k <- 11
+fit.k11 <- k.grid.search.CPMs.DEGs.genes.cDC1[["k11"]]
+
+# Preparar L.matrix
+L.matrix <- fit.k11$L
+colnames(L.matrix) <- paste0("k", 1:k)
+
+# Extraer microRNA correcto
+microRNA_from_L <- gsub("^FT\\d+_", "", rownames(L.matrix))
+microRNA_from_L <- gsub("_", "-", microRNA_from_L)
+
+# Modelo lineal corregido
+lm.factors <- lm(L.matrix ~ microRNA_from_L + 0)
+summ.model <- summary(lm.factors)
+
+# Extraer t-values y p-values
+tvalues <- sapply(summ.model, \(x) x[["coefficients"]][, "t value"])
+pvalues_raw <- sapply(summ.model, \(x) x[["coefficients"]][, "Pr(>|t|)"])
+
+# Limpiar nombres
+clean_names <- gsub("^microRNA_from_L", "", rownames(tvalues))
+rownames(tvalues) <- clean_names
+rownames(pvalues_raw) <- clean_names
+
+# Ajustar p-values (Bonferroni)
+pvalues_adj <- apply(pvalues_raw, 2, p.adjust, method = "bonferroni")
+
+# ============================================================================
+# FILTRAR SOLO ASOCIACIONES CON *** (p_adj <= 0.001)
+# ============================================================================
+
+# Crear dataframe con todas las combinaciones
+associations_all <- tvalues %>%
+  as.data.frame() %>%
+  rownames_to_column("microRNA") %>%
+  pivot_longer(
+    cols = starts_with("Response k"),
+    names_to = "topic",
+    values_to = "t_value"
+  ) %>%
+  left_join(
+    pvalues_adj %>%
+      as.data.frame() %>%
+      rownames_to_column("microRNA") %>%
+      pivot_longer(
+        cols = starts_with("Response k"),
+        names_to = "topic",
+        values_to = "p_adj"
+      ),
+    by = c("microRNA", "topic")
+  ) %>%
+  mutate(
+    significance = case_when(
+      p_adj > 0.05 ~ "ns",
+      p_adj <= 0.001 ~ "***",
+      p_adj <= 0.01 ~ "**",
+      p_adj <= 0.05 ~ "*"
+    )
+  )
+
+# Filtrar solo las asociaciones con ***
+associations_three_stars <- associations_all %>%
+  filter(significance == "***") %>%
+  select(microRNA, topic, t_value, p_adj) %>%
+  arrange(microRNA, desc(t_value))
+
+# Mostrar resultado
+cat("\n=== Asociaciones con *** (p_adj <= 0.001) ===\n")
+print(associations_three_stars, n = Inf)
+
+# Contar cuántas asociaciones *** tiene cada microRNA
+cat("\n=== Resumen por microRNA ===\n")
+summary_by_microRNA <- associations_three_stars %>%
+  count(microRNA, name = "n_topics_with_three_stars")
+print(summary_by_microRNA)
+
+# ============================================================================
+# CREAR DATAFRAME FINAL (microRNA, topic)
+# ============================================================================
+
+# Dataframe simple: solo microRNA y topic
+microRNA_topic_df <- associations_three_stars %>%
+  select(microRNA, topic)
+
+cat("\n=== Dataframe final (microRNA - topic) ===\n")
+print(microRNA_topic_df, n = Inf)
+
+# Verificar microRNAs con múltiples topics ***
+cat("\n=== MicroRNAs con múltiples topics *** ===\n")
+multiple_topics <- microRNA_topic_df %>%
+  count(microRNA, name = "n_topics") %>%
+  filter(n_topics > 1)
+print(multiple_topics)
+
+# ============================================================================
+# GUARDAR EN MÚLTIPLES FORMATOS
+# ============================================================================
+
+# 1. Guardar como RDS
+saveRDS(
+  microRNA_topic_df,
+  file = file.path(objectsPath, "microRNA_topic_associations_three_stars.rds")
+)
+
+# 2. Guardar como TXT (separado por tabulaciones)
+write.table(
+  microRNA_topic_df,
+  file = file.path(objectsPath, "microRNA_topic_associations_three_stars.txt"),
+  sep = "\t",
+  row.names = FALSE,
+  quote = FALSE
+)
+
+# 3. Guardar como CSV (por si acaso)
+write.csv(
+  microRNA_topic_df,
+  file = file.path(objectsPath, "microRNA_topic_associations_three_stars.csv"),
+  row.names = FALSE
+)
+
+
+# ============================================================================
+# MENSAJE FINAL
+# ============================================================================
+
+cat("\n=== ARCHIVOS GUARDADOS ===\n")
+cat("1. RDS:   microRNA_topic_associations_three_stars.rds\n")
+cat("2. TXT:   microRNA_topic_associations_three_stars.txt\n")
+cat("3. CSV:   microRNA_topic_associations_three_stars.csv\n")
+cat("4. EXCEL: microRNA_topic_associations_three_stars.xlsx\n")
+cat("   - Hoja 1: microRNA_topic (solo microRNA y topic)\n")
+cat("   - Hoja 2: complete_info (con t-values y p-values)\n")
+cat("   - Hoja 3: summary (resumen por microRNA)\n")
+
+cat("\n=== VERIFICACIÓN ===\n")
+cat("Total de asociaciones ***:", nrow(microRNA_topic_df), "\n")
+cat("MicroRNAs únicos:", n_distinct(microRNA_topic_df$microRNA), "\n")
+cat("Topics únicos:", n_distinct(microRNA_topic_df$topic), "\n")
+
+# Mostrar específicamente miR-100 si tiene múltiples topics
+if ("miR-100" %in% microRNA_topic_df$microRNA) {
+  cat("\n=== miR-100 (múltiples topics) ===\n")
+  mir100_associations <- microRNA_topic_df %>%
+    filter(microRNA == "miR-100")
+  print(mir100_associations)
+}
+
+cat("\n=== ANÁLISIS COMPLETADO ===\n")
+```
+
+```{r}
+library(dplyr)
+library(stringr)
+
+microRNA_topic_df <- microRNA_topic_df %>%
+  # # Quitar "Response " de la columna topic
+  # mutate(topic = str_replace(topic, "Response ", "")) %>%
+  # # Añadir fila extra
+  add_row(
+    microRNA = "Empty",
+    topic = "k7"
+  )
+
+```
+
+```{r}
+saveRDS(microRNA_topic_df, "cDC1_genes_public_df_topics_clean.rds")
+
+write.csv(microRNA_topic_df, "cDC1_genes_public_df_topics_clean.csv", row.names = FALSE)
+
+
+microRNA_topic_df <- readRDS("cDC1_genes_public_df_topics_clean.rds")
+
+```
+

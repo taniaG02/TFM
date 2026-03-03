@@ -1,0 +1,3122 @@
+---
+title: "01-Preprocesing_RNA-Seq_withour42sample_clean"
+author: "Tania Gonzalo Santana"
+output: html_document
+date: "2025-08-27"
+---
+
+## Librerías
+
+```{r setup, include=FALSE}
+# rna-seq packages
+library("limma")
+library("DESeq2")
+library("edgeR")
+library("tximport")
+library("SummarizedExperiment")
+library("dplyr")
+library("stringr")
+library("Matrix")
+
+## genes
+library("biomaRt")
+library("org.Mm.eg.db")
+library("AnnotationDbi")
+library("tibble")
+
+## visualization
+library("ggplot2")
+library("plotly")
+library("ggpubr")
+library("ComplexHeatmap")
+
+## venn diagram
+library("ggvenn")
+
+## enrichment analysis
+library("fgsea")
+
+## over-representation analysis
+library("clusterProfiler")
+
+## for colors
+library("scales")
+library("RColorBrewer")
+
+```
+
+Aquí cargo todos los paquetes necesarios para análisis de RNA-seq:
+
+- limma, DESeq2, edgeR → análisis diferencial.
+- tximport, SummarizedExperiment → importar y manejar datos.
+- biomaRt, org.Mm.eg.db, AnnotationDbi → anotaciones de genes (ratón).
+- ggplot2, ComplexHeatmap, plotly, ggpubr → visualización.
+- ggvenn, fgsea, clusterProfiler → análisis de enriquecimiento / diagramas de Venn.
+- scales, RColorBrewer → colores.
+
+hay algunos paquetes que NO uso en este notebook.
+
+# Definición de paths
+
+```{r setup, include=FALSE}
+## paths
+projectPath <- here::here()
+dataPath <- here::here("data")
+metadataPath <- here::here("metadata")
+sourceCode <- here::here("src")
+objectsPath <- here::here("objects/01.1.Preprocessing.without42.clean")
+reportsPath <- here::here("reports/01.1.Preprocessing.without42.clean")
+prefix <- "01.Preprocessing.without42.clean"
+```
+
+# Rmarkdown configuration and global options
+
+```{r setup, include=FALSE}
+## scr code
+source(file.path(sourceCode, "helperFunctions.R"))
+
+## rmarkdown settings
+knitr::opts_chunk$set(
+  echo = FALSE,
+  fig.align = "center",
+  fig.path = file.path(reportsPath, "plots/"),
+  fig.pos = "H",
+  message = FALSE,
+  warning = FALSE,
+  comment = NA,
+  dev = c("png"),
+  dpi = 300
+)
+
+## global options
+options(encoding = 'UTF-8')
+```
+
+Aqui lo que se hace es que se cargan las funciones auxiliares (helperFunctions.R); se configuran opciones de salida de RMarkdown (gráficos centrados, sin warnings ni mensajes, guardados en una carpeta específica, alta resolución (300 dpi)) y se fija la codificación UTF-8.
+
+¡¡OJO!!
+echo = FALSE lleva a que el código no se muestre en el informe (no poner a menos que quieras ocultarlo siempre).
+
+# Introduction
+***Contar un poco lo que se hace en este markdown
+En etse primer notebook, patimos del alineamiento realizado con RSEM. A prartir de las cuentas que nos da RSEmM (realmente no son rawCount, el número no es entero) realizamos el preprocesamiento.
+
+A diferencia del notebook anterior, en este notebook eliminamos la muestra 42 (ya vimos en la PCA que era problemática)
+
+Workflow del notebook:
+- Primero cargamos los datos: metadata, rawcounts de RSEM y definimos colores. 
+- Después se empieza el preprocesamiento:
+  1. Se calculan logCPMs (o CPMs) para filtrar
+  2. Se anota
+  3. Se normaliza.
+
+# Carga de datos (loading data)
+### Datos de las muestras (samples metadata preparation)
+```{r}
+samplesMetadata <- read.delim(file = file.path(metadataPath, "FV25 - 12 - overview low-input RNA seq - FINAL.txt"),
+                              header = TRUE, 
+                              sep = "\t", 
+                              #row.names = 1, 
+                              check.names = FALSE)
+
+# Conservar las filas y columnas que nos interesan
+samplesMetadata <- samplesMetadata[0:45, 1:4]
+
+# Modificar nombres de columnas
+colnames(samplesMetadata)[colnames(samplesMetadata) == "Conditions"] <- "microRNA"
+colnames(samplesMetadata)[colnames(samplesMetadata) == "Cell type"] <- "Cell_type"
+colnames(samplesMetadata)[colnames(samplesMetadata) == "Sample NAME"] <- "Samples.ID"
+colnames(samplesMetadata)[colnames(samplesMetadata) == "Comments"] <- "Experiment"
+
+# Crear una nueva columna que se denomine Condition que una Cell_Type y microRNA
+samplesMetadata <- samplesMetadata %>% mutate(
+  microRNA = factor(microRNA, levels = unique(microRNA)),  # Asegúrate del orden
+  Condition = str_c(Cell_type, microRNA, sep = "_")
+)
+
+# Guardar el objeto sampleMetadata como un fichero .txt
+write.table(samplesMetadata, 
+            file = file.path(metadataPath, "sampleMetadata.txt"), 
+                             sep = "\t", 
+                             row.names = FALSE, 
+                             quote = FALSE)
+
+samplesMetadata
+
+# rownames(samplesMetadata) <- samplesMetadata$Samples.ID
+
+# Eliminamos la muestra 42 de sampleMetadata
+samplesMetadata <- samplesMetadata[-42, ]
+
+# Guardar el objeto sin muestra 42 como un fichero .txt
+write.table(samplesMetadata, 
+            file = file.path(metadataPath, "sampleMetadata.without42sample.txt"), 
+                             sep = "\t", 
+                             row.names = FALSE, 
+                             quote = FALSE)
+```
+
+** Explicar porqué quitamos la muestra 42.
+En el análisis anterior (con todas las muestras) vimos que en la PCA esa muetsra se desviaba --> es mejor eliminarla.
+
+En el sampleMetadata tenemos la información de las muestras con las que trabajamos. En este caso tenemos dos tipos celulares principales:
+- cDC1
+- cDC2
+
+Y distintos tratamientos con microRNAs (vectores):
+- En ambos tipos celulares: "EV", "miR-100", "miR-184", "miR-187", "miR-503b"
+- Exclusivo de cDC2: "miR-486" (este microRNA se sobreexpresa en cDC1 por lo que experimentalmente no se conseguió aumentar su expresión en cDC1)
+
+Estas serían las condiciones de nuestro experimento.
+
+#### Guardar
+```{r}
+saveRDS(samplesMetadata, file = file.path(objectsPath, paste0(prefix, ".samplesMetadata.rds")))
+```
+
+### Datos de expresión: getting data from aligment (RSEM)
+```{r}
+## RAW COUNTS (rsem output)
+rawCounts <- as.data.frame(data.table::fread(file = file.path(dataPath, "ALL.GRCm39_113.rsem.genes.results.txt")))
+rownames(rawCounts) <- rawCounts$V1
+rawCounts$V1 <- NULL
+# Eliminamos la muestra 42
+rawCounts <- rawCounts[, !(names(rawCounts) %in% "FT42_miR_100")]
+
+
+## RAW COUNTS (transcipt)
+transcriptRawCounts <- as.data.frame(data.table::fread(file = file.path(dataPath, "ALL.GRCm39_113.rsem.isoforms.results.txt")))
+rownames(transcriptRawCounts) <- transcriptRawCounts$V1
+transcriptRawCounts$V1 <- NULL
+# Eliminamos la muestra 42
+transcriptRawCounts <- transcriptRawCounts[, !(names(transcriptRawCounts) %in% "FT42_miR_100")]
+```
+
+** OJO!! Asgurarse que el orden de rawCounts coincide con el orden en sample.ID de metadata (en mi caso si)
+
+```{r}
+# colnames(rawCounts)
+# samplesMetadata$Samples.ID
+```
+
+
+### Definir los colores para representaciones
+```{r}
+## Colores para muestras individuales
+colorSamples <- hue_pal()(nrow(samplesMetadata))
+names(colorSamples) <- samplesMetadata$Samples.ID
+
+## Colores por CellType
+colorsConditions <- list(
+  Sample = colorSamples,
+  CellType = c(cDC1 = "#79bd7b", cDC2 = "#e07b91"), 
+  microRNA = c(EV = "#cccccc",
+              `miR-100` = "#1f77b4",
+              `miR-184` = "#ff7f0e",
+              `miR-187` = "#2ca02c",
+              `miR-503b` = "#d62728",
+              `miR-486` = "#9467bd"),
+  Experiment = color.list()[1:length(unique(samplesMetadata$Experiment))] %>% 
+    setNames(unique(samplesMetadata$Experiment))
+)
+
+#colores por condition
+colorsConditions$Condition <- setNames(
+  colorRampPalette(brewer.pal(12, "Set3"))(length(unique(samplesMetadata$Condition))),
+  unique(samplesMetadata$Condition)
+)
+```
+
+** color.list() es una función de `helperFunctions.R`
+
+#### Guardar
+```{r}
+saveRDS(colorsConditions, file = file.path(objectsPath, paste0(prefix, ".colorsConditions.rds")))
+```
+
+
+
+# Anotación de los genes (annotations of genes)
+Vamos a probar dos bases de datos diferentes: Biomart y AnnotationDB. Nos quedaremos con la que perdamos un menor número de genes.
+
+### Biomart
+Una interfaz (web y programática, vía R/biomaRt) al sistema Ensembl BioMart, que permite consultar información de genes, transcritos, proteínas, ortólogos, SNPs, etc. La fuente de datos es directamente de Ensembl, con actualizaciones frecuentes (cada release de Ensembl, cada 2-3 meses aprox).
+
+Ventajas:
+- Muy flexible: podemos elegir exactamente qué atributos quieres (GO terms, coordenadas, IDs de otros sistemas como Entrez, Uniprot, RefSeq…).
+- Actualización frecuente → anotaciones recientes.
+- Permite trabajar con múltiples especies fácilmente (en nuestro caso ratón).
+
+Desventajas:
+- Dependencia de internet: si cambia el API o hay problemas en Ensembl, tu script puede fallar.
+- A veces es más lento para grandes consultas.
+- Requiere definir cuidadosamente filtros/atributos (puede ser complejo para usuarios menos experimentados).
+
+GRCm39 --> es el genoma de referencia que se usó para el alineamiento.
+
+```{r}
+## Descargar anotación desde Ensembl (GRCm39 / Ensembl 110)
+
+# Definir ruta donde guardar el archivo RDS
+if (!dir.exists(objectsPath)) dir.create(objectsPath, recursive = TRUE)
+
+# Usar Ensembl 110 (julio 2023) que usa GRCm39
+if (!file.exists(file.path(objectsPath, paste0(prefix, ".bmartDF.rds")))) {
+  ensembl <- useEnsembl(
+    biomart = "genes",
+    dataset = "mmusculus_gene_ensembl",
+    host = "https://jul2023.archive.ensembl.org"  # <- GRCm39 (Ensembl 110)
+  )
+
+# Obtener las anotaciones
+bmartDF <- getBM(
+    attributes = c(
+      "external_gene_name", "hgnc_symbol", "ensembl_gene_id",
+      "ensembl_transcript_id", "gene_biotype", "entrezgene_id",
+      "chromosome_name", "start_position", "end_position",
+      "uniprot_gn_id", "description"
+    ),
+    uniqueRows = TRUE,
+    mart = ensembl
+  )
+
+# Guardar archivo
+  saveRDS(bmartDF, file = file.path(objectsPath, paste0(prefix, ".bmartDF.rds")))
+} else {
+  # Leer archivo previamente guardado
+  bmartDF <- readRDS(file = file.path(objectsPath, paste0(prefix, ".bmartDF.rds")))
+}
+
+```
+
+Descargado dia 31/08/2025 -- lo que hace es que se conecta a Ensembl Biomart (julio 2023, release 110) para bajar anotaciones de genes, y se guarda localmente como .rds.
+
+También puedo coger el archivo que ya tenia generado (dia 07/08/2025).
+
+Otra alternativa si falla: usar el GTF/TSV de Ensembl FTP → mucho más estable.
+
+```{r}
+# Objeto creado (lo que nos hemos bajado)
+bmartDF 
+
+# Chequear cuántos ENSEMBL tienen símbolo
+total_ids_bm <- length(unique(bmartDF$ensembl_gene_id))
+## Aqui checkeamos cuantos emsembl_ID únicos!! esto es importante, probablemente haya muchos repetidos (ej. un mismo emsembl_ID para gen puede tener muchos tráncritos diferentes)
+
+con_symbol_bm <- sum(!is.na(bmartDF$external_gene_name) & bmartDF$external_gene_name != "")
+# Aqui sumamos los que son diferentes de NA y vacíos --> por eso salen muchos más (hay repetidos)
+
+sin_symbol_bm <- sum(is.na(bmartDF$external_gene_name) | bmartDF$external_gene_name == "")
+
+cat("Total ENSEMBL IDs:", total_ids_bm, "\n")
+cat("Con SYMBOL:", con_symbol_bm, "\n")
+cat("Sin SYMBOL:", sin_symbol_bm, "\n")
+
+# Duplicados en SYMBOL
+dup_symbol_count_bm <- sum(duplicated(bmartDF$external_gene_name) & !is.na(bmartDF$external_gene_name))
+
+cat("Duplicados SYMBOL:", dup_symbol_count_bm, "\n")
+
+# Ver cuáles son los duplicados
+dup_symbols_bm <- bmartDF %>%
+    filter(!is.na(external_gene_name)) %>%
+    group_by(external_gene_name) %>%
+    filter(n() > 1) %>%
+    arrange(external_gene_name)
+
+# Mostrar primeros duplicados
+print(head(dup_symbols_bm, 20))
+```
+
+### AnnotationDbi
+Es una infraestructura de Bioconductor que organiza paquetes de anotación precompilados.
+Ejemplos: org.Hs.eg.db (para humano), TxDb.Hsapiens.UCSC.hg38.knownGene, etc. La fuente de datos es NCBI, Ensembl, UCSC, u otras, dependiendo del paquete. Se congelan en versiones estables y se actualizan periódicamente con las releases de Bioconductor.
+
+Ventajas:
+- Reproducibilidad: la versión del paquete siempre dará los mismos resultados (no cambia cada pocos meses como Ensembl).
+- Funciona offline (no dependes de conexión).
+- Integración directa con otras herramientas de Bioconductor (DESeq2, clusterProfiler, AnnotationHub…).
+- Rápido y eficiente para consultas grandes.
+
+Desventajas:
+- Puede estar desactualizado respecto a la última versión de Ensembl/NCBI.
+- Menos flexible en atributos → estás limitado a lo que trae cada paquete.
+- Necesitas instalar paquetes específicos por organismo.
+
+```{r}
+keytypes(org.Mm.eg.db)   
+columns(org.Mm.eg.db)    
+
+# Mapeado del ensembl ID a symbol
+# Debemos tener un vector con ENSEMBL IDs, por ejemplo:
+# genesMetadata$ENSEMBL debe ser un vector de IDs ENSEMBL
+# Aquí lo llamamos "genes"
+
+genes_ID <- rownames(rawCounts)
+
+genes <- mapIds(
+  org.Mm.eg.db,
+  keys = genes_ID,  # vector de ENSEMBL IDs
+  column = "SYMBOL",             # qué información quieres obtener
+  keytype = "ENSEMBL",           # tipo de ID de entrada
+  multiVals = "first"            # en caso de que haya múltiples símbolos por ENSEMBL
+)
+
+# Convertir a dataframe
+genesAnnoDbi <- stack(genes)
+colnames(genesAnnoDbi) <- c("SYMBOL", "ENSEMBL")
+
+# Guardar archivo
+saveRDS(genesAnnoDbi, file = file.path(objectsPath, 
+                                       paste0(prefix, 
+                                              ".genesAnnoDbi.rds")))
+# Leer archivo previamente guardado
+genesAnnoDbi <- readRDS(file = file.path(objectsPath, paste0(prefix, ".genesAnnoDbi.rds")))
+```
+
+```{r}
+# Total de genes con SYMBOL asignado
+sum(!is.na(genesAnnoDbi$SYMBOL))
+
+# Total de ENSEMBL únicos
+length(unique(genesAnnoDbi$ENSEMBL))
+
+# Ver si hay duplicados en SYMBOL
+duplicated_symbols <- genesAnnoDbi$SYMBOL[duplicated(genesAnnoDbi$SYMBOL)]
+
+length(duplicated_symbols)
+
+```
+
+```{r}
+# ¿Cuántos ENSEMBL on únicos? TODOS!!
+length(unique(genesAnnoDbi$ENSEMBL))
+
+# Ver algunos duplicados (opcional)
+genesAnnoDbi[duplicated(genesAnnoDbi$SYMBOL), ]
+```
+
+```{r}
+## Genes duplicados????
+genesAnnoDbi$SYMBOL['Pms2']
+# Taf9
+```
+
+# Preprocesamimento
+## Filtrado de genes con baja/sin expresión
+First, we are going to remove all the genes without expression in any sample because they are useless.
+
+Este paso en realidad no es necesario porque posteriormente haremos filtrados más estrictos, pero así vemos como vamos quitando genes.
+
+```{r}
+## remove genes without expression in any sample
+rawCounts$Alt_ID <- NULL
+rawCountsF <- rawCounts[rowSums(rawCounts) > 1, ]
+## Eliminamos todos los que tengan > o = a 1
+
+cat("=== Original number of genes:\n")
+print(nrow(rawCounts))
+cat("=== Number of genes after filtering:\n")
+print(nrow(rawCountsF))
+cat("=== Expression levels by sample before filtering:\n")
+print(summary(rowSums(rawCounts)))
+cat("=== Expression levels by sample after filtering:\n")
+print(summary(rowSums(rawCountsF)))
+```
+Podemos ver que había 78,298 genes en el conjunto de datos original.
+
+Después de eliminar genes sin expresión (suma de conteos ≤ 1), quedan 38,689 genes. Es decir, casi la mitad de los genes fueron eliminados por no tener expresión significativa.
+
+Respecto a los niveles de expresión antes del filrado, hay genes sin ninguna expresión (Min=0);la mitad de los genes tienen una expresión total de 1 o menos (Median = 1); influenciada por genes altamente expresados (Media = 8,728); algunos genes tienen una expresión extremadamente alta (Máximo = 42,353,365). Esto nos está indicando que que muchos genes tienen expresión muy baja o nula (los que nos quitamos con ese primer filtrado), y unos pocos tienen expresión muy alta.
+
+Respcto a los niveles de expresión después del filtrado, vemos que ya no hay genes con expresión 0 (Mínimo = 1); la expresión típica por gen ha aumentado (Mediana = 71); La media (17,664) también ha aumentado, lo que indica que se han eliminado genes con baja expresión. El gen más expresado sigue siendo el mismo (Máximo = 42,353,365)
+
+**Eliminamos toods los genes que tenga una expresión menor o igual a 1 en TODAS las muestras. Esto es un umbral un poco bajo. De cualquier forma, este paso no es necesario ya que posteriormente haremos más filtrados.
+
+## Tamaño de la librería
+Es la suma total de lecturas (raw counts) que tiene una muestra (sumamos las columnas en este caso).
+Refleja cuántas lecturas secuenciadas se asignaron a genes en esa muestra.
+
+--> Si una muestra tiene un library size bajo, puede tener menos poder estadístico, o ser una muestra con problemas técnicos.
+
+```{r}
+cat("Library sizes:\n")
+cat("=== Mean lib. size", mean(colSums(rawCountsF)) * 1e-6, "\n")
+cat("=== Minimum lib size", min(colSums(rawCountsF)) * 1e-6, "\n")
+cat("=== Maximum lib size", max(colSums(rawCountsF)) * 1e-6, "\n")
+```
+La librería con menor número de lecturas es FT22_miR187 con 7.231304 reads.
+La librería con mayor número de lecturas es FT12_Empty con 20.27516 reads.
+
+```{r, fig.height=10, fig.width=9}
+#Visualizar tamaños de la librería
+dfLibSize <- data.frame(
+  libSize = round(colSums(rawCountsF) * 1e-6, 3),
+  Samples = colnames(rawCountsF),
+  CellType = samplesMetadata$Cell_type,
+  microRNA = samplesMetadata$microRNA,
+  Experiment = samplesMetadata$Experiment
+)
+
+# Generar gráficos
+ggplot(data = dfLibSize, mapping = aes(x = Samples, y = libSize, fill = CellType)) + 
+  geom_bar(stat = "identity", color = "black") + 
+  scale_fill_manual(values = colorsConditions$CellType) + 
+  geom_text(aes(label = libSize), hjust = -0.3, color = "black", size = 2.5) +
+  theme_minimal() + coord_flip() + 
+  ggtitle("Lib. size per sample") +
+  theme(
+    # axis.text.x = element_text(angle = 45, hjust = 1),
+    plot.title = element_text(face = "bold")
+  ) 
+
+ggplot(data = dfLibSize, mapping = aes(x = Samples, y = libSize, fill = microRNA)) + 
+  geom_bar(stat = "identity", color = "black") + 
+  scale_fill_manual(values = colorsConditions$microRNA) + 
+  geom_text(aes(label = libSize), hjust = -0.3, color = "black", size = 2.5) +
+  theme_minimal() + 
+  ggtitle("Lib. size per sample") + coord_flip() + 
+  theme(
+    # axis.text.x = element_text(angle = 45, hjust = 1),
+    plot.title = element_text(face = "bold")
+  ) 
+```
+
+Una vez vistos los tamaños de librería y confirmado que no hay muestras con muy pocas lecturas, usamos los CPMs para filtrar genes con muy baja expresión.
+
+Tan malo es que la libreria tenga muchas lecturas como que tenga pocas lecturas. 
+
+## Filtrado usando CPMs
+**CPMs:** counts per million, or how many counts would I get for a gene if the sample had a library size of 1M (número de lecturas normalizadas por millón de lecturas totales de la muestra). The formula is as follows: 
+
+$$\text{CPM}_i = \dfrac{r_i}{\dfrac{R}{10^6}} = \dfrac{r_i}{R}\cdot 10^6$$
+
+where
+
+$$R = \sum_{j=1}^n r_j$$
+
+and
+
+$$n = number of represented features$$
+Las cpms nos permite comparar entre muestras de distinta profundidad de secuenciación.
+
+```{r}
+##  Cálculo de las cpms
+cpms <- cpm(rawCountsF, normalized.lib.sizes = TRUE, log = FALSE)
+```
+
+- Se calculan los CPMs (counts per million) a partir de la matriz rawCountsF (ya filtrada para remover genes sin expresión).
+- `normalized.lib.sizes` = TRUE → ajusta por tamaño de librería (es lo correcto).
+- `log = FALSE` → mantiene valores en escala lineal que es como se debe hacer el filtrado
+
+```{r}
+# Definición del criterio de filtrado
+cutoff.cpms <- 10
+n.samples <- 2 #ó 3 dependiendo del caso, pero mejor 2
+sum(rowSums(cpms > cutoff.cpms) > n.samples)
+keep.genes <- rowSums(cpms > cutoff.cpms) > n.samples
+```
+Aqui lo que hacemos en definir el criterio de filtrado. En este caso seleccionamos los genes con *CPM>10 en al menos 3 muestras*. 
+
+** Poner 4 en lugar de 3 porque en mi caso tenemos 4 replicas biologias?
+
+¿Por qué?
+- Genes con muy pocas lecturas suelen ser indistinguibles del ruido técnico (errores de secuenciación, asignación incorrecta, etc.).
+- Un umbral como CPM > 10 asegura que el gen tiene una abundancia suficiente para ser considerado biológicamente relevante.
+- Tests estadísticos como los de DESeq2, edgeR o limma-voom pierden poder si hay demasiados genes con conteos muy bajos.
+
+¿Cuánto genes cumplen eta condición? 
+9.212 genes que son los que nos guardamos en keep.genes
+
+Vemos que el número es 9.212 genes, lo cual no es bastante elevado, pero está bien.
+
+```{r}
+table(samplesMetadata$microRNA)
+```
+Para ver el número de muestras por condición. Mir-100 en cDC2 tiene 5 réplicas biológicas (de las cuales hemos eliminado una, por eso pone 4) y mir-486 no tiene en cDC1 (expresión del microRNA elevada de por sí).
+
+Esto es para saber cual es el número de muestras por las que filtrar.
+```{r}
+sum(rowSums(cpms > cutoff.cpms) > 3)
+```
+Si ponemos CPM>10 en al menos 4 muestras (porque tenemos 4 réplicas por microRNA por tipo celular), nos quedaríamos con 9.084 genes.
+
+```{r}
+# Comparar resultados entre métodos de filtrado
+cat("=== Number of original genes:", nrow(rawCounts), "\n")
+cat("=== Number of genes after filtering genes without expression:", nrow(rawCountsF), "\n")
+cat("=== Number of genes kept after filtering out:", sum(keep.genes), "\n")
+```
+
+```{r}
+# Aplicamos el filtrado a los CPMs
+cpmsF <- cpms[keep.genes, ]
+
+length(keep.genes)
+
+#Aplicamos el filtrado a la matriz
+rawCountsFG <- rawCountsF[keep.genes, ]
+```
+
+### Guardar
+```{r}
+saveRDS(rawCountsFG, file = file.path(objectsPath, paste0(prefix, ".rawCountsFG.rds")))
+```
+
+
+## Filtrado por anotación de genes
+### Biomart
+```{r}
+# rawCountsFGA_biomart <- data.frame(
+#   ensembl_gene_id = rownames(rawCountsFG)
+# ) %>%
+#   # as.data.frame() %>%
+#   # rownames_to_column("ensembl_gene_id") %>%<
+#   left_join(bmartDF, by = "ensembl_gene_id", multiple = "first") %>%
+#   filter(!is.na(external_gene_name) & external_gene_name != "")  # Elimina genes sin símbolo
+# 
+# length(unique(rawCountsFGA_biomart$external_gene_name))
+
+BiomartFG <- data.frame(
+  ensembl_gene_id = rownames(rawCountsFG)
+) %>%
+  # as.data.frame() %>%
+  # rownames_to_column("ensembl_gene_id") %>%<
+  left_join(bmartDF, by = "ensembl_gene_id", multiple = "first") %>%
+  filter(!is.na(external_gene_name) & external_gene_name != "")  # Elimina genes sin símbolo
+
+length(unique(BiomartFG$external_gene_name))
+```
+Lo primero que hacemos es crearnos un dataframe con los emsembl.ID filtrados (rawCountFG) de los obtenidos por Biomart.
+
+Vemos que *no hay duplicados* (longitud de BiomartFG es igual a length(unique(BiomartFG$external_gene_name)))
+```{r}
+length(BiomartFG$external_gene_name)
+length(unique(BiomartFG$external_gene_name))
+```
+Conseguimos 9087 genes (hemos perdido 125 genes con la anotación con la base de datos Biomart)
+```{r}
+length(rownames(rawCountsFG))
+length(BiomartFG$external_gene_name)
+```
+¿Cuáles son los genes que hemos perdido?¿Son importantes?
+**Buscarlo
+
+```{r, eval = FALSE}
+# # Agregar duplicados (sumar counts para mismo símbolo)
+# rawCountsFGA_biomart_agg <- rawCountsFGA_biomart %>%
+#   group_by(external_gene_name) %>%
+#   summarise(across(where(is.numeric), sum)) %>%
+#   column_to_rownames("external_gene_name")
+# 
+# # Guardar matriz final
+# saveRDS(rawCountsFGA_biomart_agg, "rawCountsFGA_biomart_agg.rds")
+```
+
+A continuación contruimos la matriz de conteos pero con los símbolos en lugar de con los emsembl_ID.
+
+
+```{r}
+# rawCountsFG.symbol <- rawCountsFG[rawCountsFGA_biomart$ensembl_gene_id, ]
+# rownames(rawCountsFG.symbol) <- rawCountsFGA_biomart$external_gene_name
+# 
+# genemetadata <-rawCountsFGA_biomart
+
+rawCountsFGA_biomart <- rawCountsFG[BiomartFG$ensembl_gene_id, ]
+rownames(rawCountsFGA_biomart) <- BiomartFG$external_gene_name
+
+genemetadata <-BiomartFG
+
+# Guardar en formato .txt
+write.table(genemetadata, 
+            file = file.path(metadataPath, "genemetadata.without42sample.txt"), 
+                             sep = "\t", 
+                             row.names = FALSE, 
+                             quote = FALSE)
+```
+
+#### Guardar
+```{r}
+saveRDS(rawCountsFGA_biomart, file = file.path(objectsPath, paste0(prefix, ".rawCountsFGA_biomart.rds")))
+
+# saveRDS(genemetadata, file = file.path(objectsPath, paste0(prefix, ".genemetadata.rds")))
+
+# Exportar la matriz a un archivo de texto separado por tabuladores
+write.table(rawCountsFGA_biomart,
+            file = "counts_matrix.txt",
+            sep = "\t",          # separador de columnas
+            quote = FALSE,       # no poner comillas a los valores
+            col.names = NA)      # mantener nombres de filas (genes)
+
+```
+
+**Hemos comprobado previamente que no hay duplicados por eso podemos hacer esto sin problema.
+
+```{r}
+# Checkeo de duplicados
+sum(duplicated(rownames(rawCountsFGA_biomart)))
+```
+
+### AnotationDB
+```{r}
+AnotationDB.FG <- data.frame(
+  "ENSEMBL" = rownames(rawCountsFG)
+) %>%
+  # as.data.frame() %>%
+  # rownames_to_column("ensembl_gene_id") %>%<
+  left_join(genesAnnoDbi, by = "ENSEMBL", multiple = "first") %>%
+  filter(!is.na(SYMBOL) & SYMBOL != "")
+
+# length(unique(AnotationDB.FG$SYMBOL))
+```
+Vemos que en este caso conseguimos menos genes (8865) por lo que mejor nos quedamos con Biomart (9087)
+
+Vemos que *hay duplicados* (longitud de BiomartFG es diferente a length(unique(BiomartFG$external_gene_name)))
+```{r}
+length(AnotationDB.FG$SYMBOL)
+length(unique(AnotationDB.FG$SYMBOL))
+```
+Conseguimos 8862 genes únicos (hemos perdido unos 347 genes con la anotación con la base de datos Biomart)
+```{r}
+length(rownames(rawCountsFG))
+length(AnotationDB.FG$SYMBOL)
+```
+
+Como perdemos menos genes con Biomart, será la base de datos que usaremos en el posterior análisis.
+
+# Normalización (TMM)
+Aqui se lleva a cabo la normalización TMM (Trimmed Mean of M-values) con el paquete edgeR para que los raw counts puedan compararse entre muestras con diferentes tamaños de librerías.
+
+Objetivos:
+1. Filtrar genes (opcionalmente).
+2. Crear un objeto DGEList con los conteos y metadatos.
+3. Calcular los factores de normalización TMM.
+4. Visualizar esos factores.
+5. Obtener valores log-CPM (log2-counts per million) y log-TPM.
+
+¿Por qué se usa el TMM?
+- El TMM (Trimmed Mean of M-values) corrige por diferencias en el tamaño efectivo de las bibliotecas de secuenciación (unos samples pueden tener más reads totales que otros).
+- Con TMM, cada muestra recibe un factor de normalización (≠1 implica que esa muestra tiene que ser escalada hacia arriba o abajo).
+- Estos factores se aplican al calcular CPM o logCPM → y ya puedes comparar genes entre muestras.
+
+```{r}
+length(rownames(rawCountsF))
+length(rownames(rawCountsFG))
+length(rownames(rawCountsFGA_biomart))
+```
+Podemos observar que, tras el filtrado de genes poco expresados nos quedamos con 38,689 genes. 
+Tras el filtrado por cpms nos quedamos con 9212 genes y tras la notación nos quedamos con 9087 genes.
+
+Para la nomalización lo primero que tenemos que hacer es crear un objeto *DGEList*. En mi caso vamos a hacer diferentes versiones de la matriz de conteos:
+
+- `DGEfiltData_biomart` → matriz filtrada y anotada con Biomart.
+- `DGEfiltData` → matriz filtrada sin anotación (rawCountsFG).
+- `DGEfiltDataNon` → matriz sin filtrado (rawCountsF filtrado solo por expresión mínima).
+
+### Crar objetos DGEList
+```{r}
+# Crear un objeto DGEList (filtrado): Se contruye un objeto DGEList y se normaliza con TMM 
+
+# --- Biomart ---
+DGEfiltData_biomart <- DGEList(
+  counts = rawCountsFGA_biomart,
+  samples = samplesMetadata,
+  group = samplesMetadata$Condition 
+)
+DGEfiltData_biomart <- calcNormFactors(DGEfiltData_biomart, method = "TMM")
+
+# # AnotationDB
+# DGEfiltData_anotationDB <- DGEList(
+#   counts = rawCountsFGA_AnnDB_agg,
+#   samples = samplesMetadata,
+#   group = samplesMetadata$Condition ## Ver que poner aqui (Group, Condition...)
+# )
+# DGEfiltData_anotationDB <- calcNormFactors(DGEfiltData_anotationDB, method = "TMM")
+
+
+# --- filtrado sin anotar (rawCountFG) ---
+DGEfiltData <- DGEList(
+  counts = rawCountsFG,
+  samples = samplesMetadata,
+  group = samplesMetadata$Condition
+)
+DGEfiltData <- calcNormFactors(DGEfiltData, method = "TMM")
+
+## --- no filtered por cpms (para luego hacer plots) ---
+rawCountsNFG <- rawCountsF[rownames(cpms), ]
+## log-cpm + tmm
+DGEfiltDataNon <- DGEList(
+  counts = rawCountsNFG,
+  samples = samplesMetadata,
+  group = samplesMetadata$Condition
+)
+
+DGEfiltDataNon <- calcNormFactors(DGEfiltDataNon, method = "TMM")
+```
+
+#### Guardar
+```{r}
+saveRDS(rawCountsNFG, file = file.path(objectsPath, paste0(prefix, ".rawCountsNFG.rds")))
+```
+
+
+**Note from edgeR's user guide**: normalization factor below one indicates that a small number of high count genes are monopolizing the sequencing, causing the counts for other genes to be lower than would be usual given the library size. As a result, the library size will be scaled down, analogous to scaling the counts upwards in that library. Conversely, a factor above one scales up the library size, analogous to downscaling the counts.
+
+### Visualización
+```{r, fig.height=9, fig.width=7}
+# Definir colores
+celltypeColors <- c("cDC1" = "#1f77b4", "cDC2" = "#ff7f0e")
+
+conditionColors <- c("EV" = "#cccccc", "miR-100"="#9467bd", "miR-184"="#1f77b4", "miR-187"="#ff7f0e", "miR-503b"="#2ca02c", "miR-486"="#d62728" )  
+
+experimentColors <- c("1st replicate" = "#A6CEE3", "2st replicate" = "#1F78B4", "3st replicate"="#B2DF8A", "4st replicate"="#33A02C", "5st replicate"="#FB9A99")  
+
+# Agrupar en una lista para la anotación
+cols <- list(
+  CellType = celltypeColors,
+  microRNA = colorsConditions$microRNA,
+  Experiment = colorsConditions$Experiment,
+  Condition = colorsConditions$Condition
+)
+```
+
+```{r, fig.height=9, fig.width=7}
+# Biomart
+## Create the heatmap annotation
+ha <- rowAnnotation(
+  CellType = samplesMetadata$Cell_type, 
+  Condition = samplesMetadata$Condition,
+  Experiment = samplesMetadata$Experiment,
+  col = cols
+)
+
+Heatmap(
+  DGEfiltData_biomart$samples[, "norm.factors", drop = FALSE],
+  name = "Norm. factors",
+  row_title = "Samples",
+  row_names_gp = gpar(fontsize = 7),
+  column_title_gp = gpar(fontsize = 11, fontface = "bold"),
+  show_column_names = FALSE,
+  heatmap_width = unit(70, "mm"),
+  column_title = "Norm. factors from TMM model",
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    if(DGEfiltData_biomart$samples[, "norm.factors", drop = FALSE][i, j] < 1) {
+      grid.text(
+        sprintf("%.2f", DGEfiltData_biomart$samples[, "norm.factors", drop = FALSE][i, j]), x, y, 
+        gp = gpar(fontsize = 8, col = "white")
+      )  
+    } else {
+      grid.text(
+        sprintf("%.2f", DGEfiltData_biomart$samples[, "norm.factors", drop = FALSE][i, j]), x, y, 
+        gp = gpar(fontsize = 8, col = "black")
+      )
+    }
+  },
+  right_annotation = ha,
+  border = TRUE
+)
+```
+- Muestras con factor <1 significan que había algunos genes muy dominantes → el resto estaba infrarrepresentado.
+- Factores >1 indican lo contrario.
+- Este paso es solo exploratorio para asegurar que las bibliotecas no están desbalanceadas en exceso.
+
+
+```{r, eval=FALSE, fig.height=9, fig.width=7}
+# Sin anotación 
+## Create the heatmap annotation
+ha <- rowAnnotation(
+  CellType = samplesMetadata$Cell_type, 
+  Condition = samplesMetadata$Condition,
+  Experiment = samplesMetadata$Experiment,
+  col = cols
+)
+
+Heatmap(
+  DGEfiltData$samples[, "norm.factors", drop = FALSE],
+  name = "Norm. factors",
+  row_title = "Samples",
+  row_names_gp = gpar(fontsize = 7),
+  column_title_gp = gpar(fontsize = 11, fontface = "bold"),
+  show_column_names = FALSE,
+  heatmap_width = unit(70, "mm"),
+  column_title = "Norm. factors from TMM model",
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    if(DGEfiltData$samples[, "norm.factors", drop = FALSE][i, j] < 1) {
+      grid.text(
+        sprintf("%.2f", DGEfiltData$samples[, "norm.factors", drop = FALSE][i, j]), x, y, 
+        gp = gpar(fontsize = 8, col = "white")
+      )  
+    } else {
+      grid.text(
+        sprintf("%.2f", DGEfiltData$samples[, "norm.factors", drop = FALSE][i, j]), x, y, 
+        gp = gpar(fontsize = 8, col = "black")
+      )
+    }
+  },
+  right_annotation = ha,
+  border = TRUE
+)
+```
+```{r, eval=FALSE, fig.height=9, fig.width=7}
+# Sin anotación ni filtrado  
+## Create the heatmap annotation
+ha <- rowAnnotation(
+  CellType = samplesMetadata$Cell_type, 
+  Condition = samplesMetadata$Condition,
+  Experiment = samplesMetadata$Experiment,
+  col = cols
+)
+
+Heatmap(
+  DGEfiltDataNon$samples[, "norm.factors", drop = FALSE],
+  name = "Norm. factors",
+  row_title = "Samples",
+  row_names_gp = gpar(fontsize = 7),
+  column_title_gp = gpar(fontsize = 11, fontface = "bold"),
+  show_column_names = FALSE,
+  heatmap_width = unit(70, "mm"),
+  column_title = "Norm. factors from TMM model",
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    if(DGEfiltDataNon$samples[, "norm.factors", drop = FALSE][i, j] < 1) {
+      grid.text(
+        sprintf("%.2f", DGEfiltDataNon$samples[, "norm.factors", drop = FALSE][i, j]), x, y, 
+        gp = gpar(fontsize = 8, col = "white")
+      )  
+    } else {
+      grid.text(
+        sprintf("%.2f", DGEfiltDataNon$samples[, "norm.factors", drop = FALSE][i, j]), x, y, 
+        gp = gpar(fontsize = 8, col = "black")
+      )
+    }
+  },
+  right_annotation = ha,
+  border = TRUE
+)
+```
+
+## Cálculo de cpmTMM y lcpmTMM (log CPMs normalizados por TMM)
+From edgeR guide: This can be calculated by cpm with positive values for prior.count, for example 
+
+logcpm <- cpm(y, log=TRUE)
+
+where y is the normalized DGEList object. This produces a matrix of log2
+counts-per-million (logCPM), with undefined values avoided and the poorly defined log-fold-changes for low counts shrunk towards zero. 
+
+Larger values for prior.count produce stronger moderation of the values for low counts and more shrinkage of the corresponding log-fold-changes.
+The logCPM values can optionally be converted to RPKM or FPKM by subtracting log2 of gene length, see rpkm().
+
+
+```{r, eval=FALSE}
+# # Biomart
+# lcpmTMM_biomart <- cpm(DGEfiltData_biomart, log = TRUE)
+# 
+# # Sin notación + without gene lengths
+# lcpmTMM <- cpm(DGEfiltData, log = TRUE)
+# # using gene lengths
+# # ltpmTMM <- cpm(DGEfiltData, log = TRUE, gene.length = effLengthFV)
+# 
+# # Sin notacion ni filtrar
+# lcpmTMMnon <- cpm(DGEfiltDataNon, log = TRUE)
+# # ltpmTMM <- cpm(DGEfiltData, log = TRUE, gene.length = effLengthFV)
+```
+
+Con ello obtenemos:
+- lcpmTMM: matriz de log-CPM (log2-counts per million normalizado).
+- ltpmTMM: lo mismo, pero ajustado por longitud del gen (log-TPM).
+
+** Comprobar que effLengthFV contiene la longitud exacta de los genes que estamos mirando
+
+```{r, eval=FALSE}
+## cpm
+# Biomart
+cpm_biomart <- cpm(rawCountsFGA_biomart, log = FALSE)  # CPM sin normalizar sin log
+lcpm_biomart <- cpm(rawCountsFGA_biomart, log = TRUE) # CPM sin normalizar con log
+
+# Sin notación
+cpm_sin_notacion <- cpm(rawCountsFG, log = FALSE)
+lcpm_sin_notacion <- cpm(rawCountsFG, log = TRUE)
+
+# Sin notación no filtrado
+cpmNon_sin_notacion <- cpm(rawCountsF, log = FALSE)
+lcpmNon_sin_notacion <- cpm(rawCountsF, log = TRUE)
+```
+
+#### Guardar sin normalizar
+```{r}
+saveRDS(cpm_biomart, file = file.path(objectsPath, paste0(prefix, ".cpm_biomart.rds")))
+saveRDS(lcpm_biomart, file = file.path(objectsPath, paste0(prefix, ".lcpm_biomart.rds")))
+
+saveRDS(cpm_sin_notacion, file = file.path(objectsPath, paste0(prefix, ".cpm_sin_notacion.rds")))
+saveRDS(lcpm_sin_notacion, file = file.path(objectsPath, paste0(prefix, ".lcpm_sin_notacion.rds")))
+
+saveRDS(cpmNon_sin_notacion, file = file.path(objectsPath, paste0(prefix, ".cpmNon_sin_notacion.rds")))
+saveRDS(lcpmNon_sin_notacion, file = file.path(objectsPath, paste0(prefix, ".lcpmNon_sin_notacion.rds")))
+```
+
+
+En este caso se usa solo el tamaño total de la librería (library size).
+No aplica los factores TMM, por lo que no corrige diferencias en composición de librería.
+Sirve si quieres un cálculo rápido o exploratorio, pero no es la versión recomendada para downstream (PCA, clustering, DEG).
+
+Lo que se recomienda es hacerlo a partir del DEGlist creado
+```{r}
+## cpm 
+# Biomart
+cpmTMM_biomart <- cpm(DGEfiltData_biomart, log = FALSE)  # CPM normalizado sin log
+lcpmTMM_biomart <- cpm(DGEfiltData_biomart, log = TRUE) # CPM normalizado con log
+
+# Sin notación si filtrado
+cpmTMM <- cpm(DGEfiltData, log = FALSE)
+lcpmTMM <- cpm(DGEfiltData, log = TRUE) 
+
+# Sin notación no filtrado
+cpmTMMnon <- cpm(DGEfiltDataNon, log = FALSE)
+lcpmTMMnon <- cpm(DGEfiltDataNon, log = TRUE)
+```
+
+En este caso se usa library size + factores TMM y sería la forma correcta para comparaciones entre muestras
+
+Esto es lo que normalmente se guarda para PCA, heatmaps, clustering y como input a limma-voom.
+
+```{r, eval=FALSE}
+# # Guardar los objetos
+# saveRDS(cpmTMM_biomart, file = file.path(objectsPath, "cpmTMM_biomart.rds"))
+# 
+# saveRDS(lcpmTMM_biomart, file = file.path(objectsPath, "lcpmTMM_biomart.rds"))
+```
+
+
+### Guardar normalizados
+```{r}
+saveRDS(cpmTMM_biomart, file = file.path(objectsPath, paste0(prefix, ".cpmTMM_biomart.rds")))
+saveRDS(lcpmTMM_biomart, file = file.path(objectsPath, paste0(prefix, ".lcpmTMM_biomart.rds")))
+
+saveRDS(cpmTMM, file = file.path(objectsPath, paste0(prefix, ".cpmTMM.rds")))
+saveRDS(lcpmTMM, file = file.path(objectsPath, paste0(prefix, ".lcpmTMM.rds")))
+
+saveRDS(cpmTMMnon, file = file.path(objectsPath, paste0(prefix, ".cpmTMMNon.rds")))
+saveRDS(lcpmTMMnon, file = file.path(objectsPath, paste0(prefix, ".lcpmTMMNon.rds")))
+```
+
+
+## Density plots
+Se generan density plots de los valores de log-CPM antes y después del filtrado de los genes para evaluar la normalización y el filtrado (ver si hay sesgos por condición, tipo celular o lote).
+
+### Sin notación 
+```{r, fig.width=12, fig.height=4}
+# Density plot para microRNA
+par(mfrow = c(1, 2), mar = c(4.1, 4.1, 1.4, 1.8), mgp = c(2.1, 1, 0))
+
+plotDensities2(
+  lcpmTMMnon, title = "A. log-CPMs before filtering", ylim = 0.60,
+  xlab = "log-CPM", cols = colorsConditions$microRNA[samplesMetadata$microRNA]
+)
+
+## hace el objeto lcpmTMMnon
+
+plotDensities2(
+  lcpmTMM, title = "B. log-CPMs after filtering",
+  xlab = "log-CPM", cols = colorsConditions$microRNA[samplesMetadata$microRNA]
+)
+
+legend("topright", legend = names(colorsConditions$microRNA),
+       fill = colorsConditions$microRNA, cex=0.8)
+```
+
+Se usa la función plotDensities2() para dibujar la distribución de expresión (log-CPM) de cada muestra. Cada muestra se representa como una línea en el gráfico. El color de cada línea depende de una variable de interés (en este el microRNA, en el siguiente el tipo celular y, por último el batch/lote en el tercero.
+
+Se comparan dos versiones:
+- **lcpmTMMnon**: log-CPM antes de filtrar genes (solo filtrado por genes de baja densidad (<1 raw count)).
+- **lcpmTMM**: log-CPM después del filtrado (después del filtrado de genes de baja densidad y del filtrado de genes por CPM. Filtramos por CPM>10 en al menos 3 muestras).
+
+
+```{r, fig.width=12, fig.height=4}
+# Density plot para tipo celular
+par(mfrow = c(1, 2), mar = c(4.1, 4.1, 1.4, 1.8), mgp = c(2.1, 1, 0))
+
+plotDensities2(lcpmTMMnon, title = "A. log-CPMs before filtering",
+               ylim = 0.60,
+               xlab = "log-CPM",
+               cols = colorsConditions$CellType[samplesMetadata$Cell_type])
+
+plotDensities2(lcpmTMM, title = "B. log-CPMs after filtering",
+               xlab = "log-CPM", 
+               cols = colorsConditions$CellType[samplesMetadata$Cell_type])
+
+legend("topright", 
+       legend = names(colorsConditions$CellType),
+       fill = colorsConditions$CellType, 
+       cex=0.8)
+```
+
+```{r, fig.width=12, fig.height=4}
+# Density plot para batch/lote
+par(mfrow = c(1, 2), mar = c(4.1, 4.1, 1.4, 1.8), mgp = c(2.1, 1, 0))
+
+plotDensities2(lcpmTMMnon, title = "A. log-CPMs before filtering",
+               ylim = 0.60,
+               xlab = "log-CPM",
+               cols = colorsConditions$Experiment[samplesMetadata$Experiment])
+
+plotDensities2(lcpmTMM, title = "B. log-CPMs after filtering",
+               xlab = "log-CPM", 
+               cols = colorsConditions$Experiment[samplesMetadata$Experiment])
+
+legend("topright", 
+       legend = names(colorsConditions$Experiment),
+       fill = colorsConditions$Experiment, 
+       cex=0.8)
+```
+
+```{r, fig.width=12, fig.height=4}
+# Density plot para condicion
+par(mfrow = c(1, 2), mar = c(4.1, 4.1, 1.4, 1.8), mgp = c(2.1, 1, 0))
+
+plotDensities2(lcpmTMMnon, title = "A. log-CPMs before filtering",
+               ylim = 0.60,
+               xlab = "log-CPM",
+               cols = colorsConditions$Condition[samplesMetadata$Condition])
+
+plotDensities2(lcpmTMM, title = "B. log-CPMs after filtering",
+               xlab = "log-CPM", 
+               cols = colorsConditions$Condition[samplesMetadata$Condition])
+
+legend("topright", 
+       legend = names(colorsConditions$Condition),
+       fill = colorsConditions$Condition, 
+       cex=0.8)
+```
+
+```{r, fig.width=12, fig.height=4}
+# Density plot para muestra
+par(mfrow = c(1, 2), mar = c(4.1, 4.1, 1.4, 1.8), mgp = c(2.1, 1, 0))
+
+plotDensities2(lcpmTMMnon, title = "A. log-CPMs before filtering",
+               ylim = 0.60,
+               xlab = "log-CPM",
+               cols = colorsConditions$Sample[samplesMetadata$Samples.ID])
+
+plotDensities2(lcpmTMM, title = "B. log-CPMs after filtering",
+               xlab = "log-CPM", 
+               cols = colorsConditions$Sample[samplesMetadata$Samples.ID])
+
+legend("topright", 
+       legend = names(colorsConditions$Sample),
+       fill = colorsConditions$Sample, 
+       cex=0.3)
+```
+
+Estos gráficos te permiten detectar problemas como:
+- Densidades desalineadas (posible problema de normalización).
+- Lotes con distribuciones distintas (batch effect).
+- Condiciones que dominan en cantidad de expresión (puede indicar sesgo biológico o técnico).
+
+### Biomart 
+```{r, fig.width=12, fig.height=4}
+# Density plot para microRNA
+par(mfrow = c(1, 2), mar = c(4.1, 4.1, 1.4, 1.8), mgp = c(2.1, 1, 0))
+
+plotDensities2(
+  lcpmTMMnon, title = "A. log-CPMs before filtering", ylim = 0.60,
+  xlab = "log-CPM", cols = colorsConditions$microRNA[samplesMetadata$microRNA]
+)
+
+## hace el objeto lcpmTMMnon
+
+plotDensities2(
+  lcpmTMM_biomart, title = "B. log-CPMs after filtering",
+  xlab = "log-CPM", cols = colorsConditions$microRNA[samplesMetadata$microRNA]
+)
+
+legend("topright", legend = names(colorsConditions$microRNA),
+       fill = colorsConditions$microRNA, cex=0.8)
+```
+```{r, fig.width=12, fig.height=4}
+# Density plot para tipo celular
+par(mfrow = c(1, 2), mar = c(4.1, 4.1, 1.4, 1.8), mgp = c(2.1, 1, 0))
+
+plotDensities2(lcpmTMMnon, title = "A. log-CPMs before filtering",
+               ylim = 0.60,
+               xlab = "log-CPM",
+               cols = colorsConditions$CellType[samplesMetadata$Cell_type])
+
+plotDensities2(lcpmTMM_biomart, title = "B. log-CPMs after filtering",
+               xlab = "log-CPM", 
+               cols = colorsConditions$CellType[samplesMetadata$Cell_type])
+
+legend("topright", 
+       legend = names(colorsConditions$CellType),
+       fill = colorsConditions$CellType, 
+       cex=0.8)
+```
+
+```{r, fig.width=12, fig.height=4}
+# Density plot para batch/lote
+par(mfrow = c(1, 2), mar = c(4.1, 4.1, 1.4, 1.8), mgp = c(2.1, 1, 0))
+
+plotDensities2(lcpmTMMnon, title = "A. log-CPMs before filtering",
+               ylim = 0.60,
+               xlab = "log-CPM",
+               cols = colorsConditions$Experiment[samplesMetadata$Experiment])
+
+plotDensities2(lcpmTMM_biomart, title = "B. log-CPMs after filtering",
+               xlab = "log-CPM", 
+               cols = colorsConditions$Experiment[samplesMetadata$Experiment])
+
+legend("topright", 
+       legend = names(colorsConditions$Experiment),
+       fill = colorsConditions$Experiment, 
+       cex=0.8)
+```
+
+```{r, fig.width=12, fig.height=4}
+# Density plot para condicion
+par(mfrow = c(1, 2), mar = c(4.1, 4.1, 1.4, 1.8), mgp = c(2.1, 1, 0))
+
+plotDensities2(lcpmTMMnon, title = "A. log-CPMs before filtering",
+               ylim = 0.60,
+               xlab = "log-CPM",
+               cols = colorsConditions$Condition[samplesMetadata$Condition])
+
+plotDensities2(lcpmTMM_biomart, title = "B. log-CPMs after filtering",
+               xlab = "log-CPM", 
+               cols = colorsConditions$Condition[samplesMetadata$Condition])
+
+legend("topright", 
+       legend = names(colorsConditions$Condition),
+       fill = colorsConditions$Condition, 
+       cex=0.8)
+```
+
+```{r, fig.width=12, fig.height=4}
+# Density plot para muestra
+par(mfrow = c(1, 2), mar = c(4.1, 4.1, 1.4, 1.8), mgp = c(2.1, 1, 0))
+
+plotDensities2(lcpmTMMnon, title = "A. log-CPMs before filtering",
+               ylim = 0.60,
+               xlab = "log-CPM",
+               cols = colorsConditions$Sample[samplesMetadata$Sample])
+
+plotDensities2(lcpmTMM_biomart, title = "B. log-CPMs after filtering",
+               xlab = "log-CPM", 
+               cols = colorsConditions$Sample[samplesMetadata$Sample])
+
+legend("topright", 
+       legend = names(colorsConditions$Sample),
+       fill = colorsConditions$Sample, 
+       cex=0.3)
+```
+
+## Visualización de los valores de expresión génica por boxplots
+Se generan distintos tipos de gráficos de tipo boxplot para visualizar la distribución de los valores de expresión génica (raw counts, CPM, log-CPM, TMM+logCPM), agrupados o coloreados por condiciones experimentales como:
+- Condition (e.g., “EV”, “miR-146a”…)
+- Experiment (lote)
+- Cell_type
+- Sample o Tube_Code
+
+### Sin notación
+#### Boxplots individuales
+```{r, fig.height=5, fig.width=8}
+## Boxplot individual para microRNA
+# png(filename = "boxplot.microRNA.without42sample.logcpmTMM.png", width = 7, height = 5, units = "in", res = 200)
+
+boxplot(lcpmTMM, 
+        col = colorsConditions$microRNA[samplesMetadata$microRNA],
+        cex.axis = 0.7,
+        las = 2, 
+        main = "C. Log-CPM + TMM", 
+        cex.main = 0.9, 
+        xaxt='n'
+)
+
+abline(h = median(lcpmTMM), col="blue")
+
+# dev.off()
+
+# png(filename = "boxplot.microRNA.without42sample.logcpm.png", width = 7, height = 5, units = "in", res = 200)
+
+boxplot(lcpm_sin_notacion, 
+        col = colorsConditions$microRNA[samplesMetadata$microRNA],
+        cex.axis = 0.7,
+        las = 2, 
+        main = "C. Log-CPM", 
+        cex.main = 0.9, 
+        xaxt='n'
+)
+
+abline(h = median(lcpm_sin_notacion), col="blue")
+
+# dev.off()
+```
+Vemos que se grafico un boxplot para cada muestra basado en los valores de log-CPM (lcpmTMM), coloreado según su condición.
+
+```{r, fig.height=5, fig.width=8}
+## Boxplots individual para Experiment
+
+# png(filename = "boxplot.experiment.without42sample.logcpmTMM.png", width = 7, height = 5, units = "in", res = 200)
+
+boxplot(lcpmTMM, 
+        col = colorsConditions$Experiment[samplesMetadata$Experiment],
+        cex.axis = 0.7, 
+        las = 2, 
+        main = "C. Log-CPM + TMM", 
+        cex.main = 0.9, 
+        xaxt='n'
+)
+
+abline(h = median(lcpmTMM), col="blue")
+
+# dev.off()
+
+# png(filename = "boxplot.experiment.without42sample.logcpm.png", width = 7, height = 5, units = "in", res = 200)
+
+boxplot(lcpm_sin_notacion, 
+        col = colorsConditions$Experiment[samplesMetadata$Experiment],
+        cex.axis = 0.7, 
+        las = 2, 
+        main = "C. Log-CPM", 
+        cex.main = 0.9, 
+        xaxt='n'
+)
+
+abline(h = median(lcpm_sin_notacion), col="blue")
+
+# dev.off()
+```
+
+```{r, fig.height=5, fig.width=8}
+## Boxplots individual para Condition
+
+# png(filename = "boxplot.condition.without42sample.logcpmTMM.png", width = 7, height = 5, units = "in", res = 200)
+
+boxplot(lcpmTMM, 
+        col = colorsConditions$Condition[samplesMetadata$Condition],
+        cex.axis = 0.7, 
+        las = 2, 
+        main = "C. Log-CPM", 
+        cex.main = 0.9, 
+        xaxt='n'
+)
+
+abline(h = median(lcpmTMM), col="blue")
+
+# dev.off()
+
+# png(filename = "boxplot.condition.without42sample.logcpm.png", width = 7, height = 5, units = "in", res = 200)
+
+boxplot(lcpm_sin_notacion, 
+        col = colorsConditions$Condition[samplesMetadata$Condition],
+        cex.axis = 0.7, 
+        las = 2, 
+        main = "C. Log-CPM", 
+        cex.main = 0.9, 
+        xaxt='n'
+)
+
+abline(h = median(lcpm_sin_notacion), col="blue")
+
+# dev.off()
+```
+
+#### Composición de múltiples boxplots en un solo panel
+Primero se crea una cuadrícula 2x2 y depués se dibujan 4 boxplots:
+- Raw counts (sin normalizar)
+- CPM
+- Log-CPM
+- TMM + log-CPM
+Cada uno de ellos coloreados por una variable diferente
+
+```{r, fig.width=10, fig.height=6}
+par(mfrow = c(2, 2), 
+    mar = c(1.1, 4.1, 1.4, 1.8), 
+    mgp = c(1.1, 1, 0))
+
+boxplot(rawCountsFG,
+        col = colorsConditions$Sample[samplesMetadata$Condition],
+        cex.axis = 0.7, 
+        las = 2, 
+        main = "A. Raw counts", 
+        cex.main = 0.9, 
+        xaxt='n'
+)
+legend("topright", 
+       legend = names(colorsConditions$Sample),
+       fill = colorsConditions$Sample, 
+       cex=0.3)
+
+boxplot(cpm_sin_notacion, 
+        col = colorsConditions$CellType[samplesMetadata$Cell_type],
+        cex.axis = 0.7, 
+        las = 2, 
+        main = "B. CPM", 
+        cex.main = 0.9, 
+        xaxt='n'
+)
+legend("topright", legend = names(colorsConditions$CellType),
+       fill = colorsConditions$CellType, cex=0.8)
+
+boxplot(lcpm_sin_notacion, 
+        col = colorsConditions$microRNA[samplesMetadata$microRNA],
+        cex.axis = 0.7, 
+        las = 2, 
+        main = "C. Log-CPM", 
+        cex.main = 0.9, 
+        xaxt='n'
+)
+abline(h = median(lcpm_sin_notacion), col="blue")
+
+
+boxplot(lcpmTMM, 
+        col = colorsConditions$microRNA[samplesMetadata$microRNA],
+        cex.axis = 0.7, 
+        las = 2, 
+        main = "D. TMM + log-CPM", 
+        cex.main = 0.9, 
+        xaxt='n'
+)
+
+abline(h = median(lcpmTMM), col="blue")
+```
+Vemos que la normalización si es importante en este caso
+
+Con estos gráficos podemos deetar:
+- Muestras atípicas (outliers)
+- Posibles efectos de lote
+- Fallos en normalización
+- Cambios en distribución al pasa de CPM --> log --> TMM
+
+### Biomart
+#### Boxplots individuales
+```{r, fig.height=5, fig.width=8}
+## Boxplot individual para microRNA
+# png(filename = "boxplot.microRNA.without42sample.png", width = 7, height = 5, units = "in", res = 200)
+
+boxplot(lcpmTMM_biomart, 
+        col = colorsConditions$microRNA[samplesMetadata$microRNA],
+        cex.axis = 0.7,
+        las = 2, 
+        main = "C. Log-CPM + TMM", 
+        cex.main = 0.9, 
+        xaxt='n'
+)
+
+abline(h = median(lcpmTMM_biomart), col="blue")
+
+# dev.off()
+```
+Vemos que se grafico un boxplot para cada muestra basado en los valores de log-CPM (cpmLogCountsF1), coloreado según su condición.
+
+```{r, fig.height=5, fig.width=8}
+## Boxplots individual para Experiment
+
+# png(filename = "boxplot.experiment.without42sample.png", width = 7, height = 5, units = "in", res = 200)
+
+boxplot(lcpmTMM_biomart, 
+        col = colorsConditions$Experiment[samplesMetadata$Experiment],
+        cex.axis = 0.7, 
+        las = 2, 
+        main = "C. Log-CPM + TMM", 
+        cex.main = 0.9, 
+        xaxt='n'
+)
+
+abline(h = median(lcpmTMM_biomart), col="blue")
+
+# dev.off()
+```
+
+```{r, fig.height=5, fig.width=8}
+## Boxplots individual para Condition
+
+# png(filename = "boxplot.condition.without42sample.png", width = 7, height = 5, units = "in", res = 200)
+
+boxplot(lcpmTMM_biomart, 
+        col = colorsConditions$Condition[samplesMetadata$Condition],
+        cex.axis = 0.7, 
+        las = 2, 
+        main = "C. Log-CPM + TMM", 
+        cex.main = 0.9, 
+        xaxt='n'
+)
+
+abline(h = median(lcpmTMM_biomart), col="blue")
+
+# dev.off()
+```
+
+#### Composición de múltiples boxplots en un solo panel
+Primero se crea una cuadrícula 2x2 y depués se dibujan 4 boxplots:
+- Raw counts (sin normalizar)
+- CPM
+- Log-CPM
+- TMM + log-CPM
+Cada uno de ellos coloreados por una variable diferente
+
+```{r, fig.width=10, fig.height=6}
+par(mfrow = c(2, 2), 
+    mar = c(1.1, 4.1, 1.4, 1.8), 
+    mgp = c(1.1, 1, 0))
+
+boxplot(rawCountsFGA_biomart, ## Comprobar esto!!
+        col = colorsConditions$Sample[samplesMetadata$Condition],
+        cex.axis = 0.7, 
+        las = 2, 
+        main = "A. Raw counts", 
+        cex.main = 0.9, 
+        xaxt='n'
+)
+legend("topright", 
+       legend = names(colorsConditions$Sample),
+       fill = colorsConditions$Sample, 
+       cex=0.3)
+
+boxplot(cpm_biomart, 
+        col = colorsConditions$CellType[samplesMetadata$Cell_type],
+        cex.axis = 0.7, 
+        las = 2, 
+        main = "B. CPM", 
+        cex.main = 0.9, 
+        xaxt='n'
+)
+legend("topright", legend = names(colorsConditions$CellType),
+       fill = colorsConditions$CellType, cex=0.8)
+
+boxplot(lcpm_biomart, 
+        col = colorsConditions$microRNA[samplesMetadata$microRNA],
+        cex.axis = 0.7, 
+        las = 2, 
+        main = "C. Log-CPM", 
+        cex.main = 0.9, 
+        xaxt='n'
+)
+abline(h = median(lcpm_biomart), col="blue")
+
+
+boxplot(lcpmTMM_biomart, 
+        col = colorsConditions$microRNA[samplesMetadata$microRNA],
+        cex.axis = 0.7, 
+        las = 2, 
+        main = "D. TMM + log-CPM", 
+        cex.main = 0.9, 
+        xaxt='n'
+)
+
+abline(h = median(lcpmTMM_biomart), col="blue")
+```
+
+# PCA (Principal Component Analysis)
+El análisis de componentes principales (PCA) se usa aquí para explorar las fuentes de variación en tu conjunto de datos de expresión génica (lcpmTMM sin notacion o lcpmTMM_biomart con notación). Se genera una serie de gráficos que muestran cómo se agrupan las muestras según diferentes metadatos (como condición, tipo celular, batch, etc.).
+
+Los pasos que se hacen son:
+Se calcula un PCA con toda la matriz lcpmTMM y se prueban diferentes configuraciones de prcomp:
+
+- con o sin escalado (scale.)
+- con o sin centrado (center)
+- usando diferentes PCs (PC1-PC2, PC1-PC3, PC2-PC3, etc.)
+
+Después, se hacen gráficos coloreando por distintos factores:
+
+condición (Condition)
+microRNA (microRNA)
+tipo celular (Cell_type)
+batch / experimento (Experiment)
+en algunos casos también por muestra (Samples.ID)
+
+## Considering all genes
+This PCA is considering all genes:
+* First source of variability is cell type
+* MicroRNA is not a big source of variability
+* There is some batch effect --> corrección con combat para hacer PCA??
+
+### Sin notación (lcpmTMM)
+El escalado es dividir entre la desviación y el centrado es restar la media.
+
+#### Escalado, no centrado
+```{r, eval=FLASE, fig.width=14, fig.height=9.5}
+## using correlations instead of covariance: No escalado y si centrado (se hace con la función scale)
+
+PCAall <- prcomp(scale(t(lcpmTMM)), scale. = FALSE, center = FALSE)
+
+p1 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$Condition),
+  palette = colorsConditions$Condition, 
+  legend.col = "Condition",
+  title = "PCA by condition", 
+  point.size = 5
+)
+p2 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$microRNA),
+  palette = colorsConditions$microRNA, 
+  legend.col = "microRNA",
+  title = "PCA by microRNA",
+  point.size = 5
+)
+p3 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$Cell_type),
+  # shape.points = as.factor(samplesMetadataInt$Time),
+  palette = colorsConditions$CellType, 
+  legend.col = "Cell type",
+  title = "PCA by cell type",
+  point.size = 5
+)
+p4 <- plotPCA2(
+PCAall, col.points = as.factor(samplesMetadata$Experiment),
+  palette = colorsConditions$Experiment, 
+  legend.col = "Batch",
+  title = "PCA by batch",
+point.size = 3
+)
+pt <- ggarrange(
+  plotlist = list(p1, p2, p3, p4), 
+  labels = LETTERS[1:4],
+  ncol = 2, nrow = 2
+)
+
+annotate_figure(
+  pt, 
+  top = text_grob("Using correlation matrix (with scaling)", face = "bold", size = 14)
+)
+```
+
+#### Escalado y centrado
+```{r, fig.width=14, fig.height=9.5}
+## using correlations instead of covariance
+PCAall <- prcomp(t(lcpmTMM), scale. = TRUE) ## IMPORTANTE EL ESCALADO!!
+
+p1 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$Condition),
+  palette = colorsConditions$Condition, 
+  legend.col = "Condition",
+  title = "PCA by condition"
+)
+p2 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$microRNA),
+  palette = colorsConditions$microRNA, 
+  legend.col = "microRNA",
+  title = "PCA by microRNA"
+)
+p3 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$Cell_type),
+  # shape.points = as.factor(samplesMetadataInt$Time),
+  palette = colorsConditions$CellType, 
+  legend.col = "Cell type",
+  title = "PCA by cell type"
+)
+p4 <- plotPCA2(
+PCAall, col.points = as.factor(samplesMetadata$Experiment),
+  palette = colorsConditions$Experiment, 
+  legend.col = "Batch",
+  title = "PCA by batch"
+)
+pt <- ggarrange(
+  plotlist = list(p1, p2, p3, p4), 
+  labels = LETTERS[1:4],
+  ncol = 2, nrow = 2
+)
+
+annotate_figure(
+  pt, 
+  top = text_grob("Using correlation matrix (with scaling)", face = "bold", size = 14)
+)
+```
+
+```{r, fig.width=14, fig.height=9.5}
+## using correlations instead of covariance
+PCAall <- prcomp(t(lcpmTMM), scale. = TRUE, center = TRUE) # scale es importante, sobre todo en sc-RNA
+
+p1 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$Samples.ID),
+  palette = colorsConditions$Sample, 
+  legend.col = "Sample",
+  title = "PCA by sample"
+)
+p2 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$microRNA),
+  palette = colorsConditions$microRNA, 
+  legend.col = "miCroRNA",
+  title = "PCA by microRNA"
+)
+p3 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$Cell_type),
+  # shape.points = as.factor(samplesMetadataInt$Time),
+  palette = colorsConditions$CellType, 
+  legend.col = "Cell type",
+  title = "PCA by cell type"
+)
+p4 <- plotPCA2(
+PCAall, col.points = as.factor(samplesMetadata$Experiment),
+  palette = colorsConditions$Experiment, 
+  legend.col = "Batch",
+  title = "PCA by batch"
+)
+pt <- ggarrange(
+  plotlist = list(p1, p2, p3, p4), 
+  labels = LETTERS[1:4],
+  ncol = 2, nrow = 2
+)
+
+aa <- annotate_figure(
+  pt, 
+  top = text_grob("Using correlation matrix (with scaling)", face = "bold", size = 14)
+)
+aa
+```
+
+
+```{r, eval = FALSE}
+# ggsave(filename = file.path(reportsPath, "pca.cond.without42sample.png"), plot = aa, width = 12, height = 7.5)
+```
+
+PC1 = 35.7% de la varianza explicada
+PC2 = 9.9% de la varianza explicada
+
+En total, estas dos componentes resumen 45.6% de la variabilidad de los datos.
+La matriz de correlación con escalado nos indica que todas las variables (genes) fueron centradas y escaladas (es un Z-score), lo que evita que unos pocos genes muy variables dominen el PCA.
+
+**A. PCA por muestra (Sample ID)**
+- Cada punto representa una muestra individual (FT01, FT02, …).
+- No se observa una agrupación clara por muestra en sí.
+
+**PCA por microRNA**
+- Coloreando por microRNA (miR-503b, miR-100, miR-184, miR-187, miR-486).
+- No se aprecia una separación clara de los grupos por microRNA.
+
+Conclusión: los microRNAs no son la principal fuente de variación global en estos datos de expresión.
+
+**PCA por tipo celular**
+- Verde = cDC1, rosa = cDC2.
+- Separación muy marcada a lo largo de PC1 (35.7%). Por tanto, el tipo celular es la principal fuente de variación en el dataset → las cDC1 y cDC2 tienen perfiles de expresión muy distintos.
+
+**PCA por lote experimental (Batch)**
+- Coloreando por replicado (1º a 5º).
+- Se observa que dentro de cada grupo de tipo celular, hay cierta subestructuración por batch.
+- Presencia de efecto de lote (batch effect) → es decir, además del tipo celular, las diferencias técnicas entre replicados también contribuyen a la variabilidad (probablemente reflejado en PC2 o PCs siguientes). -> tendremo que corregir por batch en el contraste.
+
+corregir por batch la PCA con combat??
+
+Conclusiones:
+- El tipo celular (cDC1 vs cDC2) es la principal fuente de variación, explicada sobre todo por PC1 (35.7%).
+- El microRNA no explica la variación global → su efecto es mucho más sutil y no se ve reflejado en las primeras PCs.
+- El batch/replicado tiene un efecto visible → dentro de cada tipo celular, hay separación parcial por lote. Esto sugiere que sería recomendable aplicar una corrección por batch (ej. ComBat, removeBatchEffect de limma) antes de análisis diferenciales.
+- La PC2 (9.9%) no separa los tipos celulares (eso lo hace PC1).
+- Es posible que PC2 esté capturando en parte el efecto de batch o variaciones técnicas.
+
+```{r, fig.width=14, fig.height=9.5}
+## using correlations instead of covariance
+PCAall <- prcomp(t(lcpmTMM), scale. = TRUE, center = TRUE)
+
+p1 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$Condition),
+  palette = colorsConditions$Condition, pcs = c(1, 3),
+  legend.col = "Condition",
+  title = "PCA by condition"
+)
+p2 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$microRNA),
+  palette = colorsConditions$microRNA, pcs = c(1, 3),
+  legend.col = "microRNA",
+  title = "PCA by microRNA"
+)
+p3 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$Cell_type),
+  # shape.points = as.factor(samplesMetadataInt$Time),
+  palette = colorsConditions$CellType, pcs = c(1, 3),
+  legend.col = "Cell type",
+  title = "PCA by cell type"
+)
+p4 <- plotPCA2(
+PCAall, col.points = as.factor(samplesMetadata$Experiment),
+  palette = colorsConditions$Experiment, pcs = c(1, 3),
+  legend.col = "Batch",
+  title = "PCA by batch"
+)
+pt <- ggarrange(
+  plotlist = list(p1, p2, p3, p4), 
+  labels = LETTERS[1:4],
+  ncol = 2, nrow = 2
+)
+
+aa <- annotate_figure(
+  pt, 
+  top = text_grob("Using correlation matrix (with scaling)", face = "bold", size = 14)
+)
+aa
+```
+
+
+```{r, fig.width=14, fig.height=9.5}
+## using correlations instead of covariance
+PCAall <- prcomp(t(lcpmTMM), scale. = TRUE, center = TRUE)
+
+p1 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$Condition),
+  palette = colorsConditions$Condition, pcs = c(2, 3),
+  legend.col = "Condition",
+  title = "PCA by condition"
+)
+p2 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$microRNA),
+  palette = colorsConditions$microRNA, pcs = c(2, 3),
+  legend.col = "microRNA",
+  title = "PCA by microRNA"
+)
+p3 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$Cell_type),
+  # shape.points = as.factor(samplesMetadataInt$Time),
+  palette = colorsConditions$CellType, pcs = c(2, 3),
+  legend.col = "Cell type",
+  title = "PCA by cell type"
+)
+p4 <- plotPCA2(
+PCAall, col.points = as.factor(samplesMetadata$Experiment),
+  palette = colorsConditions$Experiment, pcs = c(2, 3),
+  legend.col = "Batch",
+  title = "PCA by batch"
+)
+pt <- ggarrange(
+  plotlist = list(p1, p2, p3, p4), 
+  labels = LETTERS[1:4],
+  ncol = 2, nrow = 2
+)
+
+aa <- annotate_figure(
+  pt, 
+  top = text_grob("Using correlation matrix (with scaling)", face = "bold", size = 14)
+)
+aa
+```
+
+
+
+```{r, eval = FALSE}
+ggsave(filename = file.path(reportsPath, "pca.cond.2.3.without42sample.png"), plot = aa, width = 12, height = 7.5)
+```
+
+```{r, fig.width=14, fig.height=9.5}
+## using correlations instead of covariance
+PCAall <- prcomp(t(lcpmTMM), scale. = TRUE, center = TRUE)
+
+p1 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$Samples.ID),
+  palette = colorsConditions$Sample, pcs = c(1, 4),
+  legend.col = "Sample",
+  title = "PCA by sample"
+)
+p2 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$microRNA),
+  palette = colorsConditions$microRNA, pcs = c(1, 4),
+  legend.col = "microRNA",
+  title = "PCA by microRNA"
+)
+p3 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$Cell_type),
+  # shape.points = as.factor(samplesMetadataInt$Time),
+  palette = colorsConditions$CellType, pcs = c(1, 4),
+  legend.col = "Cell type",
+  title = "PCA by cell type"
+)
+p4 <- plotPCA2(
+PCAall, col.points = as.factor(samplesMetadata$Experiment),
+  palette = colorsConditions$Experiment, pcs = c(1, 4),
+  legend.col = "Batch",
+  title = "PCA by batch"
+)
+pt <- ggarrange(
+  plotlist = list(p1, p2, p3, p4), 
+  labels = LETTERS[1:4],
+  ncol = 2, nrow = 2
+)
+
+aa <- annotate_figure(
+  pt, 
+  top = text_grob("Using correlation matrix (with scaling)", face = "bold", size = 14)
+)
+aa
+```
+
+
+```{r, fig.width=12, fig.height=8}
+factoextra::fviz_eig(PCAall) + ggtitle("Explained variance") + 
+  theme(plot.title = element_text(face = "bold"))
+```
+
+
+```{r, eval=FALSE, fig.width=14, fig.height=9.5}
+## using covariance: no scaling
+PCAall <- prcomp(t(lcpmTMM), scale. = FALSE) ## siempre escalar!!
+
+p1 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$Condition),
+  palette = colorsConditions$Condition, 
+  legend.col = "Condition",
+  title = "PCA by condition"
+)
+p2 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$microRNA),
+  palette = colorsConditions$microRNA, 
+  legend.col = "microRNA",
+  title = "PCA by microRNA"
+)
+p3 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$Cell_type),
+  # shape.points = as.factor(samplesMetadataInt$Time),
+  palette = colorsConditions$CellType, 
+  legend.col = "Cell type",
+  title = "PCA by cell type"
+)
+p4 <- plotPCA2(
+PCAall, col.points = as.factor(samplesMetadata$Experiment),
+  palette = colorsConditions$Experiment, 
+  legend.col = "Batch",
+  title = "PCA by batch"
+)
+pt <- ggarrange(
+  plotlist = list(p1, p2, p3, p4), 
+  labels = LETTERS[1:4],
+  ncol = 2, nrow = 2
+)
+
+annotate_figure(
+  pt, 
+  top = text_grob("Using correlation matrix (with no scaling)", face = "bold", size = 14)
+)
+```
+
+
+
+```{r, fig.width=12, fig.height=8}
+factoextra::fviz_eig(PCAall) + ggtitle("Explained variance") + 
+  theme(plot.title = element_text(face = "bold"))
+```
+
+
+```{r, eval = FALSE}
+factoextra::fviz_pca_var(
+  PCAall,
+  col.var = "contrib", # Color by contributions to the PC
+  gradient.cols = c("#00AFBB", "#E7B800", "#FC4E07"),
+  repel = TRUE     # Avoid text overlapping
+)
+```
+
+### Biomart
+#### Escalado, no entrado
+```{r, eval=FLASE, fig.width=14, fig.height=9.5}
+## using correlations instead of covariance: si escalado y no centrado
+PCAall <- prcomp(scale(t(lcpmTMM_biomart)), scale. = FALSE, center = FALSE)
+
+p1 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$Condition),
+  palette = colorsConditions$Condition, 
+  legend.col = "Condition",
+  title = "PCA by condition", 
+  point.size = 5
+)
+p2 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$microRNA),
+  palette = colorsConditions$microRNA, 
+  legend.col = "microRNA",
+  title = "PCA by microRNA",
+  point.size = 5
+)
+p3 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$Cell_type),
+  # shape.points = as.factor(samplesMetadataInt$Time),
+  palette = colorsConditions$CellType, 
+  legend.col = "Cell type",
+  title = "PCA by cell type",
+  point.size = 5
+)
+p4 <- plotPCA2(
+PCAall, col.points = as.factor(samplesMetadata$Experiment),
+  palette = colorsConditions$Experiment, 
+  legend.col = "Batch",
+  title = "PCA by batch",
+point.size = 3
+)
+pt <- ggarrange(
+  plotlist = list(p1, p2, p3, p4), 
+  labels = LETTERS[1:4],
+  ncol = 2, nrow = 2
+)
+
+annotate_figure(
+  pt, 
+  top = text_grob("Using correlation matrix (with scaling)", face = "bold", size = 14)
+)
+```
+Las principales diferencias son por tipo celular y por batch. NO difrencias por miroRNAs
+
+```{r, fig.width=14, fig.height=9.5}
+## using correlations instead of covariance
+PCAall <- prcomp(t(lcpmTMM_biomart), scale. = TRUE, center = TRUE) ## IMPORTANTE EL ESCALADO!!
+
+p1 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$Condition),
+  palette = colorsConditions$Condition, 
+  legend.col = "Condition",
+  title = "PCA by condition"
+)
+p2 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$microRNA),
+  palette = colorsConditions$microRNA, 
+  legend.col = "microRNA",
+  title = "PCA by microRNA"
+)
+p3 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$Cell_type),
+  # shape.points = as.factor(samplesMetadataInt$Time),
+  palette = colorsConditions$CellType, 
+  legend.col = "Cell type",
+  title = "PCA by cell type"
+)
+p4 <- plotPCA2(
+PCAall, col.points = as.factor(samplesMetadata$Experiment),
+  palette = colorsConditions$Experiment, 
+  legend.col = "Batch",
+  title = "PCA by batch"
+)
+pt <- ggarrange(
+  plotlist = list(p1, p2, p3, p4), 
+  labels = LETTERS[1:4],
+  ncol = 2, nrow = 2
+)
+
+annotate_figure(
+  pt, 
+  top = text_grob("Using correlation matrix (with scaling)", face = "bold", size = 14)
+)
+```
+
+```{r, fig.width=14, fig.height=9.5}
+## using correlations instead of covariance
+PCAall <- prcomp(t(lcpmTMM_biomart), scale. = TRUE, center = TRUE) # scale es importante, sobre todo en sc-RNA
+
+p1 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$Samples.ID),
+  palette = colorsConditions$Sample, 
+  legend.col = "Sample",
+  title = "PCA by sample"
+)
+p2 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$microRNA),
+  palette = colorsConditions$microRNA, 
+  legend.col = "miCroRNA",
+  title = "PCA by microRNA"
+)
+p3 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$Cell_type),
+  # shape.points = as.factor(samplesMetadataInt$Time),
+  palette = colorsConditions$CellType, 
+  legend.col = "Cell type",
+  title = "PCA by cell type"
+)
+p4 <- plotPCA2(
+PCAall, col.points = as.factor(samplesMetadata$Experiment),
+  palette = colorsConditions$Experiment, 
+  legend.col = "Batch",
+  title = "PCA by batch"
+)
+pt <- ggarrange(
+  plotlist = list(p1, p2, p3, p4), 
+  labels = LETTERS[1:4],
+  ncol = 2, nrow = 2
+)
+
+aa <- annotate_figure(
+  pt, 
+  top = text_grob("Using correlation matrix (with scaling)", face = "bold", size = 14)
+)
+aa
+```
+
+
+```{r, eval = FALSE}
+# ggsave(filename = file.path(reportsPath, "pca.cond.without42sample_biomart.png"), plot = aa, width = 12, height = 7.5)
+```
+
+
+```{r, fig.width=14, fig.height=9.5}
+## using correlations instead of covariance
+PCAall <- prcomp(t(lcpmTMM_biomart), scale. = TRUE, center = TRUE)
+
+p1 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$Condition),
+  palette = colorsConditions$Condition, pcs = c(1, 3),
+  legend.col = "Condition",
+  title = "PCA by condition"
+)
+p2 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$microRNA),
+  palette = colorsConditions$microRNA, pcs = c(1, 3),
+  legend.col = "microRNA",
+  title = "PCA by microRNA"
+)
+p3 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$Cell_type),
+  # shape.points = as.factor(samplesMetadataInt$Time),
+  palette = colorsConditions$CellType, pcs = c(1, 3),
+  legend.col = "Cell type",
+  title = "PCA by cell type"
+)
+p4 <- plotPCA2(
+PCAall, col.points = as.factor(samplesMetadata$Experiment),
+  palette = colorsConditions$Experiment, pcs = c(1, 3),
+  legend.col = "Batch",
+  title = "PCA by batch"
+)
+pt <- ggarrange(
+  plotlist = list(p1, p2, p3, p4), 
+  labels = LETTERS[1:4],
+  ncol = 2, nrow = 2
+)
+
+aa <- annotate_figure(
+  pt, 
+  top = text_grob("Using correlation matrix (with scaling)", face = "bold", size = 14)
+)
+aa
+```
+
+
+```{r, fig.width=14, fig.height=9.5}
+## using correlations instead of covariance
+PCAall <- prcomp(t(lcpmTMM_biomart), scale. = TRUE, center = TRUE)
+
+p1 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$Condition),
+  palette = colorsConditions$Condition, pcs = c(2, 3),
+  legend.col = "Condition",
+  title = "PCA by condition"
+)
+p2 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$microRNA),
+  palette = colorsConditions$microRNA, pcs = c(2, 3),
+  legend.col = "microRNA",
+  title = "PCA by microRNA"
+)
+p3 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$Cell_type),
+  # shape.points = as.factor(samplesMetadataInt$Time),
+  palette = colorsConditions$CellType, pcs = c(2, 3),
+  legend.col = "Cell type",
+  title = "PCA by cell type"
+)
+p4 <- plotPCA2(
+PCAall, col.points = as.factor(samplesMetadata$Experiment),
+  palette = colorsConditions$Experiment, pcs = c(2, 3),
+  legend.col = "Batch",
+  title = "PCA by batch"
+)
+pt <- ggarrange(
+  plotlist = list(p1, p2, p3, p4), 
+  labels = LETTERS[1:4],
+  ncol = 2, nrow = 2
+)
+
+aa <- annotate_figure(
+  pt, 
+  top = text_grob("Using correlation matrix (with scaling)", face = "bold", size = 14)
+)
+aa
+```
+
+
+
+```{r, eval = FALSE}
+ggsave(filename = file.path(reportsPath, "pca.cond.2.3.without42sample_biomart.png"), plot = aa, width = 12, height = 7.5)
+```
+
+```{r, fig.width=14, fig.height=9.5}
+## using correlations instead of covariance
+PCAall <- prcomp(t(lcpmTMM_biomart), scale. = TRUE, center = TRUE)
+
+p1 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$Samples.ID),
+  palette = colorsConditions$Sample, pcs = c(1, 4),
+  legend.col = "Sample",
+  title = "PCA by sample"
+)
+p2 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$microRNA),
+  palette = colorsConditions$microRNA, pcs = c(1, 4),
+  legend.col = "microRNA",
+  title = "PCA by microRNA"
+)
+p3 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$Cell_type),
+  # shape.points = as.factor(samplesMetadataInt$Time),
+  palette = colorsConditions$CellType, pcs = c(1, 4),
+  legend.col = "Cell type",
+  title = "PCA by cell type"
+)
+p4 <- plotPCA2(
+PCAall, col.points = as.factor(samplesMetadata$Experiment),
+  palette = colorsConditions$Experiment, pcs = c(1, 4),
+  legend.col = "Batch",
+  title = "PCA by batch"
+)
+pt <- ggarrange(
+  plotlist = list(p1, p2, p3, p4), 
+  labels = LETTERS[1:4],
+  ncol = 2, nrow = 2
+)
+
+aa <- annotate_figure(
+  pt, 
+  top = text_grob("Using correlation matrix (with scaling)", face = "bold", size = 14)
+)
+aa
+```
+
+
+```{r, fig.width=12, fig.height=8}
+factoextra::fviz_eig(PCAall) + ggtitle("Explained variance") + 
+  theme(plot.title = element_text(face = "bold"))
+```
+
+
+```{r, eval=FALSE, fig.width=14, fig.height=9.5}
+## using covariance: no scaling
+PCAall <- prcomp(t(lcpmTMM_biomart), scale. = FALSE) ## siempre escalar!!
+
+p1 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$Condition),
+  palette = colorsConditions$Condition, 
+  legend.col = "Condition",
+  title = "PCA by condition"
+)
+p2 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$microRNA),
+  palette = colorsConditions$microRNA, 
+  legend.col = "microRNA",
+  title = "PCA by microRNA"
+)
+p3 <- plotPCA2(
+  PCAall, col.points = as.factor(samplesMetadata$Cell_type),
+  # shape.points = as.factor(samplesMetadataInt$Time),
+  palette = colorsConditions$CellType, 
+  legend.col = "Cell type",
+  title = "PCA by cell type"
+)
+p4 <- plotPCA2(
+PCAall, col.points = as.factor(samplesMetadata$Experiment),
+  palette = colorsConditions$Experiment, 
+  legend.col = "Batch",
+  title = "PCA by batch"
+)
+pt <- ggarrange(
+  plotlist = list(p1, p2, p3, p4), 
+  labels = LETTERS[1:4],
+  ncol = 2, nrow = 2
+)
+
+annotate_figure(
+  pt, 
+  top = text_grob("Using correlation matrix (with no scaling)", face = "bold", size = 14)
+)
+```
+
+```{r, fig.width=12, fig.height=8}
+factoextra::fviz_eig(PCAall) + ggtitle("Explained variance") + 
+  theme(plot.title = element_text(face = "bold"))
+```
+
+## Filtering out genes
+Objetivo:
+Hacer un PCA más representativo usando solo los genes más variables, ya que estos suelen capturar mejor la señal biológica de interés y reducir el "ruido" de genes no informativos.
+
+Este paso no es esencial (necesario) --> revisarlo
+
+**1. Filtrado por expresión mínima y varianza**
+
+```{r, eval = FALSE}
+# write.table(rawCountsF, file = "count_matrix_without42sample.txt", sep = "\t", quote = FALSE)
+# 
+# countMatrix = read.csv("count_matrix_without42sample.txt", 
+#                        header=TRUE, sep="\t", 
+#                        check.names=FALSE, 
+#                        row.names=1)
+
+# Filtro: mantener genes con >5 cuentas en al menos 3 muestras
+use = rowSums(rawCountsFGA_biomart > 5) >=3
+rawCountsFGA_biomart_filtered = rawCountsFGA_biomart[ use, ]
+
+#log2 transform (x+1 to avoid zeroes)
+
+log2countMatrixFiltered = log2(rawCountsFGA_biomart_filtered+1)
+
+
+#Extract the genes with the highest variance (upper 75 percentile).
+library(genefilter)
+rv = rowVars(log2countMatrixFiltered)
+q75 = quantile(rowVars(log2countMatrixFiltered), .75)
+q75log2countMatrixFiltered = log2countMatrixFiltered[rv > q75, ]
+```
+
+**2. Filtrado por Coeficiente de Variación (CV)**
+
+Now, the same PCA but just considering most variable genes is going to be done. To filter out genes, I've consider coefficient of variation. It must applied to non-negative data, and its meaning is: how big is sd arround the mean. 
+
+The results are super similar using a half of the original genes. 
+
+```{r}
+calculateCV <- function(x) sd(x) / mean(x)
+# genesCV <- sort(apply(rawCountsAggFG, 1, calculateCV), decreasing = TRUE)
+genesCV <- sort(apply(lcpmTMM_biomart, 1, calculateCV), decreasing = TRUE)
+mostVariableGenes <- genesCV[rank(genesCV) / length(genesCV) > 0.5]
+
+length(mostVariableGenes)
+PCAfilt <- prcomp(t(lcpmTMM_biomart[names(mostVariableGenes), ]), scale. = TRUE)
+```
+
+
+**3. Plots del PCA**
+
+```{r, fig.width=12, fig.height=7.5}
+p1 <- plotPCA2(
+  PCAfilt, col.points = as.factor(samplesMetadata$Samples.ID),
+  palette = colorsConditions$Sample, 
+  legend.col = "Sample",
+  title = "PCA by sample"
+)
+p2 <- plotPCA2(
+  PCAfilt, col.points = as.factor(samplesMetadata$microRNA),
+  palette = colorsConditions$microRNA, 
+  legend.col = "microRNA",
+  title = "PCA by microRNA"
+)
+p3 <- plotPCA2(
+  PCAfilt, col.points = as.factor(samplesMetadata$Cell_type),
+  # shape.points = as.factor(samplesMetadataInt$Time),
+  palette = colorsConditions$CellType, 
+  legend.col = "Cell type",
+  title = "PCA by cell type"
+)
+p4 <- plotPCA2(
+  PCAfilt, col.points = as.factor(samplesMetadata$Experiment),
+  palette = colorsConditions$Experiment, 
+  legend.col = "Batch",
+  title = "PCA by batch"
+)
+pt <- ggarrange(
+  plotlist = list(p1, p2, p3, p4), 
+  labels = LETTERS[1:4],
+  ncol = 2, nrow = 2
+)
+
+annotate_figure(
+  pt, 
+  top = text_grob("Using filtered matrix according to CV (with scaling)", face = "bold", size = 14)
+)
+```
+Vemos que sale igual que si cogemos todos los genes.
+
+# PCA individuales (separado por tipo celular)
+Hasta ahora hemos hecho el análisis del PCA con todas las muestras juntas (cDC1 + cDC2), pero quieres repetirlo separando por tipo celular y analizar cada grupo por separado.
+Ya tenemos los logcpmTMM y samplemetada con CellType.
+Por ello, procedemos de la siguiente manera:
+
+Crear subconjuntos de datos por tipo celular
+```{r}
+samplesMetadata$cols_lcpmTMM <- paste(
+  gsub("-", "_", samplesMetadata$Samples.ID),      # reemplaza - por _
+  gsub("-", "_", samplesMetadata$microRNA),       # reemplaza - por _
+  sep = "_"
+)
+#Comporbar
+all(samplesMetadata$cols_lcpmTMM %in% colnames(lcpmTMM))
+all(samplesMetadata$cols_lcpmTMM %in% colnames(lcpmTMM_biomart))
+```
+
+```{r}
+## Sin anotar
+# Subconjunto cDC1
+samples_cDC1 <- samplesMetadata$cols_lcpmTMM[samplesMetadata$Cell_type == "cDC1"]
+lcpmTMM_cDC1 <- lcpmTMM[, samples_cDC1]
+metadata_cDC1 <- samplesMetadata[samplesMetadata$Cell_type == "cDC1", ]
+
+# Subconjunto cDC2
+samples_cDC2 <- samplesMetadata$cols_lcpmTMM[samplesMetadata$Cell_type == "cDC2"]
+lcpmTMM_cDC2 <- lcpmTMM[, samples_cDC2]
+metadata_cDC2 <- samplesMetadata[samplesMetadata$Cell_type == "cDC2", ]
+```
+
+### Sin notación
+#### cDC1
+
+```{r, fig.width=14, fig.height=9.5}
+## using correlations instead of covariance
+PCAall <- prcomp(t(lcpmTMM_cDC1), scale. = TRUE) ## IMPORTANTE EL ESCALADO!!
+
+p1 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC1$Condition),
+  palette = colorsConditions$Condition, 
+  legend.col = "Condition",
+  title = "PCA by condition"
+)
+p2 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC1$microRNA),
+  palette = colorsConditions$microRNA, 
+  legend.col = "microRNA",
+  title = "PCA by microRNA"
+)
+p3 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC1$Cell_type),
+  # shape.points = as.factor(samplesMetadataInt$Time),
+  palette = colorsConditions$CellType, 
+  legend.col = "Cell type",
+  title = "PCA by cell type"
+)
+p4 <- plotPCA2(
+PCAall, col.points = as.factor(metadata_cDC1$Experiment),
+  palette = colorsConditions$Experiment, 
+  legend.col = "Batch",
+  title = "PCA by batch"
+)
+pt <- ggarrange(
+  plotlist = list(p1, p2, p3, p4), 
+  labels = LETTERS[1:4],
+  ncol = 2, nrow = 2
+)
+
+annotate_figure(
+  pt, 
+  top = text_grob("Using correlation matrix (with scaling)", face = "bold", size = 14)
+)
+```
+
+```{r, fig.width=14, fig.height=9.5}
+## using correlations instead of covariance
+PCAall <- prcomp(t(lcpmTMM_cDC1), scale. = TRUE, center = TRUE) ## IMPORTANTE EL ESCALADO!!
+
+p1 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC1$Condition),
+  palette = colorsConditions$Condition, 
+  legend.col = "Condition",
+  title = "PCA by condition"
+)
+p2 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC1$microRNA),
+  palette = colorsConditions$microRNA, 
+  legend.col = "microRNA",
+  title = "PCA by microRNA"
+)
+p3 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC1$Cell_type),
+  # shape.points = as.factor(samplesMetadataInt$Time),
+  palette = colorsConditions$CellType, 
+  legend.col = "Cell type",
+  title = "PCA by cell type"
+)
+p4 <- plotPCA2(
+PCAall, col.points = as.factor(metadata_cDC1$Experiment),
+  palette = colorsConditions$Experiment, 
+  legend.col = "Batch",
+  title = "PCA by batch"
+)
+pt <- ggarrange(
+  plotlist = list(p1, p2, p3, p4), 
+  labels = LETTERS[1:4],
+  ncol = 2, nrow = 2
+)
+
+annotate_figure(
+  pt, 
+  top = text_grob("cDC1: Using correlation matrix (with scaling)", face = "bold", size = 14)
+)
+```
+
+```{r, eval = FALSE}
+# ggsave(filename = file.path(reportsPath, "pca.cond.without42sample_CDC1.png"), plot = aa, width = 12, height = 7.5)
+```
+
+
+```{r, fig.width=14, fig.height=9.5}
+## using correlations instead of covariance
+PCAall <- prcomp(t(lcpmTMM_cDC1), scale. = TRUE)
+
+p1 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC1$Condition),
+  palette = colorsConditions$Condition, pcs = c(1, 3),
+  legend.col = "Condition",
+  title = "PCA by condition"
+)
+p2 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC1$microRNA),
+  palette = colorsConditions$microRNA, pcs = c(1, 3),
+  legend.col = "microRNA",
+  title = "PCA by microRNA"
+)
+p3 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC1$Cell_type),
+  # shape.points = as.factor(samplesMetadataInt$Time),
+  palette = colorsConditions$CellType, pcs = c(1, 3),
+  legend.col = "Cell type",
+  title = "PCA by cell type"
+)
+p4 <- plotPCA2(
+PCAall, col.points = as.factor(metadata_cDC1$Experiment),
+  palette = colorsConditions$Experiment, pcs = c(1, 3),
+  legend.col = "Batch",
+  title = "PCA by batch"
+)
+pt <- ggarrange(
+  plotlist = list(p1, p2, p3, p4), 
+  labels = LETTERS[1:4],
+  ncol = 2, nrow = 2
+)
+
+aa <- annotate_figure(
+  pt, 
+  top = text_grob("cDC1: Using correlation matrix (with scaling)", face = "bold", size = 14)
+)
+aa
+```
+
+
+```{r, fig.width=14, fig.height=9.5}
+## using correlations instead of covariance
+PCAall <- prcomp(t(lcpmTMM_cDC1), scale. = TRUE)
+
+p1 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC1$Condition),
+  palette = colorsConditions$Condition, pcs = c(2, 3),
+  legend.col = "Condition",
+  title = "PCA by condition"
+)
+p2 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC1$microRNA),
+  palette = colorsConditions$microRNA, pcs = c(2, 3),
+  legend.col = "microRNA",
+  title = "PCA by microRNA"
+)
+p3 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC1$Cell_type),
+  # shape.points = as.factor(samplesMetadataInt$Time),
+  palette = colorsConditions$CellType, pcs = c(2, 3),
+  legend.col = "Cell type",
+  title = "PCA by cell type"
+)
+p4 <- plotPCA2(
+PCAall, col.points = as.factor(metadata_cDC1$Experiment),
+  palette = colorsConditions$Experiment, pcs = c(2, 3),
+  legend.col = "Batch",
+  title = "PCA by batch"
+)
+pt <- ggarrange(
+  plotlist = list(p1, p2, p3, p4), 
+  labels = LETTERS[1:4],
+  ncol = 2, nrow = 2
+)
+
+aa <- annotate_figure(
+  pt, 
+  top = text_grob("cDC1: Using correlation matrix (with scaling)", face = "bold", size = 14)
+)
+aa
+```
+
+
+
+```{r, eval = FALSE}
+ggsave(filename = file.path(reportsPath, "pca.cond.2.3.without42sample_cDC1.png"), plot = aa, width = 12, height = 7.5)
+```
+
+```{r, fig.width=14, fig.height=9.5}
+## using correlations instead of covariance
+PCAall <- prcomp(t(lcpmTMM_cDC1), scale. = TRUE)
+
+p1 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC1$Samples.ID),
+  palette = colorsConditions$Sample, pcs = c(1, 4),
+  legend.col = "Sample",
+  title = "PCA by sample"
+)
+p2 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC1$microRNA),
+  palette = colorsConditions$microRNA, pcs = c(1, 4),
+  legend.col = "microRNA",
+  title = "PCA by microRNA"
+)
+p3 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC1$Cell_type),
+  # shape.points = as.factor(samplesMetadataInt$Time),
+  palette = colorsConditions$CellType, pcs = c(1, 4),
+  legend.col = "Cell type",
+  title = "PCA by cell type"
+)
+p4 <- plotPCA2(
+PCAall, col.points = as.factor(metadata_cDC1$Experiment),
+  palette = colorsConditions$Experiment, pcs = c(1, 4),
+  legend.col = "Batch",
+  title = "PCA by batch"
+)
+pt <- ggarrange(
+  plotlist = list(p1, p2, p3, p4), 
+  labels = LETTERS[1:4],
+  ncol = 2, nrow = 2
+)
+
+aa <- annotate_figure(
+  pt, 
+  top = text_grob("cDC1: Using correlation matrix (with scaling)", face = "bold", size = 14)
+)
+aa
+```
+
+
+```{r, fig.width=12, fig.height=8}
+factoextra::fviz_eig(PCAall) + ggtitle("Explained variance") + 
+  theme(plot.title = element_text(face = "bold"))
+```
+
+
+```{r, eval=FALSE, fig.width=14, fig.height=9.5}
+## using covariance: no scaling
+PCAall <- prcomp(t(lcpmTMM_cDC1), scale. = FALSE) ## siempre escalar!!
+
+p1 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC1$Condition),
+  palette = colorsConditions$Condition, 
+  legend.col = "Condition",
+  title = "PCA by condition"
+)
+p2 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC1$microRNA),
+  palette = colorsConditions$microRNA, 
+  legend.col = "microRNA",
+  title = "PCA by microRNA"
+)
+p3 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC1$Cell_type),
+  # shape.points = as.factor(samplesMetadataInt$Time),
+  palette = colorsConditions$CellType, 
+  legend.col = "Cell type",
+  title = "PCA by cell type"
+)
+p4 <- plotPCA2(
+PCAall, col.points = as.factor(metadata_cDC1$Experiment),
+  palette = colorsConditions$Experiment, 
+  legend.col = "Batch",
+  title = "PCA by batch"
+)
+pt <- ggarrange(
+  plotlist = list(p1, p2, p3, p4), 
+  labels = LETTERS[1:4],
+  ncol = 2, nrow = 2
+)
+
+annotate_figure(
+  pt, 
+  top = text_grob("cDC1: Using correlation matrix (with no scaling)", face = "bold", size = 14)
+)
+```
+
+```{r, fig.width=12, fig.height=8}
+factoextra::fviz_eig(PCAall) + ggtitle("Explained variance") + 
+  theme(plot.title = element_text(face = "bold"))
+```
+
+#### cDC2
+```{r, fig.width=14, fig.height=9.5}
+## using correlations instead of covariance
+PCAall <- prcomp(t(lcpmTMM_cDC2), scale. = TRUE) ## IMPORTANTE EL ESCALADO!!
+
+p1 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC2$Condition),
+  palette = colorsConditions$Condition, 
+  legend.col = "Condition",
+  title = "PCA by condition"
+)
+p2 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC2$microRNA),
+  palette = colorsConditions$microRNA, 
+  legend.col = "microRNA",
+  title = "PCA by microRNA"
+)
+p3 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC2$Cell_type),
+  # shape.points = as.factor(samplesMetadataInt$Time),
+  palette = colorsConditions$CellType, 
+  legend.col = "Cell type",
+  title = "PCA by cell type"
+)
+p4 <- plotPCA2(
+PCAall, col.points = as.factor(metadata_cDC2$Experiment),
+  palette = colorsConditions$Experiment, 
+  legend.col = "Batch",
+  title = "PCA by batch"
+)
+pt <- ggarrange(
+  plotlist = list(p1, p2, p3, p4), 
+  labels = LETTERS[1:4],
+  ncol = 2, nrow = 2
+)
+
+annotate_figure(
+  pt, 
+  top = text_grob("cDC2: Using correlation matrix (with scaling)", face = "bold", size = 14)
+)
+```
+
+```{r, fig.width=14, fig.height=9.5}
+## using correlations instead of covariance
+PCAall <- prcomp(t(lcpmTMM_cDC2), scale. = TRUE, center = TRUE) ## IMPORTANTE EL ESCALADO!!
+
+p1 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC2$Condition),
+  palette = colorsConditions$Condition, 
+  legend.col = "Condition",
+  title = "PCA by condition"
+)
+p2 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC2$microRNA),
+  palette = colorsConditions$microRNA, 
+  legend.col = "microRNA",
+  title = "PCA by microRNA"
+)
+p3 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC2$Cell_type),
+  # shape.points = as.factor(samplesMetadataInt$Time),
+  palette = colorsConditions$CellType, 
+  legend.col = "Cell type",
+  title = "PCA by cell type"
+)
+p4 <- plotPCA2(
+PCAall, col.points = as.factor(metadata_cDC2$Experiment),
+  palette = colorsConditions$Experiment, 
+  legend.col = "Batch",
+  title = "PCA by batch"
+)
+pt <- ggarrange(
+  plotlist = list(p1, p2, p3, p4), 
+  labels = LETTERS[1:4],
+  ncol = 2, nrow = 2
+)
+
+annotate_figure(
+  pt, 
+  top = text_grob("cDC2: Using correlation matrix (with scaling)", face = "bold", size = 14)
+)
+```
+
+```{r, eval = FALSE}
+# ggsave(filename = file.path(reportsPath, "pca.cond.without42sample_CDC2.png"), plot = aa, width = 12, height = 7.5)
+```
+
+
+```{r, fig.width=14, fig.height=9.5}
+## using correlations instead of covariance
+PCAall <- prcomp(t(lcpmTMM_cDC2), scale. = TRUE)
+
+p1 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC2$Condition),
+  palette = colorsConditions$Condition, pcs = c(1, 3),
+  legend.col = "Condition",
+  title = "PCA by condition"
+)
+p2 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC2$microRNA),
+  palette = colorsConditions$microRNA, pcs = c(1, 3),
+  legend.col = "microRNA",
+  title = "PCA by microRNA"
+)
+p3 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC2$Cell_type),
+  # shape.points = as.factor(samplesMetadataInt$Time),
+  palette = colorsConditions$CellType, pcs = c(1, 3),
+  legend.col = "Cell type",
+  title = "PCA by cell type"
+)
+p4 <- plotPCA2(
+PCAall, col.points = as.factor(metadata_cDC2$Experiment),
+  palette = colorsConditions$Experiment, pcs = c(1, 3),
+  legend.col = "Batch",
+  title = "PCA by batch"
+)
+pt <- ggarrange(
+  plotlist = list(p1, p2, p3, p4), 
+  labels = LETTERS[1:4],
+  ncol = 2, nrow = 2
+)
+
+aa <- annotate_figure(
+  pt, 
+  top = text_grob("cDC2: Using correlation matrix (with scaling)", face = "bold", size = 14)
+)
+aa
+```
+
+
+```{r, fig.width=14, fig.height=9.5}
+## using correlations instead of covariance
+PCAall <- prcomp(t(lcpmTMM_cDC2), scale. = TRUE)
+
+p1 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC2$Condition),
+  palette = colorsConditions$Condition, pcs = c(2, 3),
+  legend.col = "Condition",
+  title = "PCA by condition"
+)
+p2 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC2$microRNA),
+  palette = colorsConditions$microRNA, pcs = c(2, 3),
+  legend.col = "microRNA",
+  title = "PCA by microRNA"
+)
+p3 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC2$Cell_type),
+  # shape.points = as.factor(samplesMetadataInt$Time),
+  palette = colorsConditions$CellType, pcs = c(2, 3),
+  legend.col = "Cell type",
+  title = "PCA by cell type"
+)
+p4 <- plotPCA2(
+PCAall, col.points = as.factor(metadata_cDC2$Experiment),
+  palette = colorsConditions$Experiment, pcs = c(2, 3),
+  legend.col = "Batch",
+  title = "PCA by batch"
+)
+pt <- ggarrange(
+  plotlist = list(p1, p2, p3, p4), 
+  labels = LETTERS[1:4],
+  ncol = 2, nrow = 2
+)
+
+aa <- annotate_figure(
+  pt, 
+  top = text_grob("cDC2: Using correlation matrix (with scaling)", face = "bold", size = 14)
+)
+aa
+```
+
+
+
+```{r, eval = FALSE}
+ggsave(filename = file.path(reportsPath, "pca.cond.2.3.without42sample_cDC2.png"), plot = aa, width = 12, height = 7.5)
+```
+
+```{r, fig.width=14, fig.height=9.5}
+## using correlations instead of covariance
+PCAall <- prcomp(t(lcpmTMM_cDC2), scale. = TRUE)
+
+p1 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC2$Samples.ID),
+  palette = colorsConditions$Sample, pcs = c(1, 4),
+  legend.col = "Sample",
+  title = "PCA by sample"
+)
+p2 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC2$microRNA),
+  palette = colorsConditions$microRNA, pcs = c(1, 4),
+  legend.col = "microRNA",
+  title = "PCA by microRNA"
+)
+p3 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC2$Cell_type),
+  # shape.points = as.factor(samplesMetadataInt$Time),
+  palette = colorsConditions$CellType, pcs = c(1, 4),
+  legend.col = "Cell type",
+  title = "PCA by cell type"
+)
+p4 <- plotPCA2(
+PCAall, col.points = as.factor(metadata_cDC2$Experiment),
+  palette = colorsConditions$Experiment, pcs = c(1, 4),
+  legend.col = "Batch",
+  title = "PCA by batch"
+)
+pt <- ggarrange(
+  plotlist = list(p1, p2, p3, p4), 
+  labels = LETTERS[1:4],
+  ncol = 2, nrow = 2
+)
+
+aa <- annotate_figure(
+  pt, 
+  top = text_grob("cDC2: Using correlation matrix (with scaling)", face = "bold", size = 14)
+)
+aa
+```
+
+
+```{r, fig.width=12, fig.height=8}
+factoextra::fviz_eig(PCAall) + ggtitle("Explained variance") + 
+  theme(plot.title = element_text(face = "bold"))
+```
+
+
+```{r, eval=FALSE, fig.width=14, fig.height=9.5}
+## using covariance: no scaling
+PCAall <- prcomp(t(lcpmTMM_cDC2), scale. = FALSE) ## siempre escalar!!
+
+p1 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC2$Condition),
+  palette = colorsConditions$Condition, 
+  legend.col = "Condition",
+  title = "PCA by condition"
+)
+p2 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC2$microRNA),
+  palette = colorsConditions$microRNA, 
+  legend.col = "microRNA",
+  title = "PCA by microRNA"
+)
+p3 <- plotPCA2(
+  PCAall, col.points = as.factor(metadata_cDC2$Cell_type),
+  # shape.points = as.factor(samplesMetadataInt$Time),
+  palette = colorsConditions$CellType, 
+  legend.col = "Cell type",
+  title = "PCA by cell type"
+)
+p4 <- plotPCA2(
+PCAall, col.points = as.factor(metadata_cDC2$Experiment),
+  palette = colorsConditions$Experiment, 
+  legend.col = "Batch",
+  title = "PCA by batch"
+)
+pt <- ggarrange(
+  plotlist = list(p1, p2, p3, p4), 
+  labels = LETTERS[1:4],
+  ncol = 2, nrow = 2
+)
+
+annotate_figure(
+  pt, 
+  top = text_grob("cDC2: Using correlation matrix (with no scaling)", face = "bold", size = 14)
+)
+```
+
+```{r, fig.width=12, fig.height=8}
+factoextra::fviz_eig(PCAall) + ggtitle("Explained variance") + 
+  theme(plot.title = element_text(face = "bold"))
+```
+
+### Biomart (con anotación)
+```{r}
+## Biomart
+# Subconjunto cDC1
+#samples_cDC1 <- samplesMetadata$cols_lcpmTMM[samplesMetadata$Cell_type == "cDC1"]
+lcpmTMM_cDC1_biomart <- lcpmTMM_biomart[, samples_cDC1]
+#metadata_cDC1 <- samplesMetadata[samplesMetadata$Cell_type == "cDC1", ]
+
+# Subconjunto cDC2
+#samples_cDC2 <- samplesMetadata$cols_lcpmTMM[samplesMetadata$Cell_type == "cDC2"]
+lcpmTMM_cDC2_biomart <- lcpmTMM_biomart[, samples_cDC2]
+#metadata_cDC2 <- samplesMetadata[samplesMetadata$Cell_type == "cDC2", ]
+```
+
+** Completar!!
+
+# Distance analysis
+Análisis de distancias entre muestras usando una matriz de distancias y un heatmap
+
+```{r, fig.width=12, fig.height=8}
+#Sin notación
+heatmap11 <- colorRampPalette(rev(brewer.pal(9, "Blues")))(200)
+
+sampleDists <- dist(t(lcpmTMM)) # method = "manhattan"
+
+ann <- data.frame(
+  Sample = samplesMetadata$Samples.ID,
+  microRNA = samplesMetadata[, "microRNA"],
+  CellType = samplesMetadata[, "Cell_type"],
+  Experiment = samplesMetadata$Experiment
+)
+
+rownames(ann) <- colnames(as.matrix(sampleDists))
+
+pheatmap::pheatmap(
+  as.matrix(sampleDists),
+  clustering_distance_rows = sampleDists,
+  clustering_distance_cols = sampleDists,
+  main = "Distance Matrix (Euclidean)",
+  color = heatmap11,
+  annotation_col = ann,
+  annotation_row = ann,
+  border_color = "white",
+  annotation_colors = list(
+    Sample = colorsConditions$Sample,
+    Stimulation = colorsConditions$Stimulation, 
+    CellType = colorsConditions$CellType,
+    Experiment = colorsConditions$Experiment
+    
+  )
+)
+```
+
+```{r, fig.width=12, fig.height=8}
+#Biomart
+heatmap11 <- colorRampPalette(rev(brewer.pal(9, "Blues")))(200)
+
+sampleDists <- dist(t(lcpmTMM_biomart)) # method = "manhattan"
+
+ann <- data.frame(
+  Sample = samplesMetadata$Samples.ID,
+  microRNA = samplesMetadata[, "microRNA"],
+  CellType = samplesMetadata[, "Cell_type"],
+  Experiment = samplesMetadata$Experiment
+)
+
+rownames(ann) <- colnames(as.matrix(sampleDists))
+
+pheatmap::pheatmap(
+  as.matrix(sampleDists),
+  clustering_distance_rows = sampleDists,
+  clustering_distance_cols = sampleDists,
+  main = "Distance Matrix (Euclidean)",
+  color = heatmap11,
+  annotation_col = ann,
+  annotation_row = ann,
+  border_color = "white",
+  annotation_colors = list(
+    Sample = colorsConditions$Sample,
+    Stimulation = colorsConditions$Stimulation, 
+    CellType = colorsConditions$CellType,
+    Experiment = colorsConditions$Experiment
+    
+  )
+)
+```
+
+### cDC1
+```{r, fig.width=12, fig.height=8}
+#Sin notación
+heatmap11 <- colorRampPalette(rev(brewer.pal(9, "Blues")))(200)
+
+sampleDists <- dist(t(lcpmTMM_cDC1)) # method = "manhattan"
+
+ann <- data.frame(
+  Sample = metadata_cDC1$Samples.ID,
+  microRNA = metadata_cDC1[, "microRNA"],
+  Experiment = metadata_cDC1$Experiment
+)
+
+rownames(ann) <- colnames(as.matrix(sampleDists))
+
+pheatmap::pheatmap(
+  as.matrix(sampleDists),
+  clustering_distance_rows = sampleDists,
+  clustering_distance_cols = sampleDists,
+  main = "Distance Matrix (Euclidean)",
+  color = heatmap11,
+  annotation_col = ann,
+  annotation_row = ann,
+  border_color = "white",
+  annotation_colors = list(
+    Sample = colorsConditions$Sample,
+    Stimulation = colorsConditions$Stimulation,
+    Experiment = colorsConditions$Experiment
+    
+  )
+)
+```
+
+
+### cDC2
+```{r, fig.width=12, fig.height=8}
+#Sin notación
+heatmap11 <- colorRampPalette(rev(brewer.pal(9, "Blues")))(200)
+
+sampleDists <- dist(t(lcpmTMM_cDC2)) # method = "manhattan"
+
+ann <- data.frame(
+  Sample = metadata_cDC2$Samples.ID,
+  microRNA = metadata_cDC2[, "microRNA"],
+  Experiment = metadata_cDC2$Experiment
+)
+
+rownames(ann) <- colnames(as.matrix(sampleDists))
+
+pheatmap::pheatmap(
+  as.matrix(sampleDists),
+  clustering_distance_rows = sampleDists,
+  clustering_distance_cols = sampleDists,
+  main = "Distance Matrix (Euclidean)",
+  color = heatmap11,
+  annotation_col = ann,
+  annotation_row = ann,
+  border_color = "white",
+  annotation_colors = list(
+    Sample = colorsConditions$Sample,
+    Stimulation = colorsConditions$Stimulation,
+    Experiment = colorsConditions$Experiment
+    
+  )
+)
+```
+
+# MDS plot (Multidimensional Scaling)
+Another way to represent distances in a low dimensional space is to use multidensional scaling algorithm (or principal coordinates analysis). The only difference between MDS and PCA is the data used as input: 
+
+* In the former: data are a matrix of distances. From  <https://bioinformatics-core-shared-training.github.io/Merged_RNASeq-course/html/02_Preprocessing_Data.nb.html#multidimensional-scaling-plots>: the distance between each pair of samples in the MDS plot is calculated as the leading fold change, defined as the root-mean-square of the largest 500 log2-fold changes between that pair of samples. 
+* In the latter, data should be used to calculate a covariance matrix/correlation matrix. 
+
+To further understand the method, we can check `plotMDS` function: 
+
+Plot samples on a two-dimensional scatterplot so that distances on the plot approximate the typical log2 fold changes between the samples.
+
+This function is a variation on the usual multdimensional scaling (or principle coordinate) plot, in that a distance measure particularly appropriate for the microarray context is used. The distance between each pair of samples (columns) is the root-mean-square deviation (Euclidean distance) for the top top genes. Distances on the plot can be interpreted as leading log2-fold-change, meaning the typical (root-mean-square) log2-fold-change between the samples for the genes that distinguish those samples.
+  
+In my case, I'm not filtering the first 500 genes, but the idea is the same.
+
+```{r, fig.width=12, fig.height=8}
+mds <- samplesMetadata  %>% cbind(cmdscale(sampleDists))
+
+ggplot(mds, aes(x = `1`, y = `2`, color = microRNA, shape = Cell_type)) +
+  geom_point(size = 3) + coord_fixed() + ggtitle("MDS") + 
+  scale_color_manual(values = colorsConditions$microRNA) + 
+  scale_shape_manual(values = c(19, 15, 11, 6)) + 
+  theme_minimal() + labs(x = "MDS1", y = "MDS2") + 
+  geom_vline(xintercept = 0, linetype="dashed") + 
+  geom_hline(yintercept = 0, linetype="dashed")  + 
+  theme(plot.title = element_text(face = "bold", hjust = 0.5),
+        legend.title = element_text(face = "bold"))
+```
+
+# Guardar objetos
+```{r, eval = FALSE}
+saveRDS(rawCountsFG, 
+        file.path(objectsPath, paste0(prefix, ".rawCountsF.rds"))
+)
+
+saveRDS(DGEfiltData, 
+        file.path(objectsPath, paste0(prefix, ".DGEfiltData.rds"))
+)
+
+saveRDS(lcpmTMM, 
+        file.path(objectsPath, paste0(prefix, ".lcpmTMM.rds")))
+
+saveRDS(lcpmTMM_biomart, 
+        file.path(objectsPath, paste0(prefix, ".lcpmTMM_biomart.rds")))
+
+saveRDS(colorsConditions, 
+        file.path(objectsPath, paste0(prefix, ".colorsConditions.rds"))
+)
+
+saveRDS(samplesMetadata, 
+        file.path(objectsPath, paste0(prefix, ".samplesMetadata.rds"))
+)
+```
+
+
+```{r, eval = FALSE}
+## guarar en csv
+write.csv(rawCountsFG,
+          file.path(objectsPath, paste0(prefix, ".rawCountsAggF.csv")),
+          row.names = TRUE)
+
+write.csv(DGEfiltData,
+          file.path(objectsPath, paste0(prefix, ".DGEfiltData.csv")),
+          row.names = TRUE)
+
+write.csv(lcpmTMM,
+          file.path(objectsPath, paste0(prefix, ".lcpmTMM.csv")),
+          row.names = TRUE)
+
+write.csv(samplesMetadata,
+          file.path(objectsPath, paste0(prefix, ".samplesMetadata.csv")),
+          row.names = TRUE)
+
+```
+

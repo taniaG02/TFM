@@ -1,0 +1,503 @@
+---
+title: "07.DEA_removeBatchEffect"
+author: "Tania Gonzalo Santana"
+date: "2025-09-20"
+output: html_document
+---
+
+# Librerías
+```{r}
+library(limma)
+library(edgeR)
+library(ggplot2)
+library(EnhancedVolcano)
+library(pheatmap)
+library(EnhancedVolcano)
+library(gridExtra)
+
+```
+# Definición de paths
+```{r setup, include=FALSE}
+## paths
+projectPath <- here::here()
+dataPath <- here::here("data")
+metadataPath <- here::here("metadata")
+sourceCode <- here::here("src")
+objectsPath <- here::here("objects/07.DEA_removeBatchEffect")
+reportsPath <- here::here("reports/07.DEA_removeBatchEffect")
+prefix <- "07.DEA_removeBatchEffect"
+prefix.prev <- "01.4.removeBathEffect"
+objectsPath.prev <- here::here("objects", "01.4.removeBathEffect")
+
+```
+
+# Rmarkdown configuration and global options
+```{r setup, include=FALSE}
+## scr code
+source(file.path(sourceCode, "helperFunctions.R"))
+
+## rmarkdown settings
+knitr::opts_chunk$set(
+  echo = FALSE,
+  fig.align = "center",
+  fig.path = file.path(reportsPath, "plots/"),
+  fig.pos = "H",
+  message = FALSE,
+  warning = FALSE,
+  comment = NA,
+  dev = c("png"),
+  dpi = 300
+)
+
+## global options
+options(encoding = 'UTF-8')
+```
+
+
+# Carga de datos
+```{r}
+results_list <- readRDS(file = file.path(objectsPath.prev, paste0(prefix.prev, ".results_list.limma.NOT_PAIRED_removeBatchEffect.rds")))
+```
+
+```{r}
+# Umbral para considerar un gen diferencialmente expresado
+pval_cutoff <- 0.05
+
+# Recorrer todos los resultados
+for (name in names(results_list)) {
+  
+  cat("\n### Contraste:", name, "###\n")
+  
+  tt <- results_list[[name]]$topTable
+  contrast_name <- results_list[[name]]$contrast_name
+  
+  for (c in contrast_name) {
+    nDEG <- sum(tt$adj.P.Val < pval_cutoff)
+    cat(c, ": ", nDEG, " genes significativamente expresados (adj.P.Val <", pval_cutoff, ")\n", sep = "")
+  }
+}
+
+```
+## Añadir genes up- y down-regulados a results_list
+```{r}
+# Añadir up/down genes a cada contraste en results_list
+for (name in names(results_list)) {
+  
+  tt <- results_list[[name]]$topTable
+  
+  up_genes <- rownames(tt[tt$adj.P.Val < 0.05 & tt$logFC > 0, ])
+  down_genes <- rownames(tt[tt$adj.P.Val < 0.05 & tt$logFC < 0, ])
+  
+  results_list[[name]]$up_genes <- up_genes
+  results_list[[name]]$down_genes <- down_genes
+}
+
+```
+
+
+#### Guardar 
+```{r}
+# results_list <- saveRDS(results_list, file = file.path(objectsPath, paste0(prefix, ".results_list.limma.NOT_PAIRED_removeBatchEffect_up_down.rds")))
+
+# Caragar
+results_list <- readRDS(file = file.path(objectsPath, paste0(prefix, ".results_list.limma.NOT_PAIRED_removeBatchEffect_up_down.rds")))
+```
+
+
+```{r}
+# Crear un data.frame resumen
+summary_df <- do.call(rbind, lapply(names(results_list), function(name) {
+  
+  up_genes   <- results_list[[name]]$up_genes
+  down_genes <- results_list[[name]]$down_genes
+  all_genes  <- c(up_genes, down_genes)
+  
+  data.frame(
+    contrast     = name,
+    all_genes    = paste(all_genes, collapse = ";"),
+    n_all        = length(all_genes),
+    up_genes     = paste(up_genes, collapse = ";"),
+    n_up         = length(up_genes),
+    down_genes   = paste(down_genes, collapse = ";"),
+    n_down       = length(down_genes),
+    stringsAsFactors = FALSE
+  )
+}))
+
+summary_df
+
+# Acortar los nombres de los contrastes
+summary_df$contrast <- sub(".*?cDC", "cDC", summary_df$contrast)
+
+# Extraer cDC1 o cDC2 según el nombre del contraste
+summary_df$cell_type <- sub("\\..*", "", summary_df$contrast)
+
+# # Guardar df
+# saveRDS(summary_df, file = file.path(objectsPath, paste0(prefix, ".summary_df.rds")))
+
+# Cargar
+summary_df <- readRDS(file = file.path(objectsPath, paste0(prefix, ".summary_df.rds")))
+```
+```{r}
+library(ggplot2)
+library(reshape2)
+
+# Seleccionar solo las columnas de conteos
+counts_df <- summary_df[, c("contrast", "n_all", "n_up", "n_down")]
+
+# Transformar a formato largo para ggplot
+counts_long <- melt(counts_df, id.vars = "contrast",
+                    variable.name = "category", value.name = "count")
+
+# Cambiar nombres para que se vean más claros en el gráfico
+counts_long$category <- factor(counts_long$category,
+                               levels = c("n_all", "n_up", "n_down"),
+                               labels = c("Total DE", "Up", "Down"))
+
+# Gráfico
+ggplot(counts_long, aes(x = contrast, y = count, fill = category)) +
+  geom_bar(stat = "identity", position = "dodge") +
+  labs(x = "Contraste", y = "Número de genes", fill = "Categoría") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+```
+
+
+
+## Guardar cada topTable como objeto R (.rds) en ObjectsPath + guardar excel con sig solo
+```{r}
+for (name in names(results_list)) {
+  
+  cat("Guardando resultados de:", name, "\n")
+  
+  tt <- results_list[[name]]$topTable
+  contrast_name <- results_list[[name]]$contrast_name
+  
+  ## 1. Guardar objeto R con el topTable completo
+  obj_file <- file.path(objectsPath, paste0("DEGs_", name, "_", contrast_name, ".rds"))
+  saveRDS(tt, obj_file)
+  
+  ## 2. Guardar Excel con todos los genes
+  excel_file <- file.path(reportsPath, paste0("DEGs_", name, "_", contrast_name, ".xlsx"))
+  wb <- createWorkbook()
+  addWorksheet(wb, "All_DEGs")
+  writeData(wb, "All_DEGs", tt, rowNames = TRUE)
+  saveWorkbook(wb, excel_file, overwrite = TRUE)
+  
+  ## 3. Filtrar significativos (adj.P.Val < 0.05)
+  sig_tt <- tt[tt$adj.P.Val < 0.05, ]
+  
+  if (nrow(sig_tt) > 0) {
+    excel_sig_file <- file.path(reportsPath, paste0("DEGs_", name, "_", contrast_name, "_sig.xlsx"))
+    wb_sig <- createWorkbook()
+    addWorksheet(wb_sig, "Significant_DEGs")
+    writeData(wb_sig, "Significant_DEGs", sig_tt, rowNames = TRUE)
+    saveWorkbook(wb_sig, excel_sig_file, overwrite = TRUE)
+  } else {
+    message("No se encontraron DEGs significativos para ", name)
+  }
+}
+
+cat("✅ Todos los ficheros guardados en:\n- Reports: ", reportsPath, "\n- Objects: ", objectsPath, "\n")
+
+```
+
+## Cargar objetos
+```{r}
+# Listar todos los ficheros RDS
+rds_files <- list.files(objectsPath, pattern = "\\.rds$", full.names = TRUE)
+
+# Cargar cada uno como objeto independiente en el entorno global
+for (file in rds_files) {
+  obj_name <- gsub("\\.rds$", "", basename(file))  # nombre del objeto = nombre del fichero sin extensión
+  cat("Cargando:", obj_name, "\n")
+  assign(obj_name, readRDS(file), envir = .GlobalEnv)
+}
+
+cat("Todos los data frames cargados en el entorno global.\n")
+```
+
+```{r}
+# Listar todos los ficheros RDS
+rds_files <- list.files(objectsPath, pattern = "\\.rds$", full.names = TRUE)
+
+# Cargar cada uno como objeto independiente en el entorno global
+for (file in rds_files) {
+  # Nombre base del fichero sin extensión
+  obj_name <- gsub("\\.rds$", "", basename(file))
+  
+  # 1. Quitar prefijo largo
+  obj_name <- sub("^DEGs_01\\.4\\.removeBatchEffect\\.DGEfiltData\\.", "", obj_name)
+  
+  cat("Cargando:", obj_name, "\n")
+  assign(obj_name, readRDS(file), envir = .GlobalEnv)
+}
+
+cat("Todos los data frames cargados en el entorno global.\n")
+
+```
+
+
+```{r}
+`cDC1.miR-100_vsEmpty`
+```
+
+
+```{r}
+# Carpeta de salida
+outdir <- reportsPath
+
+# Umbrales típicos
+pval_cutoff <- 0.05
+logFC_cutoff <- 1
+
+# Resumen global
+summary_list <- list()
+```
+
+## Guardar tablas de resultados en carpeta report
+
+```{r}
+for (name in names(results_list)) {
+  cat("Procesando:", name, "\n")
+  
+  res <- results_list[[name]]
+  tt  <- res$topTable
+  
+  # Guardar tabla completa
+  out_file <- file.path(outdir, paste0("DEG_", name, ".csv"))
+  write.csv(tt, out_file, row.names = TRUE)
+  
+  # Filtrar genes significativos
+  sig <- tt[tt$adj.P.Val < pval_cutoff & abs(tt$logFC) > logFC_cutoff, ]
+  
+  # Guardar resumen
+  summary_list[[name]] <- data.frame(
+    Contrast = res$contrast_name,
+    TotalGenes = nrow(tt),
+    DEGs = nrow(sig),
+    Up = sum(sig$logFC > 0),
+    Down = sum(sig$logFC < 0)
+  )
+}
+
+```
+
+## Volcano plots
+```{r, fig.width=10, fig.height=8}
+for (name in names(results_list)) {
+  res <- results_list[[name]]
+  tt  <- res$topTable
+  
+  print(
+    EnhancedVolcano(tt,
+                    lab = rownames(tt),
+                    x = 'logFC',
+                    y = 'adj.P.Val',
+                    pCutoff = pval_cutoff,
+                    FCcutoff = logFC_cutoff,
+                    title = paste("Volcano:", name),
+                    pointSize = 2.0,
+                    labSize = 3.0)
+  )
+}
+
+```
+
+```{r}
+pdf(file.path(outdir, "Volcanoes_All.pdf"), width = 11, height = 8)  # tamaño carta vertical
+
+for (name in names(results_list)) {
+  res <- results_list[[name]]
+  tt  <- res$topTable
+  
+  # Cada gráfico ocupa una página
+  print(
+    EnhancedVolcano(tt,
+                    lab = rownames(tt),
+                    x = 'logFC',
+                    y = 'adj.P.Val',
+                    pCutoff = pval_cutoff,
+                    FCcutoff = logFC_cutoff,
+                    title = paste("Volcano:", name),
+                    pointSize = 2.0,
+                    labSize = 3.0)
+  )
+}
+
+dev.off()
+
+```
+## MA plots
+```{r}
+# Crear un PDF por MA plot
+pdf(file.path(outdir, paste0("MAplot_all", name, ".pdf")), width = 8, height = 11)
+
+for (name in names(results_list)) {
+  res <- results_list[[name]]
+  
+  # Dibujar el MA plot
+  print (plotMA(res$fit, main = paste("MA plot:", name)))
+  
+  # Añadir líneas de corte
+  abline(h = c(-logFC_cutoff, logFC_cutoff), col = "red", lty = 2, lwd = 2)
+}
+
+# Cerrar el PDF
+dev.off()
+
+```
+
+
+## Heatmap de genes diferencialmente expresados
+
+### result_list mejorada
+```{r}
+results_list <- list()
+
+for (name in names(dge_list)) {
+  
+  cat("Procesando:", name, "\n")
+  
+  dge  <- dge_list[[name]]
+  meta <- meta_list[[sub("DGEfiltData", "samplesMetadata", name)]]
+  
+  # Asegurar factores
+  meta$microRNA <- factor(meta$microRNA)
+  meta$microRNA <- droplevels(meta$microRNA)
+  levels(meta$microRNA) <- make.names(levels(meta$microRNA))
+  meta$microRNA <- factor(meta$microRNA, levels = c("Empty", setdiff(levels(meta$microRNA), "Empty")))
+  
+  if (length(levels(meta$microRNA)) < 2) {
+    message("Solo hay un nivel en ", name, "- se salta este objeto")
+    next
+  }
+  
+  # Diseño sin intercepto
+  design <- model.matrix(~0 + microRNA, data = meta)
+  colnames(design) <- levels(meta$microRNA)
+  
+  # Voom
+  v <- voom(dge, design, plot = FALSE)
+  
+  if (!"batch" %in% colnames(meta)) {
+    stop("Falta la columna 'batch' en metadata para aplicar removeBatchEffect")
+  }
+  
+  # --- Corrección por batch
+  expr_corrected <- removeBatchEffect(
+    v$E,
+    batch = meta$batch,
+    design = design
+  )
+  
+  # Ajuste lineal con datos corregidos
+  fit <- lmFit(expr_corrected, design)
+  
+  # Contraste microRNA vs Empty
+  miR_name <- setdiff(colnames(design), "Empty")
+  contrast.matrix <- makeContrasts(contrasts = paste0(miR_name, " - Empty"), levels = design)
+  
+  fit2 <- contrasts.fit(fit, contrast.matrix)
+  fit2 <- eBayes(fit2)
+  
+  coef_name <- colnames(contrast.matrix)
+  tt <- topTable(fit2, coef = coef_name, number = Inf)
+  
+  # Separar genes up y down
+  up_genes <- rownames(tt[tt$adj.P.Val < 0.05 & tt$logFC > 0, ])
+  down_genes <- rownames(tt[tt$adj.P.Val < 0.05 & tt$logFC < 0, ])
+  
+  # Guardar todo en results_list
+  results_list[[name]] <- list(
+    fit = fit2,
+    contrast_name = coef_name,
+    topTable = tt,
+    expr_corrected = expr_corrected,
+    up_genes = up_genes,
+    down_genes = down_genes,
+    metadata = meta
+  )
+  
+  cat("Finalizado:", name, "\n")
+}
+
+```
+
+```{r}
+# saveRDS(results_list, file = file.path(objectsPath, paste0(prefix, ".results_list.limma.NOT_PAIRED_removeBatchEffect_up_down_expr_corr.rds")))
+
+# Cargar
+results_list <- readRDS(file = file.path(objectsPath, paste0(prefix, ".results_list.limma.NOT_PAIRED_removeBatchEffect_up_down_expr_corr.rds")))
+```
+
+
+
+```{r}
+library(pheatmap)
+
+# Elegir contraste
+name <- names(results_list)[1]
+res <- results_list[[name]]
+
+# Filtrar genes DE
+de_genes <- rownames(res$topTable[res$topTable$adj.P.Val < 0.05, ])
+
+# Extraer expresión corregida
+expr_mat <- res$expr_corrected[de_genes, ]
+
+# Heatmap
+pheatmap(expr_mat,
+         show_rownames = FALSE,
+         scale = "row",                # normaliza por fila para visualización
+         clustering_distance_rows = "euclidean",
+         clustering_distance_cols = "euclidean",
+         main = paste("Heatmap -", name))
+
+```
+
+```{r}
+# Histograma de raw p-values
+par(mfrow = c(3, 3)) # si tienes 9 contrastes
+for (name in names(results_list)) {
+  tt <- results_list[[name]]$topTable
+  hist(tt$P.Value, breaks = 50,
+       main = paste("Raw p-values -", name),
+       xlab = "p-value")
+}
+par(mfrow = c(1, 1))
+
+```
+
+
+```{r}
+library(ggplot2)
+library(reshape2)
+
+# Elegir un gen
+gene <- res$up_genes[1]  # ejemplo: primer gen up
+
+# Preparar dataframe
+df <- data.frame(
+  Expression = expr_mat[gene, ],
+  microRNA = res$metadata$microRNA
+)
+
+ggplot(df, aes(x = microRNA, y = Expression, fill = microRNA)) +
+  geom_boxplot() +
+  geom_jitter(width = 0.2) +
+  theme_bw() +
+  ggtitle(paste("Expresión de", gene, "en", name))
+
+```
+
+
+```{r}
+hist(res$topTable$P.Value,
+     breaks = 50,
+     main = paste("Distribución de p-values -", name),
+     xlab = "p-value")
+
+```
+

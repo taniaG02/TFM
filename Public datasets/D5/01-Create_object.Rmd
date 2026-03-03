@@ -1,0 +1,1301 @@
+---
+title: "01-Create_object"
+author: "Tania Gonzalo Santana"
+date: "2025-11-28"
+output: html_document
+---
+
+# Introducción
+
+## Dataset: GSE163120 - Glioblastoma CITE-seq
+
+**Paper**: Friebel et al. (2020) Nature Neuroscience  
+**Título**: "Single-cell profiling of myeloid cells in glioblastoma across species and disease stage reveals macrophage competition and specialization"
+
+### Contexto del estudio
+- **Modelo**: Glioblastoma murino (GBM)
+- **Diseño experimental**: Wildtype (WT) vs Knockout (KO) 
+- **Tecnología**: CITE-seq (RNA + proteínas de superficie)
+- **Objetivo**: Caracterizar células mieloides (DCs, macrófagos, microglia)
+
+### Archivos descargados
+Los datos están en formato CSV (no Matrix Market), con:
+1. **RNA counts**: `GSE163120_Citeseq_Mouse.GBM.KO4_WT4.filtered.RNA.feature.bc.matrix.csv.gz`
+2. **ADT counts**: `GSE163120_Citeseq_Mouse.GBM.KO4_WT4.filtered.ADT.feature.bc.matrix.csv.gz`
+3. **Metadata**: `GSE163120_annot.Citeseq_Mouse.GBM.KO4_WT4.csv.gz`
+
+
+# Setup
+
+## Load Libraries
+```{r libraries, message=FALSE, warning=FALSE}
+library(Seurat)
+library(dplyr)
+library(ggplot2)
+library(patchwork)
+library(here)
+library(tidyr)
+library(viridis)
+library(data.table)
+library(Matrix)
+
+library(zellkonverter)
+library(SingleCellExperiment)
+```
+
+## Set Paths
+# Set paths
+
+```{r}
+# Set paths
+projectPath <- setwd("C:/Users/Tania/Desktop/TFM/TFM/Public_Datasets/project_root/D5_")
+dataPath <- file.path(getwd(), "data")
+objectsPath <- file.path(getwd(), "objects", "01-Create_object")
+reportsPath <- file.path(getwd(), "reports", "01-Create_object")
+prefix <- "01-Create_object"
+
+# Create directories
+dir.create(objectsPath, showWarnings = FALSE, recursive = TRUE)
+dir.create(reportsPath, showWarnings = FALSE, recursive = TRUE)
+
+# Set seed
+set.seed(42)
+```
+
+# Intento1
+
+# Read H5ad file
+
+```{r}
+# Cargar dataframes
+
+# Ver la ruta completa que estás intentando abrir
+csv_path <- file.path(dataPath, "GSM4972209_annot_Mouse_GBM_tumor.WT1_2_3_whole_brain.WT5wb_Microglia.subset.csv")
+csv_path
+file.exists(csv_path)         # ¿TRUE o FALSE?
+list.files(dataPath, pattern = "GSM4972209", full.names = TRUE)  # ¿sale el archivo?
+
+annot <- read.csv(csv_path, header = FALSE, sep = ",")
+
+
+
+# 1) Usar la primera fila como nombres de columna
+colnames(annot) <- as.character(unlist(annot[1, ]))
+
+# 2) Eliminar la primera fila (que era la fila de nombres)
+annot <- annot[-1, , drop = FALSE]
+
+# 3) Opcional: eliminar columnas vacías o todo-NA (por si quedó alguna)
+annot <- annot[, colSums(is.na(annot) | (annot == "")) < nrow(annot), drop = FALSE]
+
+# 4) Opcional: recortar espacios en blanco en todas las columnas character
+annot[] <- lapply(annot, function(x) {
+  if (is.character(x)) trimws(x) else x
+})
+
+# 5) Opcional: convertir tipos automáticamente (números, enteros, etc.)
+annot <- type.convert(annot, as.is = TRUE)
+
+# 6) (Opcional) Si quieres que la columna del índice (antes V1 -> ahora debería llamarse "NA" o similar)
+#    pase a ser rownames y se elimine del data.frame:
+if ("NA" %in% colnames(annot)) {
+  rownames(annot) <- as.character(annot[["NA"]])
+  annot[["NA"]] <- NULL
+} else if ("V1" %in% colnames(annot)) {
+  rownames(annot) <- as.character(annot[["V1"]])
+  annot[["V1"]] <- NULL
+}
+
+# 7) Revisión rápida
+str(annot)
+head(annot)
+
+
+matrix <- read.csv(dataPath, "GSM4972209_Mouse_GBM_tumor.WT1_2_3_whole_brain.WT5wb_Microglia.subset.filtered.gene.bc.matrix.csv",
+                   header = TRUE, row.names = 1)
+```
+
+# Intento2
+
+## 1. Load RNA counts
+```{r load-rna}
+cat("Loading RNA counts...\n")
+
+rna_file <- file.path(dataPath, "GSE163120_Citeseq_Mouse.GBM.KO4_WT4.filtered.RNA.feature.bc.matrix.csv.gz")
+
+# Read with data.table (faster for large files)
+rna_data <- fread(rna_file, header = TRUE)
+
+cat("RNA data dimensions:", dim(rna_data), "\n")
+cat("First few rows:\n")
+print(rna_data[1:5, 1:5])
+```
+
+## 2. Load ADT counts
+```{r load-adt}
+cat("\nLoading ADT counts...\n")
+
+adt_file <- file.path(dataPath, "GSE163120_Citeseq_Mouse.GBM.KO4_WT4.filtered.ADT.feature.bc.matrix.csv.gz")
+
+adt_data <- fread(adt_file, header = TRUE)
+
+cat("ADT data dimensions:", dim(adt_data), "\n")
+cat("Antibodies included:\n")
+print(adt_data[1:5, 1:5])
+```
+
+## 3. Load Metadata
+```{r load-metadata}
+cat("\nLoading cell metadata...\n")
+
+meta_file <- file.path(dataPath, "GSE163120_annot.Citeseq_Mouse.GBM.KO4_WT4.csv.gz")
+
+metadata <- fread(meta_file, header = FALSE)
+
+cat("Metadata dimensions:", dim(metadata), "\n")
+cat("Columns available:\n")
+print(colnames(metadata))
+
+cat("\nFirst rows:\n")
+print(head(metadata))
+
+# Check unique conditions
+cat("\nUnique conditions in metadata:\n")
+if("orig.ident" %in% colnames(metadata)) {
+  print(table(metadata$orig.ident))
+}
+if("sample" %in% colnames(metadata)) {
+  print(table(metadata$sample))
+}
+```
+
+## 4. Process RNA data into matrix
+```{r process-rna}
+cat("\nProcessing RNA data into sparse matrix...\n")
+
+# First column should be gene names
+gene_names <- rna_data[[1]]
+rna_data <- rna_data[, -1]  # Remove gene column
+
+# Convert to matrix
+rna_matrix <- as.matrix(rna_data)
+rownames(rna_matrix) <- gene_names
+
+# Convert to sparse matrix (save memory)
+rna_matrix <- as(rna_matrix, "dgCMatrix")
+
+cat("RNA matrix dimensions:", dim(rna_matrix), "\n")
+cat("Genes:", nrow(rna_matrix), "\n")
+cat("Cells:", ncol(rna_matrix), "\n")
+cat("Sparsity:", round(100 * (1 - nnzero(rna_matrix)/length(rna_matrix)), 2), "%\n")
+
+# Check for duplicated gene names
+if(any(duplicated(rownames(rna_matrix)))) {
+  cat("WARNING: Duplicated gene names found - making unique\n")
+  rownames(rna_matrix) <- make.unique(rownames(rna_matrix))
+}
+```
+
+## 5. Process ADT data into matrix
+```{r process-adt}
+cat("\nProcessing ADT data into sparse matrix...\n")
+
+# First column should be antibody names
+antibody_names <- adt_data[[1]]
+adt_data <- adt_data[, -1]
+
+# Convert to matrix
+adt_matrix <- as.matrix(adt_data)
+rownames(adt_matrix) <- antibody_names
+
+# Convert to sparse matrix
+adt_matrix <- as(adt_matrix, "dgCMatrix")
+
+cat("ADT matrix dimensions:", dim(adt_matrix), "\n")
+cat("Antibodies:", nrow(adt_matrix), "\n")
+cat("Cells:", ncol(adt_matrix), "\n")
+
+cat("\nAntibodies included:\n")
+print(rownames(adt_matrix))
+```
+
+## 6. Verify cell alignment
+```{r verify-alignment}
+cat("\nVerifying cell barcode alignment...\n")
+
+# Check if column names match between RNA and ADT
+rna_cells <- colnames(rna_matrix)
+adt_cells <- colnames(adt_matrix)
+meta_cells <- metadata[[1]]  # Assuming first column has cell IDs
+
+cat("RNA cells:", length(rna_cells), "\n")
+cat("ADT cells:", length(adt_cells), "\n")
+cat("Metadata cells:", length(meta_cells), "\n")
+
+# Find common cells
+common_cells <- Reduce(intersect, list(rna_cells, adt_cells, meta_cells))
+cat("\nCommon cells across all datasets:", length(common_cells), "\n")
+
+# Subset to common cells
+rna_matrix <- rna_matrix[, common_cells]
+adt_matrix <- adt_matrix[, common_cells]
+metadata <- metadata[metadata[[1]] %in% common_cells, ]
+
+cat("Final cell count:", ncol(rna_matrix), "\n")
+```
+
+# Create Seurat Object
+
+## Create object with RNA + ADT
+```{r create-seurat}
+cat("\nCreating Seurat object...\n")
+
+# Create Seurat object with RNA
+seurat_obj <- CreateSeuratObject(
+  counts = rna_matrix,
+  project = "GSE163120_GBM",
+  assay = "RNA",
+  min.cells = 0,      # No filtering yet
+  min.features = 0    # Keep all for QC visualization
+)
+
+cat("Seurat object created with", ncol(seurat_obj), "cells\n")
+
+# Add ADT assay
+seurat_obj[["ADT"]] <- CreateAssayObject(counts = adt_matrix)
+
+cat("ADT assay added with", nrow(seurat_obj[["ADT"]]), "antibodies\n")
+
+# Add metadata
+# Match metadata to cell order
+cell_order <- colnames(seurat_obj)
+metadata_matched <- metadata[match(cell_order, metadata[[1]]), ]
+
+for(col in colnames(metadata_matched)[-1]) {  # Skip first column (cell IDs)
+  seurat_obj@meta.data[[col]] <- metadata_matched[[col]]
+}
+
+cat("Metadata columns added:", ncol(metadata_matched)-1, "\n")
+```
+
+## Inspect object structure
+```{r inspect-object}
+cat("\n=== SEURAT OBJECT SUMMARY ===\n")
+cat("Project:", Project(seurat_obj), "\n")
+cat("Total cells:", ncol(seurat_obj), "\n")
+cat("Total genes:", nrow(seurat_obj), "\n\n")
+
+cat("Assays:\n")
+for(assay_name in Assays(seurat_obj)) {
+  assay_obj <- seurat_obj[[assay_name]]
+  cat("  -", assay_name, ":", nrow(assay_obj), "features\n")
+}
+
+cat("\nMetadata columns:\n")
+print(colnames(seurat_obj@meta.data))
+
+cat("\nSample distribution:\n")
+# Find condition column (might be 'orig.ident', 'sample', 'condition', etc.)
+condition_cols <- grep("ident|sample|condition|genotype", 
+                       colnames(seurat_obj@meta.data), 
+                       value = TRUE, ignore.case = TRUE)
+if(length(condition_cols) > 0) {
+  for(col in condition_cols) {
+    cat("\n", col, ":\n")
+    print(table(seurat_obj@meta.data[[col]]))
+  }
+}
+```
+
+# Quality Control Metrics
+
+## Calculate QC metrics
+```{r calculate-qc}
+cat("\nCalculating QC metrics...\n")
+
+# Mitochondrial genes (mouse: start with "mt-" or "Mt-")
+seurat_obj[["percent.mt"]] <- PercentageFeatureSet(
+  seurat_obj, 
+  pattern = "^[Mm][Tt]-",
+  assay = "RNA"
+)
+
+# Ribosomal genes
+seurat_obj[["percent.ribo"]] <- PercentageFeatureSet(
+  seurat_obj, 
+  pattern = "^Rp[sl]",
+  assay = "RNA"
+)
+
+# Hemoglobin genes
+seurat_obj[["percent.hb"]] <- PercentageFeatureSet(
+  seurat_obj, 
+  pattern = "^Hb[^(p)]",
+  assay = "RNA"
+)
+
+# ADT metrics
+DefaultAssay(seurat_obj) <- "ADT"
+seurat_obj[["nCount_ADT"]] <- colSums(seurat_obj[["ADT"]]@counts)
+seurat_obj[["nFeature_ADT"]] <- colSums(seurat_obj[["ADT"]]@counts > 0)
+
+# Switch back to RNA
+DefaultAssay(seurat_obj) <- "RNA"
+
+cat("QC metrics calculated!\n")
+```
+
+## QC Summary Statistics
+```{r qc-summary}
+# Summary by condition
+condition_col <- condition_cols[1]  # Use first condition column found
+
+qc_stats <- seurat_obj@meta.data %>%
+  group_by(!!sym(condition_col)) %>%
+  summarise(
+    n_cells = n(),
+    median_genes = median(nFeature_RNA),
+    mean_genes = round(mean(nFeature_RNA), 0),
+    median_UMIs = median(nCount_RNA),
+    mean_UMIs = round(mean(nCount_RNA), 0),
+    median_mt = round(median(percent.mt), 2),
+    mean_mt = round(mean(percent.mt), 2),
+    median_ADT = median(nCount_ADT),
+    .groups = "drop"
+  )
+
+print(qc_stats)
+
+write.csv(qc_stats,
+          file.path(reportsPath, "qc_summary_stats.csv"),
+          row.names = FALSE)
+```
+
+## QC Visualizations
+```{r qc-plots, fig.width=14, fig.height=10}
+# Violin plots
+p1 <- VlnPlot(seurat_obj, features = "nFeature_RNA",
+              group.by = condition_col, pt.size = 0) +
+  ggtitle("Genes Detected") +
+  theme(legend.position = "none")
+
+p2 <- VlnPlot(seurat_obj, features = "nCount_RNA",
+              group.by = condition_col, pt.size = 0) +
+  ggtitle("UMI Counts") +
+  theme(legend.position = "none")
+
+p3 <- VlnPlot(seurat_obj, features = "percent.mt",
+              group.by = condition_col, pt.size = 0) +
+  ggtitle("Mitochondrial %") +
+  geom_hline(yintercept = 10, linetype = "dashed", color = "red") +
+  theme(legend.position = "none")
+
+p4 <- VlnPlot(seurat_obj, features = "nCount_ADT",
+              group.by = condition_col, pt.size = 0) +
+  ggtitle("ADT Counts") +
+  theme(legend.position = "none")
+
+combined_qc <- (p1 | p2) / (p3 | p4)
+print(combined_qc)
+
+ggsave(file.path(reportsPath, "figures", "qc_violin_plots.png"),
+       plot = combined_qc, width = 14, height = 10, dpi = 300)
+```
+
+## Scatter plots
+```{r qc-scatter, fig.width=12, fig.height=8}
+p1 <- FeatureScatter(seurat_obj, 
+                     feature1 = "nCount_RNA", 
+                     feature2 = "nFeature_RNA",
+                     group.by = condition_col) +
+  ggtitle("RNA: UMIs vs Genes")
+
+p2 <- FeatureScatter(seurat_obj, 
+                     feature1 = "nCount_RNA", 
+                     feature2 = "percent.mt",
+                     group.by = condition_col) +
+  ggtitle("RNA: UMIs vs Mitochondrial %")
+
+p3 <- FeatureScatter(seurat_obj, 
+                     feature1 = "nCount_RNA", 
+                     feature2 = "nCount_ADT",
+                     group.by = condition_col) +
+  ggtitle("RNA vs ADT Counts")
+
+p4 <- FeatureScatter(seurat_obj, 
+                     feature1 = "nFeature_RNA", 
+                     feature2 = "nFeature_ADT",
+                     group.by = condition_col) +
+  ggtitle("RNA vs ADT Features")
+
+combined_scatter <- (p1 | p2) / (p3 | p4)
+print(combined_scatter)
+
+ggsave(file.path(reportsPath, "figures", "qc_scatter_plots.png"),
+       plot = combined_scatter, width = 12, height = 8, dpi = 300)
+```
+
+# Explore ADT Markers
+
+## Normalize ADT data
+```{r normalize-adt}
+cat("\nNormalizing ADT data (CLR)...\n")
+
+DefaultAssay(seurat_obj) <- "ADT"
+
+seurat_obj <- NormalizeData(
+  seurat_obj,
+  assay = "ADT",
+  normalization.method = "CLR",
+  margin = 2
+)
+
+seurat_obj <- ScaleData(seurat_obj, assay = "ADT")
+
+cat("ADT normalized!\n")
+```
+
+## ADT heatmap
+```{r adt-heatmap, fig.width=10, fig.height=8}
+library(pheatmap)
+
+# Average ADT expression
+avg_adt <- AverageExpression(seurat_obj,
+                             assays = "ADT",
+                             group.by = condition_col,
+                             slot = "data")
+
+adt_matrix_avg <- as.matrix(avg_adt$ADT)
+
+# Remove zero variance
+adt_matrix_filt <- adt_matrix_avg[apply(adt_matrix_avg, 1, var) > 0, ]
+
+pheatmap(adt_matrix_filt,
+         scale = "row",
+         cluster_rows = TRUE,
+         cluster_cols = TRUE,
+         color = colorRampPalette(c("blue", "white", "red"))(50),
+         main = "Average ADT Expression",
+         fontsize = 10,
+         filename = file.path(reportsPath, "figures", "adt_heatmap.png"),
+         width = 8, height = 10)
+
+pheatmap(adt_matrix_filt,
+         scale = "row",
+         main = "Average ADT Expression")
+```
+
+# Check DC Markers (Before Filtering)
+
+## Define DC markers
+```{r dc-markers-def}
+# Marcadores de células dendríticas en ratón
+dc_markers_rna <- c(
+  # Pan-DC
+  "Itgax",    # CD11c
+  "H2-Aa",    # MHC-II
+  "Cd74",     # Invariant chain
+  "Flt3",     # Flt3 (DC progenitor)
+  
+  # cDC1
+  "Xcr1",     # XCR1 (cDC1 marker)
+  "Clec9a",   # CLEC9A
+  "Cd8a",     # CD8a
+  "Batf3",    # BATF3 (cDC1 TF)
+  "Irf8",     # IRF8
+  
+  # cDC2
+  "Sirpa",    # SIRPa (CD172a) - cDC2
+  "Itgam",    # CD11b
+  "Cd4",      # CD4
+  "Clec10a",  # CD301
+  
+  # Migratory/Mature DCs
+  "Ccr7",     # CCR7 (migratory)
+  "Fscn1",    # Fascin (mature)
+  "Cd83",     # CD83 (activation)
+  "Ccl22",    # CCL22 (regulatory)
+  
+  # pDC
+  "Siglech",  # Siglec-H
+  "Bst2"      # BST2 (PDCA-1)
+)
+
+# ADT markers (if available)
+dc_markers_adt <- c(
+  "CD11c",
+  "MHCII",
+  "CD103",  # cDC1
+  "XCR1",   # cDC1
+  "CD172a", # SIRPa (cDC2)
+  "CD11b",  # cDC2
+  "CCR7"    # Migratory
+)
+
+cat("DC markers defined:\n")
+cat("  RNA markers:", length(dc_markers_rna), "\n")
+cat("  ADT markers:", length(dc_markers_adt), "\n")
+```
+
+## Visualize RNA DC markers
+```{r dc-markers-rna, fig.width=14, fig.height=12}
+DefaultAssay(seurat_obj) <- "RNA"
+
+available_rna <- intersect(dc_markers_rna, rownames(seurat_obj))
+cat("\nAvailable RNA DC markers:", length(available_rna), "\n")
+print(available_rna)
+
+if(length(available_rna) > 0) {
+  p_rna <- VlnPlot(seurat_obj,
+                   features = available_rna,
+                   group.by = condition_col,
+                   ncol = 4,
+                   pt.size = 0)
+  
+  print(p_rna)
+  
+  ggsave(file.path(reportsPath, "figures", "dc_markers_RNA_violin.png"),
+         plot = p_rna, width = 14, height = 12, dpi = 300)
+}
+```
+
+## Visualize ADT DC markers
+```{r dc-markers-adt, fig.width=12, fig.height=8}
+DefaultAssay(seurat_obj) <- "ADT"
+
+# Check available ADT markers (flexible matching)
+adt_names <- rownames(seurat_obj[["ADT"]])
+available_adt <- c()
+
+for(marker in dc_markers_adt) {
+  matches <- grep(marker, adt_names, value = TRUE, ignore.case = TRUE)
+  if(length(matches) > 0) {
+    available_adt <- c(available_adt, matches[1])  # Take first match
+  }
+}
+
+cat("\nAvailable ADT DC markers:", length(available_adt), "\n")
+print(available_adt)
+
+if(length(available_adt) > 0) {
+  p_adt <- VlnPlot(seurat_obj,
+                   features = available_adt,
+                   group.by = condition_col,
+                   ncol = 3,
+                   pt.size = 0)
+  
+  print(p_adt)
+  
+  ggsave(file.path(reportsPath, "figures", "dc_markers_ADT_violin.png"),
+         plot = p_adt, width = 12, height = 8, dpi = 300)
+}
+```
+
+# Save Raw Object
+```{r save-raw}
+cat("\nSaving raw Seurat object...\n")
+
+saveRDS(seurat_obj,
+        file.path(objectsPath, paste0(prefix, "_seurat_raw.rds")))
+
+cat("Object saved!\n")
+cat("File:", file.path(objectsPath, paste0(prefix, "_seurat_raw.rds")), "\n")
+cat("Size:", round(file.size(file.path(objectsPath, paste0(prefix, "_seurat_raw.rds")))/1024^2, 2), "MB\n")
+```
+
+# Summary
+```{r summary-report}
+cat("\n=== LOADING SUMMARY ===\n")
+cat("Dataset: GSE163120 - Glioblastoma CITE-seq\n")
+cat("Total cells loaded:", ncol(seurat_obj), "\n")
+cat("RNA features:", nrow(seurat_obj[["RNA"]]), "\n")
+cat("ADT features:", nrow(seurat_obj[["ADT"]]), "\n")
+cat("\nConditions:\n")
+print(table(seurat_obj@meta.data[[condition_col]]))
+
+cat("\nQC metrics calculated:\n")
+cat("  - percent.mt\n")
+cat("  - percent.ribo\n")
+cat("  - percent.hb\n")
+cat("  - nCount_ADT\n")
+cat("  - nFeature_ADT\n")
+
+cat("\nDC markers checked:\n")
+cat("  - RNA:", length(available_rna), "markers\n")
+cat("  - ADT:", length(available_adt), "markers\n")
+
+cat("\n=== NEXT STEPS ===\n")
+cat("1. Filter low-quality cells\n")
+cat("2. Normalize RNA data\n")
+cat("3. Dimensional reduction (PCA, UMAP)\n")
+cat("4. Clustering\n")
+cat("5. Filter for DC populations\n")
+cat("6. Re-normalize and re-cluster DCs only\n")
+cat("7. Visualize DC markers with DimPlot\n")
+```
+
+# Intento 3
+# Load Data
+
+## 1. Load RNA counts
+```{r load-rna}
+cat("Loading RNA counts...\n")
+
+rna_file <- file.path(dataPath, "GSE163120_Citeseq_Mouse.GBM.KO4_WT4.filtered.RNA.feature.bc.matrix.csv.gz")
+rna_data <- fread(rna_file, header = TRUE)
+
+cat("RNA data dimensions:", dim(rna_data), "\n")
+
+# First column = gene names
+gene_names <- rna_data[[1]]
+rna_data <- rna_data[, -1]
+
+# Convert to sparse matrix
+rna_matrix <- as.matrix(rna_data)
+rownames(rna_matrix) <- gene_names
+rna_matrix <- as(rna_matrix, "dgCMatrix")
+
+cat("RNA matrix: ", nrow(rna_matrix), "genes ×", ncol(rna_matrix), "cells\n")
+cat("Sparsity:", round(100 * (1 - nnzero(rna_matrix)/length(rna_matrix)), 2), "%\n")
+
+# Check duplicates
+if(any(duplicated(rownames(rna_matrix)))) {
+  cat("WARNING: Duplicated gene names - making unique\n")
+  rownames(rna_matrix) <- make.unique(rownames(rna_matrix))
+}
+```
+
+## 2. Load ADT counts
+```{r load-adt}
+cat("\nLoading ADT counts...\n")
+
+adt_file <- file.path(dataPath, "GSE163120_Citeseq_Mouse.GBM.KO4_WT4.filtered.ADT.feature.bc.matrix.csv.gz")
+adt_data <- fread(adt_file, header = TRUE)
+
+# First column = antibody names
+antibody_names <- adt_data[[1]]
+adt_data <- adt_data[, -1]
+
+adt_matrix <- as.matrix(adt_data)
+rownames(adt_matrix) <- antibody_names
+adt_matrix <- as(adt_matrix, "dgCMatrix")
+
+cat("ADT matrix:", nrow(adt_matrix), "antibodies ×", ncol(adt_matrix), "cells\n")
+cat("\nAntibodies (first 20):\n")
+print(head(rownames(adt_matrix), 20))
+```
+
+## 3. Load Metadata (CORRECTED)
+```{r load-metadata}
+cat("\nLoading metadata...\n")
+
+meta_file <- file.path(dataPath, "GSE163120_annot.Citeseq_Mouse.GBM.KO4_WT4.csv.gz")
+
+# Load WITHOUT header
+metadata <- fread(meta_file, header = FALSE)
+
+cat("Metadata dimensions:", dim(metadata), "\n")
+
+# Assign proper column names based on structure
+# V1 = cell_type, V2 = barcode, V3 = sample/genotype, V4 = ?, V5-V7 = ?
+colnames(metadata) <- c("cluster", "cell", "ident", "sample", "V5", "RNA_UMAP_1", "V7", "RNA_UMAP_2")
+
+cat("\nMetadata columns:\n")
+print(colnames(metadata))
+
+cat("\nFirst rows:\n")
+print(head(metadata))
+
+cat("\nUnique samples:\n")
+print(table(metadata$sample))
+
+cat("\nUnique cell types:\n")
+print(table(metadata$cell_type))
+```
+
+## 4. Align cells across datasets
+```{r align-cells}
+cat("\nAligning cell barcodes...\n")
+
+# Get cell IDs
+rna_cells <- colnames(rna_matrix)
+adt_cells <- colnames(adt_matrix)
+meta_cells <- metadata$ident  # NOW using correct column
+
+cat("RNA cells:", length(rna_cells), "\n")
+cat("ADT cells:", length(adt_cells), "\n")
+cat("Metadata cells:", length(meta_cells), "\n")
+
+# Find common cells
+common_cells <- Reduce(intersect, list(rna_cells, adt_cells, meta_cells))
+cat("\nCommon cells:", length(common_cells), "\n")
+
+if(length(common_cells) == 0) {
+  cat("\nERROR: No common cells found!\n")
+  cat("Checking barcode formats...\n")
+  cat("RNA example:", head(rna_cells, 3), "\n")
+  cat("ADT example:", head(adt_cells, 3), "\n")
+  cat("Meta example:", head(meta_cells, 3), "\n")
+  stop("Cell barcode mismatch - check formats")
+}
+
+# Subset to common cells
+rna_matrix <- rna_matrix[, common_cells]
+adt_matrix <- adt_matrix[, common_cells]
+metadata <- metadata[metadata$barcode %in% common_cells, ]
+
+# Order metadata to match matrix
+metadata <- metadata[match(common_cells, metadata$barcode), ]
+
+cat("\nFinal aligned cells:", ncol(rna_matrix), "\n")
+```
+
+# Create Seurat Object
+```{r create-seurat}
+cat("\nCreating Seurat object...\n")
+
+# Create with RNA
+seurat_obj <- CreateSeuratObject(
+  counts = rna_matrix,
+  project = "GSE163120_GBM",
+  assay = "RNA",
+  min.cells = 0,
+  min.features = 0
+)
+
+cat("Seurat object:", ncol(seurat_obj), "cells\n")
+
+# Add ADT
+seurat_obj[["ADT"]] <- CreateAssayObject(counts = adt_matrix)
+
+cat("ADT assay added:", nrow(seurat_obj[["ADT"]]), "antibodies\n")
+
+# Add metadata
+for(col in colnames(metadata)) {
+  if(col != "ident") {  # Skip barcode column
+    seurat_obj@meta.data[[col]] <- metadata[[col]]
+  }
+}
+
+cat("Metadata added:", sum(colnames(metadata) != "barcode"), "columns\n")
+```
+
+## Inspect object
+```{r inspect-object}
+cat("\n=== SEURAT OBJECT SUMMARY ===\n")
+cat("Project:", Project(seurat_obj), "\n")
+cat("Cells:", ncol(seurat_obj), "\n")
+cat("Genes:", nrow(seurat_obj), "\n\n")
+
+cat("Assays:\n")
+for(assay in Assays(seurat_obj)) {
+  cat("  -", assay, ":", nrow(seurat_obj[[assay]]), "features\n")
+}
+
+cat("\nMetadata columns:\n")
+print(colnames(seurat_obj@meta.data))
+
+cat("\n--- Sample distribution ---\n")
+print(table(seurat_obj$sample))
+
+cat("\n--- Cell type distribution ---\n")
+print(table(seurat_obj@meta.data))
+```
+
+# Quality Control
+```{r calculate-qc}
+cat("\nCalculating QC metrics...\n")
+
+# Mitochondrial %
+seurat_obj[["percent.mt"]] <- PercentageFeatureSet(
+  seurat_obj, 
+  pattern = "^[Mm][Tt]-",
+  assay = "RNA"
+)
+
+# Ribosomal %
+seurat_obj[["percent.ribo"]] <- PercentageFeatureSet(
+  seurat_obj, 
+  pattern = "^Rp[sl]",
+  assay = "RNA"
+)
+
+# Hemoglobin %
+seurat_obj[["percent.hb"]] <- PercentageFeatureSet(
+  seurat_obj, 
+  pattern = "^Hb[^(p)]",
+  assay = "RNA"
+)
+
+# ADT metrics
+DefaultAssay(seurat_obj) <- "ADT"
+seurat_obj[["nCount_ADT"]] <- colSums(seurat_obj[["ADT"]]@counts)
+seurat_obj[["nFeature_ADT"]] <- colSums(seurat_obj[["ADT"]]@counts > 0)
+
+DefaultAssay(seurat_obj) <- "RNA"
+
+cat("QC metrics calculated\n")
+```
+
+## QC Summary
+```{r qc-summary}
+qc_stats <- seurat_obj@meta.data %>%
+  group_by(sample) %>%
+  summarise(
+    n_cells = n(),
+    median_genes = median(nFeature_RNA),
+    mean_genes = round(mean(nFeature_RNA), 0),
+    median_UMIs = median(nCount_RNA),
+    mean_UMIs = round(mean(nCount_RNA), 0),
+    median_mt = round(median(percent.mt), 2),
+    mean_mt = round(mean(percent.mt), 2),
+    median_ADT = median(nCount_ADT),
+    .groups = "drop"
+  )
+
+print(qc_stats)
+
+write.csv(qc_stats,
+          file.path(reportsPath, "qc_summary_stats.csv"),
+          row.names = FALSE)
+```
+
+## QC Plots
+```{r qc-plots, fig.width=14, fig.height=10}
+p1 <- VlnPlot(seurat_obj, features = "nFeature_RNA",
+              group.by = "sample", pt.size = 0) +
+  ggtitle("Genes Detected")
+
+p2 <- VlnPlot(seurat_obj, features = "nCount_RNA",
+              group.by = "sample", pt.size = 0) +
+  ggtitle("UMI Counts")
+
+p3 <- VlnPlot(seurat_obj, features = "percent.mt",
+              group.by = "sample", pt.size = 0) +
+  ggtitle("Mitochondrial %") +
+  geom_hline(yintercept = 10, linetype = "dashed", color = "red")
+
+p4 <- VlnPlot(seurat_obj, features = "nCount_ADT",
+              group.by = "sample", pt.size = 0) +
+  ggtitle("ADT Counts")
+
+combined <- (p1 | p2) / (p3 | p4)
+print(combined)
+
+ggsave(file.path(reportsPath, "figures", "qc_violin_plots.png"),
+       plot = combined, width = 14, height = 10, dpi = 300)
+```
+
+# Check DC Markers (Before Filtering)
+
+## Define markers
+```{r dc-markers-def}
+dc_markers_rna <- c(
+  # Pan-DC
+  "Itgax", "H2-Aa", "Cd74", "Flt3",
+  # cDC1
+  "Xcr1", "Clec9a", "Cd8a", "Batf3", "Irf8",
+  # cDC2
+  "Sirpa", "Itgam", "Cd4", "Clec10a",
+  # Migratory/Mature
+  "Ccr7", "Fscn1", "Cd83", "Ccl22",
+  # pDC
+  "Siglech", "Bst2"
+)
+
+dc_markers_adt <- c(
+  "CD11c", "IA-IE", "CD103", "XCR1",
+  "CD172a", "CD11b", "CD197", "CD83"
+)
+```
+
+## RNA markers
+```{r dc-rna-markers, fig.width=14, fig.height=12}
+DefaultAssay(seurat_obj) <- "RNA"
+
+available_rna <- intersect(dc_markers_rna, rownames(seurat_obj))
+cat("\nAvailable RNA DC markers (", length(available_rna), "):\n")
+print(available_rna)
+
+if(length(available_rna) > 0) {
+  p_rna <- VlnPlot(seurat_obj,
+                   features = available_rna,
+                   group.by = "sample",
+                   ncol = 4,
+                   pt.size = 0)
+  
+  print(p_rna)
+  
+  ggsave(file.path(reportsPath, "figures", "dc_markers_RNA_violin_before_filter.png"),
+         plot = p_rna, width = 14, height = 12, dpi = 300)
+}
+```
+
+## ADT markers
+```{r dc-adt-markers, fig.width=12, fig.height=8}
+DefaultAssay(seurat_obj) <- "ADT"
+DefaultAssay(seurat_obj) <- "RNA"
+# Normalize ADT first
+seurat_obj <- NormalizeData(seurat_obj, assay = "ADT",
+                            normalization.method = "CLR", margin = 2)
+
+available_adt <- intersect(dc_markers_adt, rownames(seurat_obj[["ADT"]]))
+cat("\nAvailable ADT DC markers (", length(available_adt), "):\n")
+print(available_adt)
+
+if(length(available_adt) > 0) {
+  p_adt <- VlnPlot(seurat_obj,
+                   features = available_adt,
+                   group.by = "sample",
+                   ncol = 3,
+                   pt.size = 0)
+  
+  print(p_adt)
+  
+  ggsave(file.path(reportsPath, "figures", "dc_markers_ADT_violin_before_filter.png"),
+         plot = p_adt, width = 12, height = 8, dpi = 300)
+}
+```
+
+# Save Raw Object
+```{r save-raw}
+saveRDS(seurat_obj,
+        file.path(objectsPath, paste0(prefix, "_seurat_raw.rds")))
+
+cat("\n✓ Raw object saved!\n")
+cat("  Path:", file.path(objectsPath, paste0(prefix, "_seurat_raw.rds")), "\n")
+cat("  Size:", round(file.size(file.path(objectsPath, paste0(prefix, "_seurat_raw.rds")))/1024^2, 2), "MB\n")
+```
+
+# Summary
+```{r summary}
+cat("\n=== DATASET SUMMARY ===\n")
+cat("Total cells:", ncol(seurat_obj), "\n")
+cat("RNA genes:", nrow(seurat_obj[["RNA"]]), "\n")
+cat("ADT antibodies:", nrow(seurat_obj[["ADT"]]), "\n")
+
+cat("\n--- Samples (WT vs KO) ---\n")
+print(table(seurat_obj$sample))
+
+cat("\n--- Cell types ---\n")
+cell_type_counts <- sort(table(seurat_obj$cell_type), decreasing = TRUE)
+print(cell_type_counts)
+
+cat("\n--- DC-related cell types ---\n")
+dc_types <- grep("DC|dendritic", names(cell_type_counts), 
+                 value = TRUE, ignore.case = TRUE)
+if(length(dc_types) > 0) {
+  print(cell_type_counts[dc_types])
+} else {
+  cat("No obvious DC types in annotation\n")
+  cat("Check: Myeloid, Monocyte, Macrophage annotations\n")
+}
+
+cat("\n=== NEXT STEPS ===\n")
+cat("1. Normalize RNA (LogNormalize or SCTransform)\n")
+cat("2. Dimensional reduction (PCA, UMAP)\n")
+cat("3. Clustering\n")
+cat("4. Filter for DC populations based on:\n")
+cat("   - Cell type annotation\n")
+cat("   - DC marker expression (Itgax+, H2-Aa+)\n")
+cat("5. Re-normalize DC subset\n")
+cat("6. Re-cluster DCs\n")
+cat("7. Visualize DC markers with DimPlot\n")
+```
+
+```{r}
+metadata <- as.data.frame(metadata)
+
+rownames(metadata) <- metadata$ident
+metadata$ident <- NULL
+metadata <- metadata[colnames(seurat_obj), ]
+
+saveRDS(seurat_obj, file = "seurat_obj.rds")
+
+
+```
+
+```{r}
+# Ver TODOS los cell types anotados
+cat("\n=== CELL TYPES EN EL DATASET ===\n")
+cell_type_table <- sort(table(seurat_obj$cell), decreasing = TRUE)
+print(cell_type_table)
+
+# Buscar tipos relacionados con DCs
+cat("\n=== POSIBLES TIPOS DC ===\n")
+dc_related <- grep("DC|dendritic|Dendritic", 
+                   names(cell_type_table), 
+                   value = TRUE, 
+                   ignore.case = TRUE)
+
+if(length(dc_related) > 0) {
+  cat("DCs encontradas en anotación:\n")
+  print(cell_type_table[dc_related])
+} else {
+  cat("No hay 'DC' en nombres. Mostrando tipos mieloides:\n")
+  myeloid <- grep("Myeloid|Mono|Macro|mDC|pDC|cDC", 
+                  names(cell_type_table), 
+                  value = TRUE, 
+                  ignore.case = TRUE)
+  if(length(myeloid) > 0) {
+    print(cell_type_table[myeloid])
+  }
+}
+
+# Mostrar TODOS los tipos para inspección manual
+cat("\n=== TODOS LOS TIPOS (primeros 30) ===\n")
+print(head(cell_type_table, 30))
+```
+
+```{r}
+library(Seurat)
+```
+
+
+```{r}
+DefaultAssay(seurat_obj) <- "RNA"
+
+# Normalizar
+seurat_obj <- NormalizeData(seurat_obj, verbose = FALSE)
+seurat_obj <- FindVariableFeatures(seurat_obj, 
+                                      nfeatures = 2500,
+                                      verbose = FALSE)
+seurat_obj <- ScaleData(seurat_obj,
+                           vars.to.regress = "percent.mt",
+                           verbose = FALSE)
+
+# PCA con 25 componentes
+seurat_obj <- RunPCA(seurat_obj, 
+                        npcs = 25,
+                        verbose = FALSE,
+                        seed.use = 42)
+
+# UMAP
+seurat_obj <- RunUMAP(seurat_obj,
+                         dims = 1:25,
+                         verbose = FALSE,
+                         seed.use = 42)
+```
+
+```{r}
+unique(seurat_obj@meta.data$cell)
+table(seurat_obj$cell)
+table(seurat_obj$cell, seurat_obj$sample)
+
+
+
+a <- DimPlot(seurat_obj, reduction = "umap", group.by = "cell", label = TRUE, repel = TRUE)
+
+ggsave(file.path(reportsPath, "figures", "UMAP_all_PCA_UMAP_mio.png"),
+plot = a, width = 10, height = 7, dpi = 300)
+
+
+umap_mat <- as.matrix(seurat_obj@meta.data[, c("RNA_UMAP_1", "RNA_UMAP_2")])
+
+seurat_obj[["umap_custom"]] <- CreateDimReducObject(
+  embeddings = umap_mat,
+  key = "UMAP_",
+  assay = DefaultAssay(seurat_obj)
+)
+p <- DimPlot(seurat_obj, reduction = "umap_custom", group.by = "cell", label = TRUE, repel = TRUE)
+
+ggsave(file.path(reportsPath, "figures", "UMAP_all.png"),
+plot = p, width = 10, height = 7, dpi = 300)
+
+
+seura_dc <- subset(seurat_obj, subset = cell %in% c("mDC", "cDC1", "cDC2"))
+
+b <- DimPlot(seura_dc, reduction = "umap", group.by = "cell", label = TRUE, repel = TRUE)
+
+ggsave(file.path(reportsPath, "figures", "UMAP_all_PCA_UMAP_mio_DC.png"),
+plot = b, width = 10, height = 7, dpi = 300)
+
+```
+
+# Guardar el objeto final
+```{r}
+output_file <- file.path(objectsPath, paste0(prefix, "_seurat_obj.rds"))
+saveRDS(seurat_obj, file = output_file)
+cat("Objeto guardado en:", output_file, "\n")
+cat("Tamaño archivo (MB):", round(file.size(output_file) / 1024^2, 2), "\n")
+
+output_file <- file.path(objectsPath, paste0(prefix, "_seurat_dc.rds"))
+saveRDS(seura_dc, file = output_file)
+cat("Objeto guardado en:", output_file, "\n")
+cat("Tamaño archivo (MB):", round(file.size(output_file) / 1024^2, 2), "\n")
+
+```
+
+# Cargar objeto
+
+```{r}
+# Cargar objeto guardado
+output_file <- file.path(objectsPath, paste0(prefix, "_seurat_obj.rds"))
+seurat_obj <- readRDS(output_file)
+
+seurat_obj <- seurat_obj_DCs
+
+output_file <- file.path(objectsPath, paste0(prefix, "_seurat_dc.rds"))
+seura_dc <- readRDS(output_file)
+
+```
+
+
+
+```{r}
+DefaultAssay(seura_dc) <- "RNA"
+
+# Normalizar
+seura_dc <- NormalizeData(seura_dc, verbose = FALSE)
+seura_dc <- FindVariableFeatures(seura_dc, 
+                                      nfeatures = 2500,
+                                      verbose = FALSE)
+seura_dc <- ScaleData(seura_dc,
+                           vars.to.regress = "percent.mt",
+                           verbose = FALSE)
+
+# PCA con 25 componentes
+seura_dc <- RunPCA(seura_dc, 
+                        npcs = 25,
+                        verbose = FALSE,
+                        seed.use = 42)
+
+# UMAP
+seura_dc <- RunUMAP(seura_dc,
+                         dims = 1:25,
+                         verbose = FALSE,
+                         seed.use = 42)
+```
+
+```{r}
+c <- DimPlot(seura_dc, reduction = "umap", group.by = "cell", label = TRUE, repel = TRUE)
+
+ggsave(file.path(reportsPath, "figures", "UMAP_all_PCA_UMAP_mio_DC_recomputado.png"),
+plot = c, width = 10, height = 7, dpi = 300)
+```
+
+# Análisis de Marcadores Específicos
+
+## Marcadores DC Generales
+
+```{r dc-markers, fig.width=14, fig.height=10}
+dc_markers <- c(
+  # Pan-DC
+  "Itgax",    # CD11c
+  "H2-Aa",    # MHC-II
+  "Cd74",     # Invariant chain
+  # cDC1
+  "Xcr1",
+  "Clec9a",
+  "Cd8a",
+  # cDC2
+  "Sirpa",
+  "Itgam",    # CD11b
+  "Cd11b",
+  # Maduración
+  "Ccr7",
+  "Fscn1",
+  "Cd83",
+  # mregDC signature
+  "Cd63",     # KEY MARKER del paper!
+  "Cd274",    # PD-L1
+  "Pdcd1lg2"  # PD-L2
+)
+
+available_markers <- intersect(dc_markers, rownames(seura_dc))
+cat("Marcadores DC disponibles:", length(available_markers), "\n")
+
+if (length(available_markers) > 0) {
+  p_dc <- FeaturePlot(seura_dc, features = available_markers, 
+                     ncol = 4, reduction = "umap")
+  print(p_dc)
+  
+  ggsave(file.path(reportsPath, "figures", "dc_markers_umap_DC.png"),
+         plot = p_dc, width = 14, height = 12, dpi = 300)
+}
+```
+
+```{r}
+# Definir los marcadores en notación de ratón (minúsculas)
+dc_markers <- c(
+  # Pan-DC
+  "Itgax", "HLA-dra", "Cd74",
+  
+  # cDC1
+  "Xcr1", "Clec9a", "Batf3", "Irf8", "Cadm1",
+  
+  # cDC2
+  "CD1c", "Fcer1a", "Clec10a", "Itgax", "Irf4",
+  
+  # cDC2 maduro / migratorio
+  "Ccr7", "Lamp3", "Ccl19", "Ccl22",
+  
+  # mregDC
+  "Lamp3", "Cd63", "Ido1", "Ccl19", "Fscn1",
+  
+  # Monocitos
+  "Lyz", "S100a8", "S100a9", "Vcan",
+  
+  # Macrófagos
+  "C1qa", "C1qb", "C1qc", "Apoe", "Marco", "Msr1", "Mrc1"
+)
+
+available_markers <- intersect(dc_markers, rownames(seura_dc))
+cat("Marcadores DC disponibles:", length(available_markers), "\n")
+
+if (length(available_markers) > 0) {
+  p_dc <- FeaturePlot(seura_dc, features = available_markers, 
+                     ncol = 4, reduction = "umap")
+  print(p_dc)
+  
+  ggsave(file.path(reportsPath, "figures", "dc_markers_umap_DC_2.png"),
+         plot = p_dc, width = 14, height = 12, dpi = 300)
+}
+
+```
+```{r}
+# Ver qué assays hay en el objeto
+Assays(seura_dc)
+
+# Cambiar el assay activo a ADT
+DefaultAssay(seura_dc) <- "ADT"
+
+# Listar las features (proteínas) disponibles en ADT
+rownames(seura_dc[["ADT"]])
+
+```
+```{r}
+DefaultAssay(seura_dc) <- "ADT"
+
+
+# UMAP coloreado por marcadores clave
+p_dc <- FeaturePlot(seura_dc, 
+            features = c("XCR1", "CD11b", "CD172a", "CD274", "CD83", "CD86"), 
+            reduction = "umap", 
+            cols = c("lightgrey", "red"), 
+            ncol = 3)
+
+ggsave(file.path(reportsPath, "figures", "dc_markers_ADT_umap_DC.png"),
+         plot = p_dc, width = 14, height = 12, dpi = 300)
+
+```
+
+```{r}
+DefaultAssay(seura_dc) <- "RNA"
+genes_seurat <- rownames(seura_dc)
+
+length(genes_seurat)
+```
+# Guardar el objeto final
+```{r}
+output_file <- file.path(objectsPath, paste0(prefix, "_seurat_obj_def.rds"))
+saveRDS(seura_dc, file = output_file)
+cat("Objeto guardado en:", output_file, "\n")
+cat("Tamaño archivo (MB):", round(file.size(output_file) / 1024^2, 2), "\n")
+
+output_file <- file.path(objectsPath, paste0(prefix, "_seurat_dc.rds"))
+saveRDS(seura_dc, file = output_file)
+cat("Objeto guardado en:", output_file, "\n")
+cat("Tamaño archivo (MB):", round(file.size(output_file) / 1024^2, 2), "\n")
+
+```

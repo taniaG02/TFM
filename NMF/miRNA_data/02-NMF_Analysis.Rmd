@@ -1,0 +1,771 @@
+---
+title: "02-NMF_Analysis"
+author: "Tania Gonzalo Santana"
+date: "2025-11-10"
+output: html_document
+---
+# Librerías
+```{r setup, include=FALSE}
+## packages that will be used
+## rna-seq packages
+library("limma")
+library("DESeq2")
+library("edgeR")
+library("tximport")
+library("SummarizedExperiment")
+library("dplyr")
+library("purrr")
+library("Matrix")
+
+## genes
+library("biomaRt")
+library("org.Mm.eg.db")
+
+## visualization
+library("ggplot2")
+library("RColorBrewer")
+library("plotly")
+library("ggpubr")
+library("cowplot")
+library("ComplexHeatmap")
+library("circlize")
+library("ggvenn")
+
+## enrichment analysis
+library("decoupleR")
+library("OmnipathR")
+library("fgsea")
+library("msigdbr")
+library("msigdb")
+library("reactome.db")
+library("clusterProfiler")
+
+## clustering analysis
+library("dendextend")
+library("factoextra")
+library("cluster")
+
+## factor analysis
+library("fastTopics")
+library("NMF")
+library("umap")
+
+library(fastTopics)
+library(ComplexHeatmap)
+library(circlize)
+library(tidyverse)
+library(grid)
+library(ggthemes)
+library(cowplot)
+library(fgsea)
+library(msigdbr)
+library(org.Mm.eg.db)
+```
+
+```{r setup, include=FALSE}
+## paths
+projectPath <- here::here()
+sourceCode <- here::here("src")
+objectsPath <- here::here("objects", "02.NMF.Analysis")
+reportsPath <- here::here("reports/02.NMF.Analysis")
+prefix <- "02.NMF.Analysis"
+# prefix.prev <- "02.Preprocessing"
+# objectsPath.prev <- here::here("objects", "02.Preprocessing")
+```
+
+```{r setup, include=FALSE}
+## scr code
+source(file.path(sourceCode, "helperFunctions.R"))
+
+## rmarkdown settings
+knitr::opts_chunk$set(
+  echo = FALSE,
+  fig.align = "center",
+  fig.path = file.path(reportsPath, "plots/"),
+  fig.pos = "H",
+  message = FALSE,
+  warning = FALSE,
+  comment = NA,
+  dev = c("png"),
+  dpi = 300
+)
+
+## global options
+options(encoding = 'UTF-8')
+```
+
+
+# Load data
+
+```{r}
+rawCountsFGA_biomart <- readRDS(file = file.path(dataPath, "01.Preprocessing.without42.clean.rawCountsFGA_biomart.rds"))
+
+# DGEfiltData <- readRDS(
+#   file.path(objectsPath.prev, paste0(prefix.prev, ".DGEfiltData.rds"))
+# )
+
+cpmTMM_biomart <- readRDS(file.path(objectsPath, "01.Preprocessing.without42.clean.cpmTMM_biomart.rds"))
+
+lcpmTMM_biomart <- readRDS(file.path(objectsPath, "01.Preprocessing.without42.clean.lcpmTMM_biomart.rds"))
+
+colorsConditions <- readRDS(file = file.path(dataPath, "01.Preprocessing.without42.clean.colorsConditions.rds"))
+
+samplesMetadata <- readRDS(file = file.path(dataPath, "01.Preprocessing.without42.clean.samplesMetadata.rds"))
+
+genesMetadata <- readRDS(file = file.path(dataPath, "01.Preprocessing.without42.clean.genemetadata.rds"))
+```
+
+
+
+## Verificaciones iniciales
+
+```{r}
+# PRE-FLIGHT CHECKS: Verificar que todo está listo para el análisis NMF k=11
+
+library(tidyverse)
+library(fastTopics)
+
+cat("  PRE-FLIGHT CHECKS - NMF k=11 cDC1\n")
+
+# 1. VERIFICAR OBJETOS DISPONIBLES
+
+cat("1. Checking available objects...\n")
+
+required_objects <- c(
+  "k.grid.search.CPMs.DEGs.genes.cDC1",
+  "expr_corr_all_cpm_deg_DC1",
+  "lcpm_deg_cDC1",
+  "samplesMetadata.cDC1",
+  "unique_deg_genes_cDC1",
+  "colorsConditions"
+)
+
+for (obj in required_objects) {
+  if (exists(obj)) {
+    cat("  ✓", obj, "found\n")
+  } else {
+    cat("  ✗", obj, "NOT FOUND!\n")
+    stop(paste("Required object", obj, "is missing"))
+  }
+}
+
+cat("\n")
+
+# 2. VERIFICAR MODELO k=11
+
+cat("2. Checking NMF model k=11...\n")
+
+if (!"k11" %in% names(k.grid.search.CPMs.DEGs.genes.cDC1)) {
+  cat("  ✗ k=11 not found in model list\n")
+  cat("  Available models:", names(k.grid.search.CPMs.DEGs.genes.cDC1), "\n")
+  stop("k=11 model not found")
+}
+
+fit.k.11 <- k.grid.search.CPMs.DEGs.genes.cDC1[["k11"]]
+
+if (is.null(fit.k.11$L) || is.null(fit.k.11$F)) {
+  stop("  ✗ Model k=11 is incomplete (missing L or F matrix)")
+}
+
+cat("  ✓ Model k=11 loaded successfully\n")
+cat("    - L matrix (samples × topics):", dim(fit.k.11$L), "\n")
+cat("    - F matrix (genes × topics):", dim(fit.k.11$F), "\n")
+cat("\n")
+
+# 3. VERIFICAR DIMENSIONES
+
+cat("3. Checking data dimensions...\n")
+
+dim_expr_cpm <- dim(expr_corr_all_cpm_deg_DC1)
+dim_lcpm <- dim(lcpm_deg_cDC1)
+n_samples_meta <- nrow(samplesMetadata.cDC1)
+n_genes_deg <- length(unique_deg_genes_cDC1)
+n_samples_fit <- nrow(fit.k.11$L)
+n_genes_fit <- nrow(fit.k.11$F)
+
+cat("  Expression (CPM):", dim_expr_cpm[1], "genes ×", dim_expr_cpm[2], "samples\n")
+cat("  Expression (log-CPM):", dim_lcpm[1], "genes ×", dim_lcpm[2], "samples\n")
+cat("  Metadata:", n_samples_meta, "samples\n")
+cat("  DEG list:", n_genes_deg, "genes\n")
+cat("  Fit L matrix:", n_samples_fit, "samples\n")
+cat("  Fit F matrix:", n_genes_fit, "genes\n")
+
+# Check consistency
+checks_passed <- TRUE
+
+if (dim_expr_cpm[1] != n_genes_deg) {
+  cat("  ✗ Mismatch: expr_corr_all_cpm_deg_DC1 rows (", dim_expr_cpm[1], 
+      ") != unique_deg_genes_cDC1 (", n_genes_deg, ")\n")
+  checks_passed <- FALSE
+}
+
+if (dim_expr_cpm[2] != n_samples_meta) {
+  cat("  ✗ Mismatch: expr_corr_all_cpm_deg_DC1 cols (", dim_expr_cpm[2], 
+      ") != samplesMetadata.cDC1 rows (", n_samples_meta, ")\n")
+  checks_passed <- FALSE
+}
+
+if (n_samples_fit != n_samples_meta) {
+  cat("  ✗ Mismatch: Fit L matrix (", n_samples_fit, 
+      ") != metadata (", n_samples_meta, ")\n")
+  checks_passed <- FALSE
+}
+
+if (n_genes_fit != n_genes_deg) {
+  cat("  ✗ Mismatch: Fit F matrix (", n_genes_fit, 
+      ") != unique_deg_genes_cDC1 (", n_genes_deg, ")\n")
+  checks_passed <- FALSE
+}
+
+if (checks_passed) {
+  cat("  ✓ All dimensions are consistent\n")
+} else {
+  stop("Dimension mismatch detected!")
+}
+
+cat("\n")
+
+# 4. VERIFICAR ALINEACIÓN DE MUESTRAS
+
+cat("4. Checking sample alignment...\n")
+
+samples_expr <- colnames(expr_corr_all_cpm_deg_DC1)
+samples_meta <- samplesMetadata.cDC1$Condition
+samples_lcpm <- colnames(lcpm_deg_cDC1)
+
+if (!all(samples_expr == samples_meta)) {
+  cat("  ✗ Sample order mismatch between expression and metadata\n")
+  cat("  First 5 in expr:", head(samples_expr, 5), "\n")
+  cat("  First 5 in meta:", head(samples_meta, 5), "\n")
+  stop("Sample alignment error")
+}
+
+if (!all(samples_expr == samples_lcpm)) {
+  cat("  ✗ Sample order mismatch between CPM and log-CPM\n")
+  stop("Sample alignment error")
+}
+
+cat("  ✓ Sample alignment is correct\n")
+cat("\n")
+
+# 5. VERIFICAR VALORES DE EXPRESIÓN
+
+cat("5. Checking expression values...\n")
+
+# CPM (for NMF, should be non-negative)
+min_cpm <- min(expr_corr_all_cpm_deg_DC1, na.rm = TRUE)
+max_cpm <- max(expr_corr_all_cpm_deg_DC1, na.rm = TRUE)
+n_zeros_cpm <- sum(expr_corr_all_cpm_deg_DC1 == 0, na.rm = TRUE)
+n_negative_cpm <- sum(expr_corr_all_cpm_deg_DC1 < 0, na.rm = TRUE)
+
+cat("  CPM values:\n")
+cat("    - Min:", min_cpm, "\n")
+cat("    - Max:", max_cpm, "\n")
+cat("    - Zeros:", n_zeros_cpm, "(", 
+    round(n_zeros_cpm / length(expr_corr_all_cpm_deg_DC1) * 100, 2), "%)\n")
+cat("    - Negatives:", n_negative_cpm, "\n")
+
+if (n_negative_cpm > 0) {
+  cat("  ✗ WARNING: Negative values found in CPM data!\n")
+  cat("    NMF requires non-negative values\n")
+  stop("Cannot proceed with negative values")
+}
+
+cat("  ✓ CPM values are valid for NMF\n")
+
+# Log-CPM (for visualization, can have any values)
+min_lcpm <- min(lcpm_deg_cDC1, na.rm = TRUE)
+max_lcpm <- max(lcpm_deg_cDC1, na.rm = TRUE)
+
+cat("\n  Log-CPM values:\n")
+cat("    - Min:", min_lcpm, "\n")
+cat("    - Max:", max_lcpm, "\n")
+cat("  ✓ Log-CPM values are valid\n")
+
+cat("\n")
+
+# 6. VERIFICAR COLORES
+
+cat("6. Checking color palettes...\n")
+
+microRNAs_in_data <- unique(samplesMetadata.cDC1$microRNA)
+microRNAs_in_colors <- names(colorsConditions$microRNA)
+
+cat("  microRNAs in data:", paste(microRNAs_in_data, collapse = ", "), "\n")
+cat("  microRNAs in palette:", paste(microRNAs_in_colors, collapse = ", "), "\n")
+
+missing_colors <- setdiff(microRNAs_in_data, microRNAs_in_colors)
+
+if (length(missing_colors) > 0) {
+  cat("  ✗ Missing colors for:", paste(missing_colors, collapse = ", "), "\n")
+  cat("  You need to add colors for these microRNAs\n")
+  stop("Missing color definitions")
+}
+
+cat("  ✓ All microRNAs have assigned colors\n")
+cat("\n")
+
+# 7. VERIFICAR CONVERGENCIA DEL MODELO
+
+cat("7. Checking model convergence...\n")
+
+if (is.null(fit.k.11$progress)) {
+  cat("  ⚠ No progress information available\n")
+} else {
+  final_iter <- tail(fit.k.11$progress, 1)
+  cat("  Final iteration:", final_iter$iter, "\n")
+  cat("  Final objective:", final_iter$objective, "\n")
+  
+  # Check if still improving
+  if (nrow(fit.k.11$progress) >= 10) {
+    last_10 <- tail(fit.k.11$progress, 10)
+    improvement <- abs(diff(last_10$objective))
+    
+    if (max(improvement) > 0.001) {
+      cat("  ⚠ Model may not have fully converged\n")
+      cat("    Consider running more iterations\n")
+    } else {
+      cat("  ✓ Model appears to have converged\n")
+    }
+  }
+}
+
+cat("\n")
+
+# 8. RESUMEN FINAL
+
+cat("  SUMMARY\n")
+
+cat("Analysis setup:\n")
+cat("  - Cell type: cDC1\n")
+cat("  - Number of topics (k):", ncol(fit.k.11$L), "\n")
+cat("  - Number of samples:", nrow(fit.k.11$L), "\n")
+cat("  - Number of genes:", nrow(fit.k.11$F), "\n")
+cat("  - microRNA conditions:", length(unique(samplesMetadata.cDC1$microRNA)), "\n")
+
+cat("\nData validation:\n")
+cat("  ✓ All required objects present\n")
+cat("  ✓ Dimensions consistent\n")
+cat("  ✓ Samples aligned correctly\n")
+cat("  ✓ Expression values valid\n")
+cat("  ✓ Color palette complete\n")
+
+cat("\n✅ ALL CHECKS PASSED - Ready for analysis!\n\n")
+
+cat("You can now run the main analysis script.\n")
+cat("Recommended next steps:\n")
+cat("  1. Structure plot\n")
+cat("  2. Linear model (topic ~ microRNA)\n")
+cat("  3. Gene assignment to topics\n")
+cat("  4. Expression heatmap\n")
+cat("  5. GSEA enrichment analysis\n\n")
+
+# 9. QUICK PREVIEW
+cat("  QUICK PREVIEW\n")
+
+cat("Sample distribution by microRNA:\n")
+print(table(samplesMetadata.cDC1$microRNA))
+
+cat("\nTopic loadings summary:\n")
+cat("  Mean loading per topic:\n")
+print(colMeans(fit.k.11$L))
+
+cat("\nGenes with highest variance across topics (F matrix):\n")
+gene_var <- apply(fit.k.11$F, 1, var)
+top_genes <- names(sort(gene_var, decreasing = TRUE)[1:10])
+cat("  ", paste(top_genes, collapse = ", "), "\n")
+
+```
+
+## NMF Analysis
+
+```{r}
+# ==============================================================================
+# 1. APPLY removeBatchEffect TO lcpmTMM_biomart
+# ==============================================================================
+
+# Load the normalized data (not batch-corrected yet)
+# This should be your lcpmTMM_biomart from the preprocessing
+lcpmTMM_biomart <- readRDS(file.path(objectsPath, 
+                                     "01.Preprocessing.without42.clean.lcpmTMM_biomart.rds"))
+
+# Check the data
+cat("Original data dimensions:", dim(lcpmTMM_biomart), "\n")
+cat("Sample names:", colnames(lcpmTMM_biomart)[1:10], "...\n")
+
+# Load metadata
+samplesMetadata <- readRDS(file.path(dataPath, 
+                                     "01.Preprocessing.without42.clean.samplesMetadata.rds"))
+
+# ==============================================================================
+# 2. HANDLE EMPTY DUPLICATES (same as you did before)
+# ==============================================================================
+
+# Identify Empty samples
+empty_samples <- samplesMetadata %>% 
+  filter(microRNA == "EV" | microRNA == "Empty") %>%
+  pull(Samples.ID)
+
+cat("\nEmpty samples found:", length(empty_samples), "\n")
+print(empty_samples)
+
+# For cDC1
+empty_cDC1_samples <- samplesMetadata %>%
+  filter((microRNA == "EV" | microRNA == "Empty") & Cell_type == "cDC1") %>%
+  pull(Condition)
+
+# For cDC2  
+empty_cDC2_samples <- samplesMetadata %>%
+  filter((microRNA == "EV" | microRNA == "Empty") & Cell_type == "cDC2") %>%
+  pull(Condition)
+
+cat("Empty cDC1 samples:", length(empty_cDC1_samples), "\n")
+cat("Empty cDC2 samples:", length(empty_cDC2_samples), "\n")
+
+
+# ==============================================================================
+# 3. APPLY BATCH CORRECTION SEPARATELY FOR cDC1 AND cDC2
+# ==============================================================================
+
+# --- cDC1 correction ---
+samples_cDC1 <- samplesMetadata %>% 
+  filter(Cell_type == "cDC1") %>%
+  pull(Condition)
+
+lcpm_cDC1 <- lcpmTMM_biomart[, samples_cDC1]
+
+# Get batch and treatment info for cDC1
+metadata_cDC1 <- samplesMetadata %>% 
+  filter(Cell_type == "cDC1") %>%
+  arrange(match(Condition, samples_cDC1))
+
+batch_cDC1 <- metadata_cDC1$Experiment
+treatment_cDC1 <- metadata_cDC1$microRNA
+
+# Apply removeBatchEffect
+lcpm_cDC1_corrected <- removeBatchEffect(
+  lcpm_cDC1,
+  batch = batch_cDC1,
+  design = model.matrix(~treatment_cDC1)
+)
+
+
+# --- cDC2 correction ---
+samples_cDC2 <- samplesMetadata %>% 
+  filter(Cell_type == "cDC2") %>%
+  pull(Condition)
+
+lcpm_cDC2 <- lcpmTMM_biomart[, samples_cDC2]
+
+metadata_cDC2 <- samplesMetadata %>% 
+  filter(Cell_type == "cDC2") %>%
+  arrange(match(Condition, samples_cDC2))
+
+batch_cDC2 <- metadata_cDC2$Experiment
+treatment_cDC2 <- metadata_cDC2$microRNA
+
+lcpm_cDC2_corrected <- removeBatchEffect(
+  lcpm_cDC2,
+  batch = batch_cDC2,
+  design = model.matrix(~treatment_cDC2)
+)
+
+
+# ==============================================================================
+# 4. AVERAGE DUPLICATED EMPTY SAMPLES
+# ==============================================================================
+
+# Function to average Empty replicates
+average_empty_samples <- function(lcpm_corrected, empty_samples, metadata) {
+  
+  # Separate Empty and non-Empty samples
+  non_empty_cols <- setdiff(colnames(lcpm_corrected), empty_samples)
+  
+  if (length(empty_samples) > 0) {
+    # Average Empty samples
+    empty_avg <- rowMeans(lcpm_corrected[, empty_samples, drop = FALSE])
+    
+    # Combine with non-Empty samples
+    lcpm_final <- cbind(
+      lcpm_corrected[, non_empty_cols],
+      Empty = empty_avg
+    )
+  } else {
+    lcpm_final <- lcpm_corrected
+  }
+  
+  return(lcpm_final)
+}
+
+# Apply averaging
+lcpm_cDC1_final <- average_empty_samples(lcpm_cDC1_corrected, 
+                                         empty_cDC1_samples, 
+                                         metadata_cDC1)
+
+lcpm_cDC2_final <- average_empty_samples(lcpm_cDC2_corrected, 
+                                         empty_cDC2_samples, 
+                                         metadata_cDC2)
+
+
+# ==============================================================================
+# 5. COMBINE CORRECTED DATA
+# ==============================================================================
+
+lcpm_corrected_combined <- cbind(lcpm_cDC1_final, lcpm_cDC2_final)
+
+cat("\nFinal corrected data dimensions:", dim(lcpm_corrected_combined), "\n")
+
+# Save the corrected data
+saveRDS(lcpm_corrected_combined, 
+        file.path(objectsPath, "lcpm_batch_corrected_averaged.rds"))
+
+
+# ==============================================================================
+# 6. UPDATE METADATA TO MATCH AVERAGED SAMPLES
+# ==============================================================================
+
+# Create updated metadata
+metadata_updated <- samplesMetadata %>%
+  filter(Condition %in% colnames(lcpm_corrected_combined))
+
+# For Empty samples, keep only one entry per cell type
+empty_metadata_cDC1 <- metadata_updated %>%
+  filter(Cell_type == "cDC1" & (microRNA == "EV" | microRNA == "Empty")) %>%
+  slice(1) %>%
+  mutate(Condition = "Empty", microRNA = "Empty")
+
+empty_metadata_cDC2 <- metadata_updated %>%
+  filter(Cell_type == "cDC2" & (microRNA == "EV" | microRNA == "Empty")) %>%
+  slice(1) %>%
+  mutate(Condition = "Empty", microRNA = "Empty")
+
+# Combine with non-Empty metadata
+metadata_final <- bind_rows(
+  metadata_updated %>% filter(microRNA != "EV" & microRNA != "Empty"),
+  empty_metadata_cDC1,
+  empty_metadata_cDC2
+)
+
+# Ensure order matches the corrected data
+metadata_final <- metadata_final %>%
+  arrange(match(Condition, colnames(lcpm_corrected_combined)))
+
+saveRDS(metadata_final, 
+        file.path(objectsPath, "samplesMetadata_corrected_averaged.rds"))
+
+
+# ==============================================================================
+# 7. CREATE HEATMAPS WITH CORRECTED DATA - cDC1
+# ==============================================================================
+
+# Filter for cDC1 only
+lcpm_cDC1_for_heatmap <- lcpm_corrected_combined[, metadata_final %>% 
+                                                   filter(Cell_type == "cDC1") %>% 
+                                                   pull(Condition)]
+
+metadata_cDC1_heatmap <- metadata_final %>% 
+  filter(Cell_type == "cDC1")
+
+
+# Function to create heatmap with corrected data
+create_heatmap_corrected <- function(fit, lcpm_data, metadata, k, 
+                                     cell_type = "cDC1", filename = NULL) {
+  
+  # Get topic assignment from F matrix
+  topic.assignment.df <- apply(fit$F, 1, which.max) %>%
+    tibble::enframe(name = "Gene", value = "topic") %>%
+    mutate(topic = factor(paste0("k", topic), levels = paste0("k", 1:k)))
+  
+  topic.assignment.vec <- tibble::deframe(topic.assignment.df)
+  
+  # Filter genes that are in both the fit and the lcpm data
+  common_genes <- intersect(names(topic.assignment.vec), rownames(lcpm_data))
+  
+  if (length(common_genes) == 0) {
+    stop("No common genes between NMF fit and expression data!")
+  }
+  
+  cat(sprintf("\nUsing %d genes for heatmap (k=%d, %s)\n", 
+              length(common_genes), k, cell_type))
+  
+  # Scale expression data (Z-score by gene)
+  matrix.expr <- t(scale(t(lcpm_data[common_genes, ])))
+  
+  # Order samples by microRNA
+  metadata_ordered <- metadata %>% arrange(microRNA)
+  matrix.expr <- matrix.expr[, metadata_ordered$Condition]
+  
+  # Generate topic colors
+  set.seed(1234)
+  topic_colors <- sample(ggthemes::tableau_color_pal("Tableau 20")(k)) %>%
+    setNames(paste0("k", 1:k))
+  
+  # Column annotation
+  ha <- HeatmapAnnotation(
+    microRNA = metadata_ordered$microRNA,
+    col = list(microRNA = colorsConditions$microRNA),
+    annotation_name_gp = gpar(fontsize = 10)
+  )
+  
+  # Row annotation (topic blocks)
+  hl <- rowAnnotation(
+    Topic = anno_block(
+      gp = gpar(fill = topic_colors[levels(topic.assignment.df$topic)]),
+      labels = levels(topic.assignment.df$topic),
+      labels_gp = gpar(col = "white", fontsize = 10)
+    )
+  )
+  
+  # Create heatmap
+  ht <- Heatmap(
+    matrix.expr,
+    name = "Z-score",
+    col = colorRamp2(c(-2, 0, 2), c("blue", "white", "red")),
+    row_split = topic.assignment.vec[common_genes],
+    left_annotation = hl,
+    top_annotation = ha,
+    cluster_rows = FALSE,
+    cluster_columns = FALSE,
+    show_row_names = FALSE,
+    show_column_names = TRUE,
+    column_names_gp = gpar(fontsize = 8),
+    column_title = sprintf("%s - k=%d (Batch-corrected, normalized data)", 
+                          cell_type, k),
+    column_title_gp = gpar(fontface = "bold", fontsize = 12),
+    heatmap_legend_param = list(
+      title = "Expression\n(Z-score)",
+      legend_height = unit(3, "cm"),
+      legend_width = unit(0.5, "cm")
+    ),
+    border = TRUE,
+    heatmap_width = unit(12, "cm"),
+    heatmap_height = unit(18, "cm")
+  )
+  
+  if (!is.null(filename)) {
+    png(filename, width = 3600, height = 4200, res = 300)
+    draw(ht)
+    dev.off()
+    cat("✓ Saved:", filename, "\n")
+  } else {
+    draw(ht)
+  }
+  
+  return(ht)
+}
+
+
+# Generate heatmaps for k=11 and k=12 in cDC1
+outdir_heatmaps <- file.path(getwd(), "heatmaps_corrected_normalized_cDC1")
+if (!dir.exists(outdir_heatmaps)) dir.create(outdir_heatmaps, recursive = TRUE)
+
+# Filter lcpm for DEGs only
+lcpm_cDC1_DEGs <- lcpm_cDC1_for_heatmap[unique_deg_genes_cDC1, ]
+
+# k=11
+ht_k11 <- create_heatmap_corrected(
+  fit11, 
+  lcpm_cDC1_DEGs, 
+  metadata_cDC1_heatmap, 
+  k = 11,
+  cell_type = "cDC1",
+  filename = file.path(outdir_heatmaps, "heatmap_k11_cDC1_corrected.png")
+)
+
+# k=12
+ht_k12 <- create_heatmap_corrected(
+  fit12, 
+  lcpm_cDC1_DEGs, 
+  metadata_cDC1_heatmap, 
+  k = 12,
+  cell_type = "cDC1",
+  filename = file.path(outdir_heatmaps, "heatmap_k12_cDC1_corrected.png")
+)
+
+
+# ==============================================================================
+# 8. COMPARISON: What's the difference?
+# ==============================================================================
+
+cat("\n=== COMPARISON OF DATA ===\n\n")
+
+cat("1. Previous approach (expr_corr_all_cpm):\n")
+cat("   - Already batch-corrected with removeBatchEffect\n")
+cat("   - CPM normalized\n")
+cat("   - Used for NMF fitting\n\n")
+
+cat("2. New approach (lcpmTMM_biomart -> batch corrected):\n")
+cat("   - Log-CPM with TMM normalization\n")
+cat("   - Batch correction applied separately by cell type\n")
+cat("   - Empty samples averaged\n")
+cat("   - Better for visualization (log scale handles dynamic range)\n\n")
+
+cat("Key differences:\n")
+cat("   - Log transformation: better for visualization, reduces outlier effects\n")
+cat("   - TMM normalization: accounts for library size differences\n")
+cat("   - Separate correction: respects biological differences between cell types\n\n")
+
+cat("When to use each:\n")
+cat("   - NMF fitting: Use linear-scale CPM (expr_corr_all_cpm)\n")
+cat("   - Heatmaps/visualization: Use log-CPM with TMM (lcpmTMM_biomart corrected)\n")
+cat("   - The log transformation makes patterns more visible and comparable\n\n")
+
+
+# ==============================================================================
+# 9. SIDE-BY-SIDE COMPARISON PLOT
+# ==============================================================================
+
+# Create comparison showing the same genes in both scales
+set.seed(123)
+example_genes <- sample(rownames(lcpm_cDC1_DEGs), min(50, nrow(lcpm_cDC1_DEGs)))
+
+# Original CPM data (from NMF)
+expr_cpm_example <- expr_corr_all_cpm_deg_DC1[example_genes, 
+                                               metadata_cDC1_heatmap$Condition]
+
+# Corrected log-CPM data
+expr_lcpm_example <- lcpm_cDC1_DEGs[example_genes, ]
+
+# Scale both
+expr_cpm_scaled <- t(scale(t(expr_cpm_example)))
+expr_lcpm_scaled <- t(scale(t(expr_lcpm_example)))
+
+# Create comparison plot
+png(file.path(outdir_heatmaps, "comparison_CPM_vs_logCPM.png"), 
+    width = 4800, height = 2400, res = 300)
+
+ht1 <- Heatmap(
+  expr_cpm_scaled,
+  name = "CPM\n(Z-score)",
+  column_title = "CPM data (used for NMF)",
+  col = colorRamp2(c(-2, 0, 2), c("blue", "white", "red")),
+  cluster_rows = TRUE,
+  cluster_columns = FALSE,
+  show_row_names = FALSE,
+  show_column_names = TRUE,
+  column_names_gp = gpar(fontsize = 7),
+  heatmap_width = unit(8, "cm")
+)
+
+ht2 <- Heatmap(
+  expr_lcpm_scaled,
+  name = "log-CPM\n(Z-score)",
+  column_title = "log-CPM data (TMM normalized)",
+  col = colorRamp2(c(-2, 0, 2), c("blue", "white", "red")),
+  cluster_rows = TRUE,
+  cluster_columns = FALSE,
+  show_row_names = FALSE,
+  show_column_names = TRUE,
+  column_names_gp = gpar(fontsize = 7),
+  heatmap_width = unit(8, "cm")
+)
+
+draw(ht1 + ht2, 
+     column_title = "Comparison: CPM vs log-CPM (same genes, same order)",
+     column_title_gp = gpar(fontsize = 14, fontface = "bold"))
+
+dev.off()
+
+cat("\n✓ All corrected heatmaps saved to:", outdir_heatmaps, "\n")
+```
+

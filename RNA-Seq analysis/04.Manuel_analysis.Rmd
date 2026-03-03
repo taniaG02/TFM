@@ -1,0 +1,1419 @@
+---
+title: "Manuel_RNA-Seq_analysis"
+author: "Tania Gonzalo Santana"
+date: "2025-09-06"
+output: html_document
+---
+# Cargar librerias
+```{r}
+library(readxl)
+library(dplyr)
+library(stringr)
+
+library(dplyr)
+library(limma)
+library(edgeR)
+library(sva)
+
+library(biomaRt)
+library(RColorBrewer)
+library(gplots)
+library(WriteXLS)
+```
+
+
+# Rmarkdown configuration and global options
+```{r setup, include=FALSE}
+## scr code
+source(file.path(sourceCode, "ComBat.original.New.R"))
+source(file.path(sourceCode, "EdgeR.limma.New.R"))
+source(file.path(sourceCode, "EdgeR.method.New.R"))
+# source(file.path(sourceCode, "DiffExpRNASeq.New.R"))
+
+
+## rmarkdown settings
+knitr::opts_chunk$set(
+  echo = FALSE,
+  fig.align = "center",
+  fig.path = file.path(reportsPath, "plots/"),
+  fig.pos = "H",
+  message = FALSE,
+  warning = FALSE,
+  comment = NA,
+  dev = c("png"),
+  dpi = 300
+)
+
+## global options
+options(encoding = 'UTF-8')
+```
+
+
+# Contar DEG
+```{r}
+# Definir el directorio raíz
+root_dir <- "C:/Users/Tania/Desktop/TFM/TFM/Analisis mio/tierra datos/TGonzalo/DE_ANALYSIS_RESULTS_FINAL"
+
+# Listar todas las subcarpetas dentro del directorio
+subdirs <- list.dirs(root_dir, recursive = FALSE)
+
+# Crear un data frame para guardar los conteos
+deg_counts <- data.frame(Contraste = character(),
+                         N_DEG = integer(),
+                         stringsAsFactors = FALSE)
+
+# Iterar sobre cada subcarpeta
+for (subdir in subdirs) {
+  # Buscar archivos Excel dentro de la subcarpeta
+  excel_files <- list.files(subdir, pattern = "\\.xlsx$", full.names = TRUE)
+  
+  for (file in excel_files) {
+    # Leer el archivo Excel
+    df <- read_excel(file)
+    
+    # Ajustar aquí el nombre de la columna de p-valor ajustado si es distinto
+    if(!"adj.P.Val" %in% colnames(df)){
+      message(paste("El archivo", file, "no tiene columna 'padj'. Revisar nombres de columnas."))
+      next
+    }
+    
+    # Contar genes con padj < 0.05
+    n_deg <- sum(df$adj.P.Val < 0.05, na.rm = TRUE)
+    
+    # Nombre del contraste a partir del nombre del archivo
+    contrast_name <- str_replace(basename(file), ".xlsx", "")
+    
+    # Guardar el resultado
+    deg_counts <- rbind(deg_counts,
+                        data.frame(Contraste = contrast_name, N_DEG = n_deg))
+  }
+}
+
+# Mostrar resultados
+print(deg_counts)
+
+```
+
+# Contar DEG y genes
+```{r}
+# Definir el directorio raíz
+root_dir <- "C:/Users/Tania/Desktop/TFM/TFM/Analisis mio/tierra datos/TGonzalo/DE_ANALYSIS_RESULTS_FINAL"
+
+# Listar todas las subcarpetas dentro del directorio
+subdirs <- list.dirs(root_dir, recursive = FALSE)
+
+# Crear un data frame para guardar resultados
+deg_results <- data.frame(
+  Contraste = character(),
+  N_DEG = integer(),
+  Genes = character(),
+  stringsAsFactors = FALSE
+)
+
+# Iterar sobre cada subcarpeta
+for (subdir in subdirs) {
+  # Buscar archivos Excel dentro de la subcarpeta, ignorando los temporales (~$)
+  excel_files <- list.files(subdir, pattern = "\\.xlsx$", full.names = TRUE)
+  excel_files <- excel_files[!grepl("~\\$", basename(excel_files))]
+  
+  for (file in excel_files) {
+    # Leer el archivo Excel
+    df <- read_excel(file)
+    
+    # Verificar que existan las columnas necesarias
+    if(!("adj.P.Val" %in% colnames(df)) | !("mgi_symbol" %in% colnames(df))){
+      message(paste("El archivo", file, "no tiene columna 'adj.P.Val' o 'Gene'. Revisar."))
+      next
+    }
+    
+    # Filtrar genes significativos
+    deg <- df %>% filter(adj.P.Val < 0.05)
+    
+    # Contar y listar genes
+    n_deg <- nrow(deg)
+    gene_list <- paste(deg$mgi_symbol, collapse = ", ")
+    
+    # Nombre del contraste desde el archivo
+    contrast_name <- str_replace(basename(file), ".xlsx", "")
+    
+    # Guardar resultados
+    deg_results <- rbind(deg_results,
+                         data.frame(Contraste = contrast_name,
+                                    N_DEG = n_deg,
+                                    Genes = gene_list,
+                                    stringsAsFactors = FALSE))
+  }
+}
+
+# Mostrar resultados
+print(deg_results)
+
+```
+
+
+```{r}
+deg_results %>% filter(Contraste == "cDC1_Empty_vs_cDC1_miR100")
+```
+```{r}
+deg_results$Genes[1]
+```
+
+
+# Contrast
+```{r}
+# Filtrar metadata para cDC1
+samplesMetadata.cDC1s <- samplesMetadata %>% filter(Cell_type == "cDC1")
+
+# Asegurarse que batch y microRNA son factores
+samplesMetadata.cDC1s$batch <- as.factor(samplesMetadata.cDC1s$batch)
+samplesMetadata.cDC1s$microRNA <- droplevels(samplesMetadata.cDC1s$microRNA)
+levels(samplesMetadata.cDC1s$microRNA) <- make.names(levels(samplesMetadata.cDC1s$microRNA))
+samplesMetadata.cDC1s$Batch <- samplesMetadata.cDC1s$batch  # renombrar correctamente
+
+
+```
+
+
+```{r}
+combat_adjusted <- ComBat(
+  combat_counts,
+  samplesMetadata.cDC1s,
+  "txt",
+  FALSE,
+  c("microRNA"),
+  TRUE,
+  FALSE,
+  0,
+  TRUE
+)
+
+```
+
+-------
+
+## Cargar objetos
+
+```{r}
+rawCountsFGA_biomart <- readRDS(file = file.path(objectsPath.prev, paste0(prefix.prev, ".rawCountsFGA_biomart.rds")))
+```
+
+
+```{r}
+# Ejemplo de parámetros (ajusta según tu experimento)
+params <- list(
+  species = "mouse",
+  target.file = "Targets.file.txt",
+  setComp.file = "Design.file.txt",
+  analysis.type = "genes",
+  pipeline.type = "edgeR.limma",
+  min.ns = 3,
+  min.cpm = 1,
+  fdr = 0.05,
+  batch = FALSE,
+  paired = FALSE
+)
+```
+
+# Cargar y preparar datos
+```{r}
+# Leer targets y diseño
+targets <- read.delim(params$target.file, header = TRUE)
+setComps <- read.delim(params$setComp.file, header = FALSE)
+
+# Leer matriz de conteos (ajusta la ruta)
+counts <- rawCounts
+```
+
+# Ejecutar pipeline
+```{r}
+# Crear directorio de resultados
+dir.create("results", showWarnings = FALSE)
+
+# Guardar la matriz de conteos en un archivo temporal
+write.table(counts, "temp_counts.txt", sep = "\t", quote = FALSE)
+
+# Luego llamar a la función con la ruta del archivo
+EdgeR.limma(
+  dir.results = "results",
+  counts.file = "temp_counts.txt",  # Ahora es una cadena, no un objeto
+  targets.file = targets,  # Asegúrate de que esto también sea una ruta
+  min.ns = params$min.ns,
+  min.cpm = params$min.cpm,
+  setComps = setComps,
+  batch = params$batch,
+  paired = params$paired,
+  analysis.type = params$analysis.type,
+  species = "mouse",
+  fdr = params$fdr
+)
+```
+
+```{r}
+# Cargar la librería biomaRt
+library(biomaRt)
+
+# Crear el objeto mart (similar a como se hace en DiffExpRNASeq.New.R)
+species.list <- as.data.frame(rbind(
+  c("human","Homo sapiens","Homo_sapiens","hsapiens","9606","hgnc_symbol"),
+  c("mouse","Mus musculus","Mus_musculus","mmusculus","10090","mgi_symbol"),
+  c("zebrafish","Danio rerio","Danio_rerio","drerio","7955","zfin_id_symbol"),
+  c("sheep","Ovis aries","Ovis_aries","oaries","9940","hgnc_symbol"),
+  c("rat","Rattus norvegicus","Rattus_norvegicus","rnorvegicus","10116","rgd_symbol"),
+  c("rabbit","Oryctolagus cuniculus","Oryctolagus_cuniculus","ocuniculus","9986","hgnc_symbol"),
+  c("pig","Sus scrofa","Sus_scrofa","sscrofa","9823","external_gene_id")
+))
+
+names(species.list) <- c("common","preferred","preferred2","reduced","taxid","gene.name")
+
+# Seleccionar la especie (en tu caso, "mouse")
+spa <- species.list[species.list$common == "mouse",]
+
+# Conectar a BioMart (esto es lo que crea el objeto 'mart')
+mart <- useMart(biomart = "ENSEMBL_MART_ENSEMBL", 
+                dataset = paste0(spa$reduced, "_gene_ensembl"),
+                host = "https://www.ensembl.org")
+
+write.table(counts, "temp_counts.txt", sep = "\t", quote = FALSE)
+
+# Ahora llama a la función con todos los parámetros necesarios
+EdgeR.limma(
+  dir.results = "results",
+  counts.file = "temp_counts.txt",
+  targets.file = "Targets.file.txt",
+  min.ns = params$min.ns,
+  min.cpm = params$min.cpm,
+  setComps = setComps2_df,
+  batch = params$batch,
+  paired = params$paired,
+  factors = 1,           
+  analysis.type = params$analysis.type,
+  species = spa,
+  fdr = params$fdr,
+  filterby = NULL,       
+  no.mit = TRUE          
+)
+
+```
+
+
+```{r}
+counts
+targets <- targets[-42, ]
+setComps2_df
+
+# saveRDS(setComps2_df, 
+#         file.path(objectsPath, ".setComps2_df.rds")
+# )
+
+setComps2_df <- readRDS(file = file.path(objectsPath(), "setComps2_df.rds"))
+
+```
+
+```{r}
+# Convertir setComps2 a data frame y asignar nombres
+setComps2_df <- as.data.frame(setComps2, stringsAsFactors = FALSE)
+colnames(setComps2_df) <- c("cond1", "cond2", "Name", "Factor1", "Factor2")
+```
+-----------------
+
+## Con datos separados por tipo celular y microRNA
+
+#### Generar fichero que necesito
+```{r}
+# # Leer el fichero original
+# targets <- read.delim("Targets.file.txt", header = TRUE, sep = "\t")
+# 
+# # Extraer tipo celular y microRNA desde la columna 'cond'
+# targets$CellType <- sub("(_.*)", "", targets$cond)          # cDC1 o cDC2
+# targets$microRNA <- sub(".*_", "", targets$cond)            # Empty o miR_xxx
+# 
+# # Lista de tipos celulares y microRNAs (sin contar "Empty")
+# cell_types <- unique(targets$CellType)
+# microRNAs  <- unique(targets$microRNA)
+# microRNAs  <- microRNAs[microRNAs != "Empty"]
+# 
+# # Crear directorio de salida
+# dir.create("targets_split", showWarnings = FALSE)
+# 
+# # Loop para generar los ficheros
+# for (ct in cell_types) {
+#   for (mir in microRNAs) {
+#     
+#     # Filtrar por tipo celular y (microRNA o Empty)
+#     subset_df <- subset(
+#       targets,
+#       CellType == ct & (microRNA == mir | microRNA == "Empty")
+#     )
+#     
+#     # Nombre del fichero
+#     out_file <- paste0("targets_split/targets_", ct, "_", mir, ".txt")
+#     
+#     # Guardar
+#     write.table(subset_df,
+#                 file = out_file,
+#                 sep = "\t",
+#                 quote = FALSE,
+#                 row.names = FALSE)
+#     
+#     message("Generado: ", out_file)
+#   }
+# }
+
+```
+
+
+```{r}
+# Leer el fichero original de diseño si ya existe (opcional)
+# design <- read.delim("Design.file.txt", header = FALSE)
+
+# Leer el fichero de targets para obtener las combinaciones
+targets <- read.delim("Targets.file.txt", header = TRUE, sep = "\t")
+
+# Extraer tipo celular y microRNA
+targets$CellType <- sub("(_.*)", "", targets$cond)        # cDC1 o cDC2
+targets$microRNA <- sub(".*_", "", targets$cond)          # Empty o miR_xxx
+
+# Obtener listas de tipos celulares y microRNAs
+cell_types <- unique(targets$CellType)
+microRNAs <- unique(targets$microRNA)
+microRNAs <- microRNAs[microRNAs != "Empty"]
+
+# Crear carpeta de salida
+dir.create("design_split", showWarnings = FALSE)
+
+
+# Generar fichero de diseño por cada combinación
+for (ct in cell_types) {
+  for (mir in microRNAs) {
+    
+    # Nombre de la comparación
+    comp_name <- paste0(ct, "_Empty_vs_", ct, "_", mir)
+    
+    # Crear el data frame del diseño
+    design_df <- data.frame(
+      cond1 = paste0(ct, "_Empty"),
+      cond2 = paste0(ct, "_", mir),
+      Name  = comp_name,
+      Factor1 = 1,
+      Factor2 = 1,
+      stringsAsFactors = FALSE
+    )
+    
+    # Nombre del fichero
+    out_file <- paste0("design_split/design_", ct, "_", mir, ".txt")
+    
+    # Guardar
+    write.table(design_df,
+                file = out_file,
+                sep = "\t",
+                quote = FALSE,
+                row.names = FALSE,
+                col.names = FALSE)
+    
+    message("Generado: ", out_file)
+  }
+}
+
+```
+
+
+
+
+```{r}
+# Ejemplo de parámetros (ajusta según tu experimento)
+params <- list(
+  species = "mouse",
+  target.file = "Targets.file.txt",
+  setComp.file = "Design.file.txt",
+  analysis.type = "genes",
+  pipeline.type = "edgeR.limma",
+  min.ns = 3,
+  min.cpm = 1,
+  fdr = 0.05,
+  batch = FALSE,
+  paired = FALSE
+)
+```
+
+# Cargar y preparar datos
+```{r}
+# Leer targets y diseño
+targets <- read.delim(params$target.file, header = TRUE)
+setComps <- read.delim(params$setComp.file, header = FALSE)
+
+# Leer matriz de conteos (ajusta la ruta)
+counts <- rawCounts
+```
+
+
+```{r}
+# Leer targets de este contraste
+targets <- read.delim(tfile, header = TRUE, sep = "\t")
+
+# Filtrar la matriz de conteos por las muestras en este target
+counts_sub <- rawCountsFGA_biomart[, targets$sample]
+
+# Guardar archivo temporal solo con esas muestras
+counts_file <- file.path(res_dir, "temp_counts_sub.txt")
+write.table(counts_sub, counts_file, sep = "\t", quote = FALSE)
+```
+
+
+# Ejecutar pipeline
+```{r}
+# Cargar la librería biomaRt
+library(biomaRt)
+
+# Crear el objeto mart (similar a como se hace en DiffExpRNASeq.New.R)
+species.list <- as.data.frame(rbind(
+  c("human","Homo sapiens","Homo_sapiens","hsapiens","9606","hgnc_symbol"),
+  c("mouse","Mus musculus","Mus_musculus","mmusculus","10090","mgi_symbol"),
+  c("zebrafish","Danio rerio","Danio_rerio","drerio","7955","zfin_id_symbol"),
+  c("sheep","Ovis aries","Ovis_aries","oaries","9940","hgnc_symbol"),
+  c("rat","Rattus norvegicus","Rattus_norvegicus","rnorvegicus","10116","rgd_symbol"),
+  c("rabbit","Oryctolagus cuniculus","Oryctolagus_cuniculus","ocuniculus","9986","hgnc_symbol"),
+  c("pig","Sus scrofa","Sus_scrofa","sscrofa","9823","external_gene_id")
+))
+
+names(species.list) <- c("common","preferred","preferred2","reduced","taxid","gene.name")
+
+# Seleccionar la especie (en tu caso, "mouse")
+spa <- species.list[species.list$common == "mouse",]
+
+# Conectar a BioMart (esto es lo que crea el objeto 'mart')
+mart <- useMart(biomart = "ENSEMBL_MART_ENSEMBL", 
+                dataset = paste0(spa$reduced, "_gene_ensembl"),
+                host = "https://www.ensembl.org")
+
+# 📂 Directorios donde guardaste los targets y designs
+targets_dir <- "targets_split"
+designs_dir <- "design_split"
+
+# 📂 Directorio general de resultados
+dir.create("results_all", showWarnings = FALSE)
+
+# 📜 Listar todos los targets disponibles
+targets_files <- list.files(targets_dir, pattern = "^targets_.*\\.txt$", full.names = TRUE)
+
+# 🔁 Loop para cada contraste
+for (tfile in targets_files) {
+  
+  # Nombre base: cDC1_miR503b, cDC2_miR100, etc.
+  name_base <- gsub("^targets_|\\.txt$", "", basename(tfile))
+  
+  # Buscar el design correspondiente
+  dfile <- file.path(designs_dir, paste0("design_", name_base, ".txt"))
+  
+  if (!file.exists(dfile)) {
+    warning("No se encontró design para ", name_base, " -> se omite")
+    next
+  }
+  
+  # Crear directorio de resultados específico
+  res_dir <- file.path("results_all", name_base)
+  dir.create(res_dir, showWarnings = FALSE)
+  
+  # Leer comparaciones
+  setComps <- read.delim(dfile, header = FALSE, sep = "\t")
+  
+  # Ejecutar EdgeR.limma
+  message("▶ Ejecutando contraste: ", name_base)
+  
+  EdgeR.limma(
+    dir.results = res_dir,
+    counts.file = "temp_counts.txt",
+    targets.file = tfile,
+    min.ns = params$min.ns,
+    min.cpm = params$min.cpm,
+    setComps = setComps,
+    batch = params$batch,
+    paired = params$paired,
+    factors = 1,
+    analysis.type = params$analysis.type,
+    species = spa,
+    fdr = params$fdr,
+    filterby = NULL,
+    no.mit = TRUE
+  )
+}
+
+```
+
+```{r}
+# Cargar la librería biomaRt
+library(biomaRt)
+
+# Crear el objeto mart (similar a como se hace en DiffExpRNASeq.New.R)
+species.list <- as.data.frame(rbind(
+  c("human","Homo sapiens","Homo_sapiens","hsapiens","9606","hgnc_symbol"),
+  c("mouse","Mus musculus","Mus_musculus","mmusculus","10090","mgi_symbol"),
+  c("zebrafish","Danio rerio","Danio_rerio","drerio","7955","zfin_id_symbol"),
+  c("sheep","Ovis aries","Ovis_aries","oaries","9940","hgnc_symbol"),
+  c("rat","Rattus norvegicus","Rattus_norvegicus","rnorvegicus","10116","rgd_symbol"),
+  c("rabbit","Oryctolagus cuniculus","Oryctolagus_cuniculus","ocuniculus","9986","hgnc_symbol"),
+  c("pig","Sus scrofa","Sus_scrofa","sscrofa","9823","external_gene_id")
+))
+
+names(species.list) <- c("common","preferred","preferred2","reduced","taxid","gene.name")
+
+# Seleccionar la especie (en tu caso, "mouse")
+spa <- species.list[species.list$common == "mouse",]
+
+# Conectar a BioMart (esto es lo que crea el objeto 'mart')
+mart <- useMart(biomart = "ENSEMBL_MART_ENSEMBL", 
+                dataset = paste0(spa$reduced, "_gene_ensembl"),
+                host = "https://www.ensembl.org")
+
+write.table(counts, "temp_counts.txt", sep = "\t", quote = FALSE)
+
+# Ahora llama a la función con todos los parámetros necesarios
+EdgeR.limma(
+  dir.results = "results",
+  counts.file = "temp_counts.txt",
+  targets.file = "Targets.file.txt",
+  min.ns = params$min.ns,
+  min.cpm = params$min.cpm,
+  setComps = setComps2_df,
+  batch = params$batch,
+  paired = params$paired,
+  factors = 1,           
+  analysis.type = params$analysis.type,
+  species = spa,
+  fdr = params$fdr,
+  filterby = NULL,       
+  no.mit = TRUE          
+)
+
+```
+
+```{r}
+# ================================
+#  Configuración inicial
+# ================================
+library(biomaRt)
+
+# Lista de especies (como en tu script)
+species.list <- as.data.frame(rbind(
+  c("human","Homo sapiens","Homo_sapiens","hsapiens","9606","hgnc_symbol"),
+  c("mouse","Mus musculus","Mus_musculus","mmusculus","10090","mgi_symbol"),
+  c("zebrafish","Danio rerio","Danio_rerio","drerio","7955","zfin_id_symbol"),
+  c("sheep","Ovis aries","Ovis_aries","oaries","9940","hgnc_symbol"),
+  c("rat","Rattus norvegicus","Rattus_norvegicus","rnorvegicus","10116","rgd_symbol"),
+  c("rabbit","Oryctolagus cuniculus","Oryctolagus_cuniculus","ocuniculus","9986","hgnc_symbol"),
+  c("pig","Sus scrofa","Sus_scrofa","sscrofa","9823","external_gene_id")
+))
+names(species.list) <- c("common","preferred","preferred2","reduced","taxid","gene.name")
+
+# Seleccionar especie (mouse en tu caso)
+spa <- species.list[species.list$common == "mouse",]
+
+# Conectar a BioMart
+mart <- useMart(
+  biomart = "ENSEMBL_MART_ENSEMBL",
+  dataset = paste0(spa$reduced, "_gene_ensembl"),
+  host = "https://www.ensembl.org"
+)
+
+# ================================
+#  Directorios de entrada/salida
+# ================================
+targets_dir <- "targets_split"
+designs_dir <- "design_split"
+dir.create("results_all", showWarnings = FALSE)
+
+# ================================
+#  Leer matriz de conteos completa
+# ================================
+# rawCounts <- read.delim("temp_counts.txt", header = TRUE, row.names = 1, sep = "\t")
+
+# ================================
+#  Loop sobre cada contraste
+# ================================
+targets_files <- list.files(targets_dir, pattern = "^targets_.*\\.txt$", full.names = TRUE)
+
+for (tfile in targets_files) {
+  
+  # Nombre base del contraste (ej: cDC1_miR100)
+  name_base <- gsub("^targets_|\\.txt$", "", basename(tfile))
+  
+  # Buscar el design correspondiente
+  dfile <- file.path(designs_dir, paste0("design_", name_base, ".txt"))
+  if (!file.exists(dfile)) {
+    warning("No se encontró design para ", name_base, " -> se omite")
+    next
+  }
+  
+  # Crear directorio de resultados
+  res_dir <- file.path("results_all", name_base)
+  dir.create(res_dir, showWarnings = FALSE)
+  
+  # ================================
+  #  Filtrar counts para este contraste
+  # ================================
+  targets <- read.delim(tfile, header = TRUE, sep = "\t", stringsAsFactors = FALSE)
+  samples <- targets$sample
+  counts_sub <- rawCountsFGA_biomart[, samples, drop = FALSE]
+  
+  counts_file <- file.path(res_dir, "temp_counts_sub.txt")
+  write.table(counts_sub, counts_file, sep = "\t", quote = FALSE, col.names = NA)
+  
+  # ================================
+  #  Leer y formatear setComps
+  # ================================
+  setComps <- read.delim(dfile, header = FALSE, sep = "\t", stringsAsFactors = FALSE)
+  
+  if (ncol(setComps) == 4) {
+    colnames(setComps) <- c("cond1", "cond2", "Name", "Factor1")
+  } else if (ncol(setComps) == 5) {
+    colnames(setComps) <- c("cond1", "cond2", "Name", "Factor1", "Factor2")
+  } else {
+    stop("⚠️ El design ", dfile, " no tiene 4 ni 5 columnas.")
+  }
+  
+  # ================================
+  #  Ejecutar EdgeR.limma
+  # ================================
+  message("▶ Ejecutando contraste: ", name_base)
+  
+  EdgeR.limma(
+    dir.results = res_dir,
+    counts.file = counts_file,
+    targets.file = tfile,
+    min.ns = params$min.ns,
+    min.cpm = params$min.cpm,
+    setComps = setComps,
+    batch = params$batch,
+    paired = params$paired,
+    factors = 1,
+    analysis.type = params$analysis.type,
+    species = spa,
+    fdr = params$fdr,
+    filterby = NULL,
+    no.mit = TRUE
+  )
+}
+
+```
+
+
+```{r}
+# ================================
+#  Configuración inicial
+# ================================
+library(biomaRt)
+
+# Lista de especies
+species.list <- as.data.frame(rbind(
+  c("human","Homo sapiens","Homo_sapiens","hsapiens","9606","hgnc_symbol"),
+  c("mouse","Mus musculus","Mus_musculus","mmusculus","10090","mgi_symbol"),
+  c("zebrafish","Danio rerio","Danio_Rerio","drerio","7955","zfin_id_symbol"),
+  c("sheep","Ovis aries","Ovis_aries","oaries","9940","hgnc_symbol"),
+  c("rat","Rattus norvegicus","Rattus_norvegicus","rnorvegicus","10116","rgd_symbol"),
+  c("rabbit","Oryctolagus cuniculus","Oryctolagus_cuniculus","ocuniculus","9986","hgnc_symbol"),
+  c("pig","Sus scrofa","Sus_scrofa","sscrofa","9823","external_gene_id")
+))
+names(species.list) <- c("common","preferred","preferred2","reduced","taxid","gene.name")
+
+# Seleccionar especie
+spa <- species.list[species.list$common == "mouse",]
+
+# Conectar a BioMart
+mart <- useMart(
+  biomart = "ENSEMBL_MART_ENSEMBL",
+  dataset = paste0(spa$reduced, "_gene_ensembl"),
+  host = "https://www.ensembl.org"
+)
+
+# ================================
+#  Directorios de entrada/salida
+# ================================
+targets_dir <- "targets_split"
+designs_dir <- "design_split"
+dir.create("results_all", showWarnings = FALSE)
+
+# ================================
+#  Leer matriz de conteos completa
+# ================================
+# Asegúrate de que la matriz de conteos ya está en memoria
+# rawCountsFGA_biomart <- read.delim("temp_counts.txt", header = TRUE, row.names = 1, sep = "\t")
+
+# ================================
+#  Loop sobre cada contraste
+# ================================
+targets_files <- list.files(targets_dir, pattern = "^targets_.*\\.txt$", full.names = TRUE)
+
+for (tfile in targets_files) {
+
+  # Nombre base del contraste
+  name_base <- gsub("^targets_|\\.txt$", "", basename(tfile))
+  
+  # Buscar el design correspondiente
+  dfile <- file.path(designs_dir, paste0("design_", name_base, ".txt"))
+  if (!file.exists(dfile)) {
+    warning("No se encontró design para ", name_base, " -> se omite")
+    next
+  }
+  
+  # Crear directorio de resultados
+  res_dir <- file.path("results_all", name_base)
+  dir.create(res_dir, showWarnings = FALSE)
+  
+  # ================================
+  #  Filtrar counts para este contraste
+  # ================================
+  targets <- read.delim(tfile, header = TRUE, sep = "\t", stringsAsFactors = FALSE)
+  samples <- targets$sample
+  
+  # Validación: eliminar samples que no están en la matriz de conteos
+  samples_ok <- intersect(samples, colnames(rawCountsFGA_biomart))
+  counts_sub <- rawCountsFGA_biomart[, samples_ok, drop = FALSE]
+  
+  # Reordenar targets para que coincida con columnas de counts_sub
+  targets <- targets[match(colnames(counts_sub), targets$sample), ]
+  
+  # Validación final
+  if (ncol(counts_sub) != nrow(targets)) {
+    stop("❌ Número de muestras no coincide entre counts y targets: ",
+         ncol(counts_sub), " vs ", nrow(targets))
+  }
+  
+  # Guardar subset de counts en archivo
+  counts_file <- file.path(res_dir, "temp_counts_sub.txt")
+  write.table(counts_sub, counts_file, sep = "\t", quote = FALSE, col.names = NA)
+  
+  # ================================
+  #  Leer y formatear setComps
+  # ================================
+  setComps <- read.delim(dfile, header = FALSE, sep = "\t", stringsAsFactors = FALSE)
+  if (ncol(setComps) == 4) {
+    colnames(setComps) <- c("cond1", "cond2", "Name", "Factor1")
+  } else if (ncol(setComps) == 5) {
+    colnames(setComps) <- c("cond1", "cond2", "Name", "Factor1", "Factor2")
+  } else {
+    stop("⚠️ El design ", dfile, " no tiene 4 ni 5 columnas.")
+  }
+  
+  # ================================
+  #  Ejecutar EdgeR.limma
+  # ================================
+  message("▶ Ejecutando contraste: ", name_base)
+  
+  EdgeR.limma(
+    dir.results = res_dir,
+    counts.file = counts_file,
+    targets.file = tfile,
+    min.ns = params$min.ns,
+    min.cpm = params$min.cpm,
+    setComps = setComps,
+    batch = params$batch,
+    paired = params$paired,
+    factors = 1,
+    analysis.type = params$analysis.type,
+    species = spa,
+    fdr = params$fdr,
+    filterby = NULL,
+    no.mit = FALSE
+  )
+}
+
+
+```
+```{r}
+# ================================
+#  Loop sobre cada contraste
+# ================================
+targets_files <- list.files(targets_dir, pattern = "^targets_.*\\.txt$", full.names = TRUE)
+
+for (tfile in targets_files) {
+  
+  # Nombre base del contraste
+  name_base <- gsub("^targets_|\\.txt$", "", basename(tfile))
+  
+  # Buscar el design correspondiente
+  dfile <- file.path(designs_dir, paste0("design_", name_base, ".txt"))
+  if (!file.exists(dfile)) {
+    warning("No se encontró design para ", name_base, " -> se omite")
+    next
+  }
+  
+  # Crear directorio de resultados
+  res_dir <- file.path("results_all", name_base)
+  dir.create(res_dir, showWarnings = FALSE, recursive = TRUE)
+  
+  # ================================
+  #  Filtrar counts para este contraste
+  # ================================
+  targets <- read.delim(tfile, header = TRUE, sep = "\t", stringsAsFactors = FALSE)
+  samples <- targets$sample
+  
+  # Validación: eliminar samples que no están en la matriz de conteos
+  samples_ok <- intersect(samples, colnames(rawCountsFGA_biomart))
+  
+  # Si no hay suficientes muestras, saltar este contraste
+  if (length(samples_ok) < 4) {  # Mínimo 2 por grupo
+    warning("No hay suficientes muestras para ", name_base, " -> se omite")
+    next
+  }
+  
+  counts_sub <- rawCountsFGA_biomart[, samples_ok, drop = FALSE]
+  
+  # Reordenar targets para que coincida con columnas de counts_sub
+  targets_ok <- targets[match(samples_ok, targets$sample), ]
+  
+  # ================================
+  #  Guardar targets filtrado con row.names en segunda columna
+  # ================================
+  # Crear una copia donde los nombres de muestra están en la segunda columna
+  targets_for_edgeR <- targets_ok
+  targets_for_edgeR <- cbind(ID = seq_len(nrow(targets_for_edgeR)), targets_for_edgeR) # ID temporal
+  rownames(targets_for_edgeR) <- targets_for_edgeR$sample  # row.names = nombre de muestra
+  targets_filtered_file <- file.path(res_dir, "targets_filtered.txt")
+  write.table(targets_for_edgeR, targets_filtered_file, sep = "\t", quote = FALSE, row.names = TRUE, col.names = TRUE)
+  
+  # Guardar subset de counts en archivo
+  counts_file <- file.path(res_dir, "temp_counts_sub.txt")
+  write.table(counts_sub, counts_file, sep = "\t", quote = FALSE, col.names = NA)
+  
+  # ================================
+  #  Leer y formatear setComps
+  # ================================
+  setComps <- read.delim(dfile, header = FALSE, sep = "\t", stringsAsFactors = FALSE)
+  if (ncol(setComps) == 4) {
+    colnames(setComps) <- c("cond1", "cond2", "Name", "Factor1")
+  } else if (ncol(setComps) == 5) {
+    colnames(setComps) <- c("cond1", "cond2", "Name", "Factor1", "Factor2")
+  } else {
+    stop("⚠️ El design ", dfile, " no tiene 4 ni 5 columnas.")
+  }
+  
+  # ================================
+  #  Modificar el design matrix para que coincida con las muestras disponibles
+  # ================================
+  valid_conds <- unique(targets_ok$cond)
+  setComps <- setComps[setComps$cond1 %in% valid_conds & setComps$cond2 %in% valid_conds, ]
+  
+  if (nrow(setComps) == 0) {
+    warning("No hay comparaciones válidas para ", name_base, " -> se omite")
+    next
+  }
+  
+  # ================================
+  #  Ejecutar EdgeR.limma con parámetros modificados
+  # ================================
+  message("▶ Ejecutando contraste: ", name_base)
+  
+  temp_env <- new.env()
+  temp_env$params <- params
+  
+  with(temp_env, {
+    EdgeR.limma(
+      dir.results = res_dir,
+      counts.file = counts_file,
+      targets.file = targets_filtered_file,  # Ahora con row.names correctos
+      min.ns = params$min.ns,
+      min.cpm = params$min.cpm,
+      setComps = setComps,
+      batch = FALSE,
+      paired = TRUE,
+      factors = 1,
+      analysis.type = params$analysis.type,
+      species = spa,
+      fdr = params$fdr,
+      filterby = NULL,
+      no.mit = FALSE
+    )
+  })
+}
+
+
+```
+
+
+```{r}
+# ================================
+#  Loop sobre cada contraste
+# ================================
+targets_files <- list.files(targets_dir, pattern = "^targets_.*\\.txt$", full.names = TRUE)
+
+for (tfile in targets_files) {
+  
+  # Nombre base del contraste
+  name_base <- gsub("^targets_|\\.txt$", "", basename(tfile))
+  
+  # Buscar el design correspondiente
+  dfile <- file.path(designs_dir, paste0("design_", name_base, ".txt"))
+  if (!file.exists(dfile)) {
+    warning("No se encontró design para ", name_base, " -> se omite")
+    next
+  }
+  
+  # Crear directorio de resultados
+  res_dir <- file.path("results_all", name_base)
+  dir.create(res_dir, showWarnings = FALSE, recursive = TRUE)
+  
+  # ================================
+  #  Filtrar counts para este contraste
+  # ================================
+  targets <- read.delim(tfile, header = TRUE, sep = "\t", stringsAsFactors = FALSE)
+  samples <- targets$sample
+  
+  # Validación: eliminar samples que no están en la matriz de conteos
+  samples_ok <- intersect(samples, colnames(rawCountsFGA_biomart))
+  
+  # Si no hay suficientes muestras, saltar este contraste
+  if (length(samples_ok) < 4) {  # Mínimo 2 por grupo
+    warning("No hay suficientes muestras para ", name_base, " -> se omite")
+    next
+  }
+  
+  # Subset y reordenar counts_sub
+  counts_sub <- rawCountsFGA_biomart[, samples_ok, drop = FALSE]
+  
+  # ================================
+  #  Filtrar filas si es necesario (element.id)
+  # ================================
+  if (exists("element.id")) {
+    counts_sub <- counts_sub[rownames(counts_sub) %in% element.id, , drop = FALSE]
+  } else {
+    element.id <- rownames(counts_sub)  # Definir todas las filas por defecto
+  }
+  
+  # Reordenar targets para que coincida con columnas de counts_sub
+  targets_ok <- targets[match(samples_ok, targets$sample), ]
+  
+  # ================================
+  #  Guardar targets filtrado con row.names en segunda columna
+  # ================================
+  targets_for_edgeR <- targets_ok
+  targets_for_edgeR <- cbind(ID = seq_len(nrow(targets_for_edgeR)), targets_for_edgeR)
+  rownames(targets_for_edgeR) <- targets_for_edgeR$sample
+  targets_filtered_file <- file.path(res_dir, "targets_filtered.txt")
+  write.table(targets_for_edgeR, targets_filtered_file, sep = "\t", quote = FALSE, row.names = TRUE, col.names = TRUE)
+  
+  # Guardar subset de counts en archivo
+  counts_file <- file.path(res_dir, "temp_counts_sub.txt")
+  write.table(counts_sub, counts_file, sep = "\t", quote = FALSE, col.names = NA)
+  
+  # ================================
+  #  Leer y formatear setComps
+  # ================================
+  setComps <- read.delim(dfile, header = FALSE, sep = "\t", stringsAsFactors = FALSE)
+  if (ncol(setComps) == 4) {
+    colnames(setComps) <- c("cond1", "cond2", "Name", "Factor1")
+  } else if (ncol(setComps) == 5) {
+    colnames(setComps) <- c("cond1", "cond2", "Name", "Factor1", "Factor2")
+  } else {
+    stop("⚠️ El design ", dfile, " no tiene 4 ni 5 columnas.")
+  }
+  
+  # ================================
+  #  Modificar el design matrix para que coincida con las muestras disponibles
+  # ================================
+  valid_conds <- unique(targets_ok$cond)
+  setComps <- setComps[setComps$cond1 %in% valid_conds & setComps$cond2 %in% valid_conds, ]
+  
+  if (nrow(setComps) == 0) {
+    warning("No hay comparaciones válidas para ", name_base, " -> se omite")
+    next
+  }
+  
+  # ================================
+  #  Ejecutar EdgeR.limma con parámetros modificados
+  # ================================
+  message("▶ Ejecutando contraste: ", name_base)
+  
+  temp_env <- new.env()
+  temp_env$params <- params
+  
+  with(temp_env, {
+    EdgeR.limma(
+      dir.results = res_dir,
+      counts.file = counts_file,
+      targets.file = targets_filtered_file,
+      min.ns = params$min.ns,
+      min.cpm = params$min.cpm,
+      setComps = setComps,
+      batch = FALSE,
+      paired = TRUE,
+      factors = 1,
+      analysis.type = params$analysis.type,
+      species = spa,
+      fdr = params$fdr,
+      filterby = NULL,
+      no.mit = FALSE
+    )
+  })
+}
+
+```
+
+```{r}
+# ================================
+#  Configuración inicial
+# ================================
+library(biomaRt)
+
+# Lista de especies
+species.list <- as.data.frame(rbind(
+  c("human","Homo sapiens","Homo_sapiens","hsapiens","9606","hgnc_symbol"),
+  c("mouse","Mus musculus","Mus_musculus","mmusculus","10090","mgi_symbol"),
+  c("zebrafish","Danio rerio","Danio_Rerio","drerio","7955","zfin_id_symbol"),
+  c("sheep","Ovis aries","Ovis_aries","oaries","9940","hgnc_symbol"),
+  c("rat","Rattus norvegicus","Rattus_norvegicus","rnorvegicus","10116","rgd_symbol"),
+  c("rabbit","Oryctolagus cuniculus","Oryctolagus_cuniculus","ocuniculus","9986","hgnc_symbol"),
+  c("pig","Sus scrofa","Sus_scrofa","sscrofa","9823","external_gene_id")
+))
+names(species.list) <- c("common","preferred","preferred2","reduced","taxid","gene.name")
+
+# Seleccionar especie
+spa <- species.list[species.list$common == "mouse",]
+
+# Conectar a BioMart
+mart <- useMart(
+  biomart = "ENSEMBL_MART_ENSEMBL",
+  dataset = paste0(spa$reduced, "_gene_ensembl"),
+  host = "https://www.ensembl.org"
+)
+
+# ================================
+#  Directorios de entrada/salida
+# ================================
+targets_dir <- "targets_split"
+designs_dir <- "design_split"
+dir.create("results_all", showWarnings = FALSE)
+
+# ================================
+#  Leer matriz de conteos completa
+# ================================
+# Asegúrate de que la matriz de conteos ya está en memoria
+# rawCountsFGA_biomart <- read.delim("temp_counts.txt", header = TRUE, row.names = 1, sep = "\t")
+
+# ================================
+#  Loop sobre cada contraste
+# ================================
+targets_files <- list.files(targets_dir, pattern = "^targets_.*\\.txt$", full.names = TRUE)
+
+for (tfile in targets_files) {
+
+  # Nombre base del contraste
+  name_base <- gsub("^targets_|\\.txt$", "", basename(tfile))
+  
+  # Buscar el design correspondiente
+  dfile <- file.path(designs_dir, paste0("design_", name_base, ".txt"))
+  if (!file.exists(dfile)) {
+    warning("No se encontró design para ", name_base, " -> se omite")
+    next
+  }
+  
+  # Crear directorio de resultados
+  res_dir <- file.path("results_all", name_base)
+  dir.create(res_dir, showWarnings = FALSE)
+  
+  # ================================
+  #  Filtrar counts para este contraste
+  # ================================
+  targets <- read.delim(tfile, header = TRUE, sep = "\t", stringsAsFactors = FALSE)
+  samples <- targets$sample
+  
+  # Validación: eliminar samples que no están en la matriz de conteos
+  samples_ok <- intersect(samples, colnames(rawCountsFGA_biomart))
+  counts_sub <- rawCountsFGA_biomart[, samples_ok, drop = FALSE]
+  
+  # Reordenar targets para que coincida con columnas de counts_sub
+  targets <- targets[match(colnames(counts_sub), targets$sample), ]
+  
+  # Validación final
+  if (ncol(counts_sub) != nrow(targets)) {
+    stop("❌ Número de muestras no coincide entre counts y targets: ",
+         ncol(counts_sub), " vs ", nrow(targets))
+  }
+  
+  # ================================
+  #  Validación: al menos 2 niveles
+  # ================================
+  if (length(unique(targets$cond)) < 2) {
+    warning("❌ Contraste ", name_base, " tiene menos de 2 niveles. Se omite.")
+    next
+  }
+  
+  # ================================
+  #  Guardar subset de counts en archivo (con columna extra matchIDs)
+  # ================================
+  counts_file <- file.path(res_dir, "temp_counts_sub.txt")
+  
+  # Convertir a data.frame y asegurar enteros
+  counts_with_match <- as.data.frame(counts_sub, stringsAsFactors = FALSE)
+  num_cols <- sapply(counts_with_match, is.numeric)
+  if (any(num_cols)) {
+    counts_with_match[num_cols] <- lapply(counts_with_match[num_cols], function(x) round(x, 0))
+  }
+  
+  # Añadir la columna 'matchIDs' (duplicando los rownames)
+  counts_with_match$matchIDs <- rownames(counts_with_match)
+  
+  # Escribir archivo: rownames en primera columna
+  write.table(counts_with_match, counts_file, sep = "\t", quote = FALSE, col.names = NA)
+  
+  # ================================
+  #  Leer y formatear setComps
+  # ================================
+  setComps <- read.delim(dfile, header = FALSE, sep = "\t", stringsAsFactors = FALSE)
+  if (ncol(setComps) == 4) {
+    colnames(setComps) <- c("cond1", "cond2", "Name", "Factor1")
+  } else if (ncol(setComps) == 5) {
+    colnames(setComps) <- c("cond1", "cond2", "Name", "Factor1", "Factor2")
+  } else {
+    stop("⚠️ El design ", dfile, " no tiene 4 ni 5 columnas.")
+  }
+  
+  # ================================
+  #  Ejecutar EdgeR.limma
+  # ================================
+  message("▶ Ejecutando contraste: ", name_base)
+  
+  EdgeR.limma(
+    dir.results = res_dir,
+    counts.file = counts_file,
+    targets.file = tfile,
+    min.ns = 3,
+    min.cpm = 1,
+    setComps = setComps,
+    batch = TRUE,
+    paired = TRUE,
+    factors = 1,
+    analysis.type = "genes",
+    species = spa,
+    fdr = 0.05,
+    filterby = NULL,
+    no.mit = FALSE
+  )
+}
+
+```
+-----------------
+## Codigo Tania datos Manuel
+
+```{r}
+library(limma)
+
+base_dir <- "C:/Users/Tania/Desktop/TFM/TFM/Analisis mio/tierra datos/TGonzalo/DE_ANALYSIS_RESULTS_FINAL"
+meta_dir <- file.path(base_dir, "targets_split")
+
+# Lista de subcarpetas (cada contraste)
+contrast_dirs <- list.dirs(base_dir, full.names = TRUE, recursive = FALSE)
+
+results_list <- list()
+
+for (contrast_dir in contrast_dirs) {
+  # Ignorar carpeta targets_split
+  if (basename(contrast_dir) == "targets_split") next
+  
+  # Leer NormCounts dentro de la carpeta (.txt tabulado)
+  norm_file <- file.path(contrast_dir, "NormCounts.txt")
+  if (!file.exists(norm_file)) {
+    warning("No se encontró NormCounts en ", contrast_dir)
+    next
+  }
+  
+  counts_df <- read.table(norm_file, header = TRUE, row.names = 1, sep = "\t", check.names = FALSE)
+  counts <- as.matrix(counts_df)
+  mode(counts) <- "numeric"
+  
+  # Nombre del contraste basado en la carpeta
+  name <- gsub("DE-Analysis_\\d+_|_FINAL", "", basename(contrast_dir))
+  cat("Procesando:", name, "\n")
+  
+  # Leer metadata correspondiente
+  meta_file <- file.path(meta_dir, paste0("targets_", name, ".txt"))
+  if (!file.exists(meta_file)) {
+    warning("No se encontró metadata para ", name, ", se salta")
+    next
+  }
+  
+  meta <- read.table(meta_file, header = TRUE, sep = "\t", check.names = FALSE)
+  
+  # Comprobar que exista la columna de ID de muestra
+  if (!"sample" %in% colnames(meta)) stop("Falta la columna SampleID en metadata")
+  
+  # Reordenar metadata para que coincida con columnas de counts
+  if (!all(colnames(counts) %in% meta$sample)) {
+    stop("No todas las muestras de counts están en metadata para ", name)
+  }
+  meta <- meta[match(colnames(counts), meta$sample), ]
+  
+  # Preparar factor microRNA
+  meta$microRNA <- factor(meta$microRNA)
+  meta$microRNA <- droplevels(meta$microRNA)
+  levels(meta$microRNA) <- make.names(levels(meta$microRNA))
+  meta$microRNA <- factor(meta$microRNA, levels = c("Empty", setdiff(levels(meta$microRNA), "Empty")))
+  
+  if (length(levels(meta$microRNA)) < 2) {
+    warning("Solo un nivel en microRNA para ", name, "- se salta")
+    next
+  }
+  
+  # Diseño
+  design <- model.matrix(~0 + microRNA, data = meta)
+  colnames(design) <- levels(meta$microRNA)
+  
+  # Ajuste lineal
+  fit <- lmFit(counts, design)
+  
+  # Contraste vs Empty
+  miR_name <- setdiff(colnames(design), "Empty")
+  contrast.matrix <- makeContrasts(contrasts = paste0(miR_name, " - Empty"), levels = design)
+  
+  fit2 <- contrasts.fit(fit, contrast.matrix)
+  fit2 <- eBayes(fit2)
+  
+  # Guardar resultados
+  results_list[[name]] <- list(
+    fit = fit2,
+    contrast_name = colnames(contrast.matrix),
+    topTable = topTable(fit2, coef = colnames(contrast.matrix), number = Inf)
+  )
+  
+  cat("Finalizado:", name, "\n")
+}
+
+
+```
+
+
+------
+
+
+
+```{r}
+#### Directorio base
+base_path <- "data/DE_ANALYSIS_RESULTS_FINAL"
+
+#### Listar todas las subcarpetas que empiecen por DE-Analysis_08
+contrast_dirs <- list.dirs(base_path, recursive = FALSE, full.names = TRUE)
+contrast_dirs <- contrast_dirs[grepl("^.*/DE-Analysis_08", contrast_dirs)]
+
+#### Inicializar listas
+norm_list <- list()
+meta_list <- list()
+
+#### Iterar sobre cada carpeta de contraste
+for(dir in contrast_dirs){
+  
+  contrast_name <- basename(dir)
+  cat("Procesando carpeta:", contrast_name, "\n")
+  
+  #### Leer NormCounts .txt dentro de esta carpeta
+  norm_files <- list.files(dir, pattern = "NormCounts.*\\.txt$", full.names = TRUE)
+  
+  if(length(norm_files) == 0){
+    message("No se encontraron NormCounts en ", dir)
+    next
+  }
+  
+  norm_list[[contrast_name]] <- lapply(norm_files, function(f){
+    read.delim(f, row.names = 1, check.names = FALSE)
+  })
+  
+  #### Leer metadata correspondiente (asumo que hay un RDS con samplesMetadata)
+  meta_files <- list.files(objectsPath.prev, pattern = "samplesMetadata.*\\.rds$", full.names = TRUE)
+  
+  # meta_list <- setNames(lapply(meta_files, readRDS), 
+  #                     gsub("\\.rds$", "", basename(meta_files)))
+
+  if(length(meta_files) == 0){
+    message("No se encontraron archivos de metadata en ", dir)
+    next
+  }
+  
+  meta_list[[contrast_name]] <- lapply(meta_files, readRDS)
+}
+
+#### Inicializar lista de resultados
+results_list <- list()
+
+#### Iterar sobre cada contraste
+for(name in names(norm_list)){
+  
+  cat("Analizando contraste:", name, "\n")
+  
+  # Tomar el primer archivo NormCounts
+  expr <- norm_list[[name]][[1]]
+  meta <- meta_list[[name]][[1]]  
+  
+  # Asegurar factores
+  meta$microRNA <- factor(meta$microRNA)
+  meta$microRNA <- droplevels(meta$microRNA)
+  levels(meta$microRNA) <- make.names(levels(meta$microRNA))
+  meta$microRNA <- factor(meta$microRNA, levels = c("Empty", setdiff(levels(meta$microRNA), "Empty")))
+  
+  if(length(levels(meta$microRNA)) < 2){
+    message("Solo hay un nivel en ", name, "- se salta este objeto")
+    next
+  }
+  
+  # Diseño sin intercepto
+  design <- model.matrix(~0 + microRNA, data = meta)
+  colnames(design) <- levels(meta$microRNA)
+  
+  # Verificar que las dimensiones coincidan
+  if(ncol(expr) - 1 != nrow(design)){
+    message("Dimensiones de expr y design no coinciden en ", name, "- se salta")
+    next
+  }
+  
+  # lmFit con manejo de errores
+  fit <- tryCatch({
+    lmFit(expr[, -1], design)
+  }, error = function(e){
+    message("Error en lmFit para ", name, ": ", e$message)
+    return(NULL)
+  })
+  
+  if(is.null(fit)) next
+  
+  # Contraste microRNA vs Empty
+  miR_name <- setdiff(colnames(design), "Empty")
+  contrast.matrix <- makeContrasts(contrasts = paste0(miR_name, " - Empty"), levels = design)
+  
+  fit2 <- contrasts.fit(fit, contrast.matrix)
+  fit2 <- eBayes(fit2)
+  
+  coef_name <- colnames(contrast.matrix)
+  
+  # Guardar resultados
+  results_list[[name]] <- list(
+    fit = fit2,
+    contrast_name = coef_name,
+    topTable = topTable(fit2, coef = coef_name, number = Inf)
+  )
+  
+  cat("Finalizado:", name, "\n")
+}
+
+
+```
+
+## Comparación Manuel vs Tania
+
+```{r}
+# Datos de solapamiento entre DEGs de Manuel y Tania
+contrastes <- c("miR-100_vsEmpty_1", "miR-184_vsEmpty_1", "miR-187_vsEmpty_1", "miR-503_vsEmpty_1",
+                "miR-100_vsEmpty_2", "miR-184_vsEmpty_2", "miR-187_vsEmpty_2", "miR-486_vsEmpty", "miR-503_vsEmpty_2")
+solapamiento <- c(56.5, 44.9, 52.4, 25.3, 12.6, 35.1, 0, 37.1, 7.8)
+
+# Crear un data frame
+datos <- data.frame(Contraste = contrastes, Solapamiento = solapamiento)
+
+# Cargar librería ggplot2
+library(ggplot2)
+
+# Crear gráfico de barras
+ggplot(datos, aes(x = Contraste, y = Solapamiento)) +
+  geom_bar(stat = "identity", fill = "steelblue") +
+  geom_text(aes(label = Solapamiento), vjust = -0.5) +
+  theme_minimal() +
+  labs(title = "Porcentaje de solapamiento entre DEGs (Manuel vs Tania)",
+       x = "Contraste",
+       y = "Solapamiento (%)") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```

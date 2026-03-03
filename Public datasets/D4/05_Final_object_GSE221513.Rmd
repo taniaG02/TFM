@@ -1,0 +1,73 @@
+---
+title: "05_Final_object_GSE221513"
+author: "Tania Gonzalo Santana"
+date: "2025-11-20"
+output: html_document
+---
+# GSE221513
+
+# Setup
+
+## Load Libraries
+
+```{r libraries}
+library(Seurat)
+library(dplyr)
+library(ggplot2)
+library(patchwork)
+library(here)
+library(viridis)
+library(RColorBrewer)
+library(ggpubr)
+library(cowplot)
+library(DoubletFinder)
+library(presto)
+library(viridis)
+library(here)
+library(scDblFinder)
+library(SingleCellExperiment)
+library(cowplot)
+```
+
+## Set Paths
+
+```{r paths-seed}
+# Paths
+projectPath <- here::here()
+objectsPath <- here::here("objects", "05_Final_object_GSE221513")
+reportsPath <- here::here("reports", "05_Final_object_GSE221513")
+prefix <- "04_Final_GSE221513"
+set.seed(42)
+
+objectsPath.prev <- here::here("objects", "03_normalization_clustering_GSE221513")
+reportsPath.prev <- here::here("reports", "03_normalization_clustering_GSE221513")
+prefix.prev <- "03_normalization_clustering_GSE221513"
+
+# Create directories
+
+# dir.create(file.path(reportsPath, "figures"), 
+#            showWarnings = FALSE, recursive = TRUE)
+# dir.create(file.path(reportsPath, "tables"), 
+#            showWarnings = FALSE, recursive = TRUE)
+
+# Set random seed for reproducibility
+set.seed(42)  # IMPORTANT: Set seed for reproducible clustering
+```
+
+# Cargar objeto
+```{r}
+# CARGAR OBJETO PROCESADO
+input_file_221513 <- file.path(
+  here::here("objects", "03_normalization_clustering_GSE221513"),
+  "03_normalization_clustering_GSE221513_seurat_processed.rds"
+)
+
+seurat_obj <- readRDS(input_file_221513)
+
+cat("Células antes de dobletes:", ncol(seurat_obj), "\n")
+cat("Genes:", nrow(seurat_obj), "\n")
+cat("Assays:", paste(Assays(seurat_obj), collapse = ", "), "\n\n")
+```
+
+
+

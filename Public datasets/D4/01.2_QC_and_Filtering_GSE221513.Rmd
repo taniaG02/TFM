@@ -1,0 +1,1141 @@
+---
+title: "01.2_QC_and_Filtering_GSE221513"
+author: "Tania Gonzalo Santana"
+date: "2025-11-05"
+output: html_document
+---
+
+# Introducción
+
+## Objectivos
+
+1. **Cargar el objeto Seurat sin procesar** (creado en el notebook anterior)
+2. **EXCLUIR las muestras de ganglio linfático** (GSM6879665 y GSM6879666)  
+3. **Centrarse solo en las muestras de tumor** (4 muestras: Verde/Rojo × Isotipo/anti-PD-L1)  
+4. **Visualizar métricas de control de calidad (QC)** usando gráficos de densidad e histogramas  
+5. **Determinar umbrales de QC** basados en la distribución de los datos  
+6. **Consultar los métodos del artículo** para conocer sus umbrales  
+7. **Filtrar células de baja calidad**  
+8. **Guardar el objeto Seurat filtrado** para análisis posteriores  
+
+¿Por qué excluir las muestras de ganglio linfático?
+
+**Justificación biológica:**
+- **Enfocar en el microambiente tumoral**, donde ocurre la reprogramación de las células dendríticas (DC)
+- Las **muestras de ganglio linfático** representan una biología diferente:
+  - dLN (GSM6879665): DC migradas (diferentes de las residentes en tumor)
+  - LN de control (GSM6879666): Línea base saludable (sin influencia tumoral)
+- Para la **comparación de miARN**, los programas específicos de DC en tumor son más relevantes
+- Simplifica el análisis: solo muestras de tumor con diseño 2×2
+
+**Muestras a conservar:**
+- GSM6879661: Kaede-VERDE, Isotipo, Tumor (recién infiltradas)  
+- GSM6879662: Kaede-ROJO, Isotipo, Tumor (residentes en tumor)  
+- GSM6879663: Kaede-VERDE, anti-PD-L1, Tumor (recién infiltradas, tratadas)  
+- GSM6879664: Kaede-ROJO, anti-PD-L1, Tumor (residentes en tumor, tratadas)  
+
+**Muestras a eliminar:**
+- GSM6879665: Kaede-ROJO, Isotipo, dLN (células migradas)  
+- GSM6879666: Control, Ninguno, LN (ganglio linfático saludable)  
+
+# Setup
+
+## Load Libraries
+
+```{r libraries}
+library(Seurat)
+library(dplyr)
+library(ggplot2)
+library(patchwork)
+library(here)
+library(tidyr)
+library(viridis)
+```
+
+## Set Paths
+
+```{r paths}
+projectPath <- here::here()
+objectsPath <- here::here("objects", "01.2_QC_and_filtering_GSE221513")
+reportsPath <- here::here("reports", "01.2_QC_and_filtering_GSE221513")
+prefix <- "01.2_QC_and_filtering_GSE221513"
+objectsPath.prev <- here::here("objects", "01_create_seurat_GSE221513")
+reportsPath.prev <- here::here("reports", "01_create_seurat_GSE221513")
+prefix.prev <- "01_create_seurat_GSE221513"
+
+# # Create output directories
+# dir.create(file.path(reportsPath, "figures"), 
+#            showWarnings = FALSE, recursive = TRUE)
+```
+
+
+# Load raw Seurat object
+
+```{r load-object}
+# Load the raw Seurat object from previous notebook
+raw_seurat_file <- file.path(objectsPath.prev, 
+                             "01_create_seurat_GSE221513seurat_merged.rds")
+
+cat("Loading Seurat object from:", raw_seurat_file, "\n")
+seurat_obj <- readRDS(raw_seurat_file)
+
+cat("Total cells (all samples):", ncol(seurat_obj), "\n")
+cat("Total features:", nrow(seurat_obj), "\n")
+```
+
+# Remove lymph node samples
+
+## Identify Samples to Remove
+Sample distribution (before filtering)
+```{r identify-samples}
+# Show current samples
+cat("Current samples in object:\n")
+print(table(seurat_obj$sample_id))
+
+cat("\nCells per location:\n")
+table(seurat_obj$location)
+
+cat("\nCells per Kaede state:\n")
+table(seurat_obj$kaede_state)
+```
+
+## Subset to Tumor Samples Only
+Removing lymph node samples
+```{r subset-tumor}
+cat("REMOVING LYMPH NODE SAMPLES\n")
+# Keep only tumor samples (exclude dLN and control LN)
+seurat_tumor <- subset(seurat_obj, subset = location == "Tumor")
+
+cat("Samples REMOVED:\n")
+removed_samples <- setdiff(unique(seurat_obj$sample_id), 
+                          unique(seurat_tumor$sample_id))
+for (sample in removed_samples) {
+  sample_info <- seurat_obj@meta.data %>%
+    filter(sample_id == sample) %>%
+    select(sample_id, location, kaede_state, treatment) %>%
+    distinct()
+  cat("  ✗", sample_info$sample_id, 
+      "- Location:", sample_info$location,
+      "- Kaede:", sample_info$kaede_state,
+      "- Treatment:", sample_info$treatment, "\n")
+}
+
+cat("\nSamples RETAINED:\n")
+retained_samples <- unique(seurat_tumor$sample_id)
+for (sample in retained_samples) {
+  sample_info <- seurat_tumor@meta.data %>%
+    filter(sample_id == sample) %>%
+    select(sample_id, location, kaede_state, treatment, biological_meaning) %>%
+    distinct()
+  cat("  ✓", sample_info$sample_id,
+      "- Kaede:", sample_info$kaede_state,
+      "- Treatment:", sample_info$treatment, "\n")
+  cat("    Meaning:", sample_info$biological_meaning, "\n")
+}
+
+cat("SAMPLE DISTRIBUTION (AFTER REMOVING LN SAMPLES)\n")
+
+cat("Cells before:", ncol(seurat_obj), "\n")
+cat("Cells after:", ncol(seurat_tumor), "\n")
+cat("Cells removed:", ncol(seurat_obj) - ncol(seurat_tumor), 
+    "(", round(100 * (ncol(seurat_obj) - ncol(seurat_tumor)) / ncol(seurat_obj), 1), "%)\n\n")
+
+cat("Remaining samples:\n")
+print(table(seurat_tumor$sample_id))
+
+cat("\nRemaining Kaede states (tumor only):\n")
+print(table(seurat_tumor$kaede_state))
+
+cat("\nRemaining treatments:\n")
+print(table(seurat_tumor$treatment))
+
+# Update object
+seurat_obj <- seurat_tumor
+rm(seurat_tumor)
+gc()
+```
+
+## Verify 2×2 design
+
+```{r verify-design}
+# Create contingency table
+design_table <- table(seurat_obj$kaede_state, seurat_obj$treatment)
+cat("Kaede State × Treatment:\n")
+print(design_table)
+
+cat("\n2×2 Design Verified:\n")
+cat(" Green × Isotype:", design_table["Green", "Isotype"], "cells\n")
+cat(" Red × Isotype:", design_table["Red", "Isotype"], "cells\n")
+cat(" Green × anti-PD-L1:", design_table["Green", "anti-PD-L1"], "cells\n")
+cat(" Red × anti-PD-L1:", design_table["Red", "anti-PD-L1"], "cells\n")
+```
+# Understaning the seurat object
+
+## Object Structure Overview
+SEURAT OBJECT STRUCTURE
+```{r object-structure}
+# Basic information
+cat("Project:", Project(seurat_obj), "\n")
+cat("Total cells (tumor only):", ncol(seurat_obj), "\n")
+cat("Total features (genes):", nrow(seurat_obj), "\n\n")
+
+# Assays
+cat("Available assays:\n")
+for (assay_name in Assays(seurat_obj)) {
+  cat("  -", assay_name, "\n")
+}
+```
+```{r}
+seurat_obj[["percent.mt"]] <- PercentageFeatureSet(seurat_obj, pattern = "^mt-")
+```
+
+
+## RNA Assay Structure
+
+```{r rna-assay}
+rna_assay <- seurat_obj[["RNA"]]
+
+# Check available slots
+cat("Available data slots in RNA assay:\n")
+cat("  - counts:", !is.null(rna_assay@layers$counts.1), 
+    paste0("(", nrow(rna_assay@layers$counts.1), " genes × ", 
+           ncol(rna_assay@layers$counts.1), " cells)"), "\n")
+cat("  - counts:", !is.null(rna_assay@layers$counts.2), 
+    paste0("(", nrow(rna_assay@layers$counts.2), " genes × ", 
+           ncol(rna_assay@layers$counts.2), " cells)"), "\n")
+cat("  - counts:", !is.null(rna_assay@layers$counts.3), 
+    paste0("(", nrow(rna_assay@layers$counts.3), " genes × ", 
+           ncol(rna_assay@layers$counts.3), " cells)"), "\n")
+cat("  - counts:", !is.null(rna_assay@layers$counts.4), 
+    paste0("(", nrow(rna_assay@layers$counts.4), " genes × ", 
+           ncol(rna_assay@layers$counts.4), " cells)"), "\n")
+cat("  - data:", nrow(rna_assay@data) > 0, 
+    ifelse(nrow(rna_assay@data) > 0, 
+           "(normalized data present)", "(empty - not normalized yet)"), "\n")
+cat("  - scale.data:", nrow(rna_assay@scale.data) > 0, 
+    ifelse(nrow(rna_assay@scale.data) > 0, 
+           "(scaled data present)", "(empty - not scaled yet)"), "\n\n")
+
+# Show example of counts (first 5 genes, first 3 cells)
+cat("Example of RAW COUNTS (first 5 genes, first 3 cells):\n")
+as.matrix(rna_assay@counts[1:5, 1:3])
+```
+
+## Metadata Structure
+
+```{r metadata}
+cat("METADATA (@meta.data) STRUCTURE\n")
+
+cat("Metadata dimensions:", nrow(seurat_obj@meta.data), "cells ×", 
+    ncol(seurat_obj@meta.data), "columns\n\n")
+
+cat("Available columns:\n")
+for (col in colnames(seurat_obj@meta.data)) {
+  cat("  -", col, "\n")
+}
+
+cat("\nFirst 3 cells metadata:\n")
+print(head(seurat_obj@meta.data, 3))
+
+cat("\n")
+```
+
+## Key QC Metrics Explanation
+
+```{r qc-metrics-explained}
+cat("QC METRICS EXPLANATION\n")
+
+# Summary statistics
+qc_summary <- data.frame(
+  Metric = c("nCount_RNA", "nFeature_RNA", "percent.mt"),
+  Description = c(
+    "Total UMI counts per cell (sequencing depth)",
+    "Number of genes detected per cell (complexity)",
+    "Percentage of reads from mitochondrial genes (cell viability)"
+  ),
+  Min = c(
+    min(seurat_obj$nCount_RNA),
+    min(seurat_obj$nFeature_RNA),
+    round(min(seurat_obj$percent.mt), 2)
+  ),
+  Median = c(
+    median(seurat_obj$nCount_RNA),
+    median(seurat_obj$nFeature_RNA),
+    round(median(seurat_obj$percent.mt), 2)
+  ),
+  Max = c(
+    max(seurat_obj$nCount_RNA),
+    max(seurat_obj$nFeature_RNA),
+    round(max(seurat_obj$percent.mt), 2)
+  )
+)
+
+print(qc_summary)
+
+cat("\n")
+cat("Interpretation:\n")
+cat("  nCount_RNA: Low values (<1000) = low sequencing depth\n")
+cat("              High values (>50000) = potential doublets\n\n")
+cat("  nFeature_RNA: Low values (<500) = low complexity, poor quality\n")
+cat("                High values (>7000) = potential doublets\n\n")
+cat("  percent.mt: Low values (<5%) = healthy cells\n")
+cat("              High values (>20%) = dying/dead cells\n")
+```
+
+
+# Visualize QC metrics with density plots
+
+## Density Plots for QC Metrics
+con log + median
+```{r density-plots, fig.width=14, fig.height=5}
+# Create density plots for the three main QC metrics
+
+# 1. nCount_RNA (UMI counts)
+p1 <- ggplot(seurat_obj@meta.data, aes(x = nCount_RNA)) +
+  geom_density(fill = "#440154FF", alpha = 0.7, color = "black") +
+  geom_vline(xintercept = median(seurat_obj$nCount_RNA), 
+             linetype = "dashed", color = "red", size = 1) +
+  scale_x_log10() +
+  annotation_logticks(sides = "b") +
+  labs(title = "Distribution of UMI Counts per Cell",
+       subtitle = paste0("Median = ", median(seurat_obj$nCount_RNA)),
+       x = "nCount_RNA (Total UMIs, log scale)",
+       y = "Density") +
+  theme_minimal() +
+  theme(plot.title = element_text(face = "bold", size = 14))
+
+# 2. nFeature_RNA (Genes detected)
+p2 <- ggplot(seurat_obj@meta.data, aes(x = nFeature_RNA)) +
+  geom_density(fill = "#31688EFF", alpha = 0.7, color = "black") +
+  geom_vline(xintercept = median(seurat_obj$nFeature_RNA), 
+             linetype = "dashed", color = "red", size = 1) +
+  scale_x_log10() +
+  annotation_logticks(sides = "b") +
+  labs(title = "Distribution of Genes Detected per Cell",
+       subtitle = paste0("Median = ", median(seurat_obj$nFeature_RNA)),
+       x = "nFeature_RNA (Genes detected, log scale)",
+       y = "Density") +
+  theme_minimal() +
+  theme(plot.title = element_text(face = "bold", size = 14))
+
+# 3. percent.mt (Mitochondrial percentage)
+p3 <- ggplot(seurat_obj@meta.data, aes(x = percent.mt)) +
+  geom_density(fill = "#FDE725FF", alpha = 0.7, color = "black") +
+  geom_vline(xintercept = median(seurat_obj$percent.mt), 
+             linetype = "dashed", color = "red", size = 1) +
+  geom_vline(xintercept = 20, linetype = "dotted", 
+             color = "darkred", size = 1) +
+  labs(title = "Distribution of Mitochondrial Percentage",
+       subtitle = paste0("Median = ", round(median(seurat_obj$percent.mt), 2), "%"),
+       x = "Mitochondrial % (percent.mt)",
+       y = "Density") +
+  theme_minimal() +
+  theme(plot.title = element_text(face = "bold", size = 14)) +
+  annotate("text", x = 20, y = 0, label = "Common cutoff (20%)", 
+           vjust = -1, color = "darkred", size = 3)
+
+# Combine plots
+combined <- p1 + p2 + p3
+print(combined)
+
+ggsave(file.path(reportsPath, "figures", "qc_density_plots.png"),
+       plot = combined, width = 14, height = 5, dpi = 300)
+```
+
+sin log + median
+```{r density-plots, fig.width=14, fig.height=5}
+# Create density plots for the three main QC metrics
+
+# 1. nCount_RNA (UMI counts)
+p1 <- ggplot(seurat_obj@meta.data, aes(x = nCount_RNA)) +
+  geom_density(fill = "#440154FF", alpha = 0.7, color = "black") +
+  geom_vline(xintercept = median(seurat_obj$nCount_RNA), 
+             linetype = "dashed", color = "red", size = 1) +
+  annotation_logticks(sides = "b") +
+  labs(title = "Distribution of UMI Counts per Cell",
+       subtitle = paste0("Median = ", median(seurat_obj$nCount_RNA)),
+       x = "nCount_RNA (Total UMIs, log scale)",
+       y = "Density") +
+  theme_minimal() +
+  theme(plot.title = element_text(face = "bold", size = 14))
+
+# 2. nFeature_RNA (Genes detected)
+p2 <- ggplot(seurat_obj@meta.data, aes(x = nFeature_RNA)) +
+  geom_density(fill = "#31688EFF", alpha = 0.7, color = "black") +
+  geom_vline(xintercept = median(seurat_obj$nFeature_RNA), 
+             linetype = "dashed", color = "red", size = 1) +
+  annotation_logticks(sides = "b") +
+  labs(title = "Distribution of Genes Detected per Cell",
+       subtitle = paste0("Median = ", median(seurat_obj$nFeature_RNA)),
+       x = "nFeature_RNA (Genes detected, log scale)",
+       y = "Density") +
+  theme_minimal() +
+  theme(plot.title = element_text(face = "bold", size = 14))
+
+# 3. percent.mt (Mitochondrial percentage)
+p3 <- ggplot(seurat_obj@meta.data, aes(x = percent.mt)) +
+  geom_density(fill = "#FDE725FF", alpha = 0.7, color = "black") +
+  geom_vline(xintercept = median(seurat_obj$percent.mt), 
+             linetype = "dashed", color = "red", size = 1) +
+  geom_vline(xintercept = 20, linetype = "dotted", 
+             color = "darkred", size = 1) +
+  labs(title = "Distribution of Mitochondrial Percentage",
+       subtitle = paste0("Median = ", round(median(seurat_obj$percent.mt), 2), "%"),
+       x = "Mitochondrial % (percent.mt)",
+       y = "Density") +
+  theme_minimal() +
+  theme(plot.title = element_text(face = "bold", size = 14)) +
+  annotate("text", x = 20, y = 0, label = "Common cutoff (20%)", 
+           vjust = -1, color = "darkred", size = 3)
+
+# Combine plots
+combined <- p1 + p2 + p3
+print(combined)
+
+ggsave(file.path(reportsPath, "figures", "qc_density_plots_sin_log.png"),
+       plot = combined, width = 14, height = 5, dpi = 300)
+```
+
+## Histograms (Alternative Visualization)
+con log
+```{r histograms, fig.width=14, fig.height=5}
+# Alternative: Histograms with more bins
+
+# 1. nCount_RNA histogram
+h1 <- ggplot(seurat_obj@meta.data, aes(x = nCount_RNA)) +
+  geom_histogram(bins = 100, fill = "#440154FF", color = "black", alpha = 0.7) +
+  geom_vline(xintercept = median(seurat_obj$nCount_RNA), 
+             linetype = "dashed", color = "red", size = 1) +
+  scale_x_log10() +
+  annotation_logticks(sides = "b") +
+  labs(title = "Histogram: UMI Counts per Cell",
+       x = "nCount_RNA (log scale)",
+       y = "Number of Cells") +
+  theme_minimal()
+
+# 2. nFeature_RNA histogram
+h2 <- ggplot(seurat_obj@meta.data, aes(x = nFeature_RNA)) +
+  geom_histogram(bins = 100, fill = "#31688EFF", color = "black", alpha = 0.7) +
+  geom_vline(xintercept = median(seurat_obj$nFeature_RNA), 
+             linetype = "dashed", color = "red", size = 1) +
+  scale_x_log10() +
+  annotation_logticks(sides = "b") +
+  labs(title = "Histogram: Genes Detected per Cell",
+       x = "nFeature_RNA (log scale)",
+       y = "Number of Cells") +
+  theme_minimal()
+
+# 3. percent.mt histogram
+h3 <- ggplot(seurat_obj@meta.data, aes(x = percent.mt)) +
+  geom_histogram(bins = 100, fill = "#FDE725FF", color = "black", alpha = 0.7) +
+  geom_vline(xintercept = median(seurat_obj$percent.mt), 
+             linetype = "dashed", color = "red", size = 1) +
+  geom_vline(xintercept = 20, linetype = "dotted", 
+             color = "darkred", size = 1) +
+  labs(title = "Histogram: Mitochondrial Percentage",
+       x = "Mitochondrial %",
+       y = "Number of Cells") +
+  theme_minimal()
+
+combined_hist <- h1 + h2 + h3
+print(combined_hist)
+
+ggsave(file.path(reportsPath, "figures", "qc_histograms.png"),
+       plot = combined_hist, width = 14, height = 5, dpi = 300)
+```
+
+sin log
+```{r histograms, fig.width=14, fig.height=5}
+# 1. nCount_RNA histogram
+h1 <- ggplot(seurat_obj@meta.data, aes(x = nCount_RNA)) +
+  geom_histogram(bins = 100, fill = "#440154FF", color = "black", alpha = 0.7) +
+  geom_vline(xintercept = median(seurat_obj$nCount_RNA), 
+             linetype = "dashed", color = "red", size = 1) +
+  annotation_logticks(sides = "b") +
+  labs(title = "Histogram: UMI Counts per Cell",
+       x = "nCount_RNA (log scale)",
+       y = "Number of Cells") +
+  theme_minimal()
+
+# 2. nFeature_RNA histogram
+h2 <- ggplot(seurat_obj@meta.data, aes(x = nFeature_RNA)) +
+  geom_histogram(bins = 100, fill = "#31688EFF", color = "black", alpha = 0.7) +
+  geom_vline(xintercept = median(seurat_obj$nFeature_RNA), 
+             linetype = "dashed", color = "red", size = 1) +
+  annotation_logticks(sides = "b") +
+  labs(title = "Histogram: Genes Detected per Cell",
+       x = "nFeature_RNA (log scale)",
+       y = "Number of Cells") +
+  theme_minimal()
+
+# 3. percent.mt histogram
+h3 <- ggplot(seurat_obj@meta.data, aes(x = percent.mt)) +
+  geom_histogram(bins = 100, fill = "#FDE725FF", color = "black", alpha = 0.7) +
+  geom_vline(xintercept = median(seurat_obj$percent.mt), 
+             linetype = "dashed", color = "red", size = 1) +
+  geom_vline(xintercept = 20, linetype = "dotted", 
+             color = "darkred", size = 1) +
+  labs(title = "Histogram: Mitochondrial Percentage",
+       x = "Mitochondrial %",
+       y = "Number of Cells") +
+  theme_minimal()
+
+combined_hist <- h1 + h2 + h3
+print(combined_hist)
+
+ggsave(file.path(reportsPath, "figures", "qc_histograms_sin_log.png"),
+       plot = combined_hist, width = 14, height = 5, dpi = 300)
+```
+
+## Violin plots
+
+```{r violin-no-points, fig.width=14, fig.height=10}
+# Violin plots WITHOUT individual points (cleaner visualization)
+
+# By Kaede state
+v1 <- VlnPlot(seurat_obj, features = "nCount_RNA", 
+              group.by = "kaede_state", pt.size = 0) +
+  ggtitle("UMI Counts by Kaede State") +
+  theme(legend.position = "none")
+
+v2 <- VlnPlot(seurat_obj, features = "nFeature_RNA", 
+              group.by = "kaede_state", pt.size = 0) +
+  ggtitle("Genes Detected by Kaede State") +
+  theme(legend.position = "none")
+
+v3 <- VlnPlot(seurat_obj, features = "percent.mt", 
+              group.by = "kaede_state", pt.size = 0) +
+  geom_hline(yintercept = 20, linetype = "dashed", color = "red") +
+  ggtitle("Mitochondrial % by Kaede State") +
+  theme(legend.position = "none")
+
+# By treatment
+v4 <- VlnPlot(seurat_obj, features = "nCount_RNA", 
+              group.by = "treatment", pt.size = 0) +
+  ggtitle("UMI Counts by Treatment") +
+  theme(legend.position = "none")
+
+v5 <- VlnPlot(seurat_obj, features = "nFeature_RNA", 
+              group.by = "treatment", pt.size = 0) +
+  ggtitle("Genes Detected by Treatment") +
+  theme(legend.position = "none")
+
+v6 <- VlnPlot(seurat_obj, features = "percent.mt", 
+              group.by = "treatment", pt.size = 0) +
+  geom_hline(yintercept = 20, linetype = "dashed", color = "red") +
+  ggtitle("Mitochondrial % by Treatment") +
+  theme(legend.position = "none")
+
+combined_violin <- (v1 | v2 | v3) / (v4 | v5 | v6)
+print(combined_violin)
+
+ggsave(file.path(reportsPath, "figures", "qc_violins_clean.png"),
+       plot = combined_violin, width = 14, height = 10, dpi = 300)
+```
+
+## Paper Information
+
+Based on **Lee et al. (2024) Nature Communications**:
+
+**Methods Section - Quality Control:**
+
+From the paper's methods (looking at similar mouse scRNA-seq QC):
+Single-cell transcriptomes with <1000 or >6000 detected genes were excluded. Cells with >7.5% mitochondrial content were excluded.
+
+PAPER-REPORTED QC THRESHOLDS
+From Lee et al. (2024) Methods (mouse scRNA-seq):
+
+nFeature_RNA (genes detected):
+  - Minimum: 1,000 genes
+  - Maximum: 6,000 genes
+
+percent.mt (mitochondrial %):
+  - Maximum: 7.5%
+
+nCount_RNA (UMI counts):
+  - Not explicitly stated in methods
+  - Typically: 1,000-50,000 UMIs is reasonable
+
+```{r paper-thresholds}
+# Calculate how many cells would be removed with paper thresholds
+cells_to_remove <- sum(
+  seurat_obj$nFeature_RNA < 1000 |
+  seurat_obj$nFeature_RNA > 6000 |
+  seurat_obj$percent.mt > 7.5
+)
+
+cat("Cells that would be removed with paper thresholds:\n")
+cat("  - Total:", cells_to_remove, "cells\n")
+cat("  - Percentage:", round(100 * cells_to_remove / ncol(seurat_obj), 2), "%\n")
+```
+
+## Determine Thresholds Based on Your Data
+
+```{r determine-thresholds, fig.width=12, fig.height=8}
+# Visualize potential thresholds on the density plots
+
+# Calculate quantiles for guidance
+ncount_quantiles <- quantile(seurat_obj$nCount_RNA, probs = c(0.01, 0.99))
+nfeature_quantiles <- quantile(seurat_obj$nFeature_RNA, probs = c(0.01, 0.99))
+mt_quantile <- quantile(seurat_obj$percent.mt, probs = 0.95)
+
+cat("DATA-DRIVEN THRESHOLD SUGGESTIONS\n")
+
+cat("Based on your data distribution:\n\n")
+
+cat("nCount_RNA (UMI counts):\n")
+cat("  - 1st percentile:", round(ncount_quantiles[1]), "\n")
+cat("  - 99th percentile:", round(ncount_quantiles[2]), "\n")
+cat("  - Suggested min:", 4000, " (remove very low depth cells)\n")
+cat("  - Suggested max:", 50000, " (remove potential doublets)\n\n")
+
+cat("nFeature_RNA (genes detected):\n")
+cat("  - 1st percentile:", round(nfeature_quantiles[1]), "\n")
+cat("  - 99th percentile:", round(nfeature_quantiles[2]), "\n")
+cat("  - Paper min:", 1000, "\n")
+cat("  - Paper max:", 6000, "\n")
+cat("  - Suggested: Use paper thresholds (1000-6000)\n\n")
+
+cat("percent.mt (mitochondrial %):\n")
+cat("  - 95th percentile:", round(mt_quantile, 2), "%\n")
+cat("  - Paper max:", 7.5, "%\n")
+cat("  - Suggested: 7.5% (paper threshold)\n\n")
+
+# Visualize thresholds
+p_thresh <- ggplot(seurat_obj@meta.data, 
+                   aes(x = nCount_RNA, y = nFeature_RNA, color = percent.mt)) +
+  geom_point(alpha = 0.3, size = 0.5) +
+  scale_color_viridis(option = "plasma") +
+  scale_x_log10() +
+  scale_y_log10() +
+  # Add threshold lines
+  geom_hline(yintercept = 1000, linetype = "dashed", color = "red") +
+  geom_hline(yintercept = 6000, linetype = "dashed", color = "red") +
+  geom_vline(xintercept = 4000, linetype = "dashed", color = "blue") +
+  geom_vline(xintercept = 50000, linetype = "dashed", color = "blue") +
+  labs(title = "QC Thresholds Visualization",
+       subtitle = "Red lines = nFeature thresholds (1000-6000)\nBlue lines = nCount thresholds (4000-50000)",
+       x = "nCount_RNA (log scale)",
+       y = "nFeature_RNA (log scale)",
+       color = "Mitochondrial %") +
+  theme_minimal() +
+  theme(legend.position = "right")
+
+print(p_thresh)
+
+ggsave(file.path(reportsPath, "figures", "qc_thresholds_visualization.png"),
+       plot = p_thresh, width = 10, height = 8, dpi = 300)
+```
+
+```{r, fig.width=14, fig.height=5}
+# Límites definidos
+min_counts <- 4000     # Minimum UMI counts per cell (higher for myeloid)
+max_counts <- 50000    # Maximum UMI counts per cell (remove doublets)
+min_features <- 1000   # Minimum genes per cell (FROM PAPER)
+max_features <- 6000   # Maximum genes per cell (FROM PAPER)
+max_mito <- 7.5        # Maximum mitochondrial % (FROM PAPER)
+
+# 1. nCount_RNA (UMI counts)
+p1 <- ggplot(seurat_obj@meta.data, aes(x = nCount_RNA)) +
+  geom_density(fill = "#440154FF", alpha = 0.7, color = "black") +
+  geom_vline(xintercept = min_counts, linetype = "dashed", color = "red", size = 1) +
+  geom_vline(xintercept = max_counts, linetype = "dashed", color = "red", size = 1) +
+  scale_x_log10() +
+  annotation_logticks(sides = "b") +
+  labs(title = "Distribution of UMI Counts per Cell",
+       subtitle = paste0("Cutoffs: ", min_counts, "–", max_counts, " UMIs"),
+       x = "nCount_RNA (Total UMIs, log scale)",
+       y = "Density") +
+  theme_minimal() +
+  theme(plot.title = element_text(face = "bold", size = 14)) +
+  annotate("text", x = min_counts, y = 0, label = "Min", vjust = -1, color = "red", size = 3) +
+  annotate("text", x = max_counts, y = 0, label = "Max", vjust = -1, color = "red", size = 3)
+
+# 2. nFeature_RNA (Genes detected)
+p2 <- ggplot(seurat_obj@meta.data, aes(x = nFeature_RNA)) +
+  geom_density(fill = "#31688EFF", alpha = 0.7, color = "black") +
+  geom_vline(xintercept = min_features, linetype = "dashed", color = "red", size = 1) +
+  geom_vline(xintercept = max_features, linetype = "dashed", color = "red", size = 1) +
+  scale_x_log10() +
+  annotation_logticks(sides = "b") +
+  labs(title = "Distribution of Genes Detected per Cell",
+       subtitle = paste0("Cutoffs: ", min_features, "–", max_features, " genes"),
+       x = "nFeature_RNA (Genes detected, log scale)",
+       y = "Density") +
+  theme_minimal() +
+  theme(plot.title = element_text(face = "bold", size = 14)) +
+  annotate("text", x = min_features, y = 0, label = "Min", vjust = -1, color = "red", size = 3) +
+  annotate("text", x = max_features, y = 0, label = "Max", vjust = -1, color = "red", size = 3)
+
+# 3. percent.mt (Mitochondrial percentage)
+p3 <- ggplot(seurat_obj@meta.data, aes(x = percent.mt)) +
+  geom_density(fill = "#FDE725FF", alpha = 0.7, color = "black") +
+  geom_vline(xintercept = max_mito, linetype = "dashed", color = "darkred", size = 1) +
+  labs(title = "Distribution of Mitochondrial Percentage",
+       subtitle = paste0("Cutoff: <", max_mito, "%"),
+       x = "Mitochondrial % (percent.mt)",
+       y = "Density") +
+  theme_minimal() +
+  theme(plot.title = element_text(face = "bold", size = 14)) +
+  annotate("text", x = max_mito, y = 0, label = paste0("Max ", max_mito, "%"), 
+           vjust = -1, color = "darkred", size = 3)
+
+# Combine plots
+combined <- p1 + p2 + p3
+print(combined)
+
+ggsave(file.path(reportsPath, "figures", "qc_density_plots_withlimits.png"),
+       plot = combined, width = 14, height = 5, dpi = 300)
+
+```
+
+```{r, fig.width=14, fig.height=5}
+# Límites definidos
+min_counts <- 4000     # Minimum UMI counts per cell (higher for myeloid)
+max_counts <- 50000    # Maximum UMI counts per cell (remove doublets)
+min_features <- 1000   # Minimum genes per cell (FROM PAPER)
+max_features <- 6000   # Maximum genes per cell (FROM PAPER)
+max_mito <- 7.5        # Maximum mitochondrial % (FROM PAPER)
+
+# 1. nCount_RNA (UMI counts)
+p1 <- ggplot(seurat_obj@meta.data, aes(x = nCount_RNA)) +
+  geom_density(fill = "#440154FF", alpha = 0.7, color = "black") +
+  geom_vline(xintercept = min_counts, linetype = "dashed", color = "red", size = 1) +
+  geom_vline(xintercept = max_counts, linetype = "dashed", color = "red", size = 1) +
+  annotation_logticks(sides = "b") +
+  labs(title = "Distribution of UMI Counts per Cell",
+       subtitle = paste0("Cutoffs: ", min_counts, "–", max_counts, " UMIs"),
+       x = "nCount_RNA (Total UMIs)",
+       y = "Density") +
+  theme_minimal() +
+  theme(plot.title = element_text(face = "bold", size = 14)) +
+  annotate("text", x = min_counts, y = 0, label = "Min", vjust = -1, color = "red", size = 3) +
+  annotate("text", x = max_counts, y = 0, label = "Max", vjust = -1, color = "red", size = 3)
+
+# 2. nFeature_RNA (Genes detected)
+p2 <- ggplot(seurat_obj@meta.data, aes(x = nFeature_RNA)) +
+  geom_density(fill = "#31688EFF", alpha = 0.7, color = "black") +
+  geom_vline(xintercept = min_features, linetype = "dashed", color = "red", size = 1) +
+  geom_vline(xintercept = max_features, linetype = "dashed", color = "red", size = 1) +
+  annotation_logticks(sides = "b") +
+  labs(title = "Distribution of Genes Detected per Cell",
+       subtitle = paste0("Cutoffs: ", min_features, "–", max_features, " genes"),
+       x = "nFeature_RNA (Genes detected)",
+       y = "Density") +
+  theme_minimal() +
+  theme(plot.title = element_text(face = "bold", size = 14)) +
+  annotate("text", x = min_features, y = 0, label = "Min", vjust = -1, color = "red", size = 3) +
+  annotate("text", x = max_features, y = 0, label = "Max", vjust = -1, color = "red", size = 3)
+
+# 3. percent.mt (Mitochondrial percentage)
+p3 <- ggplot(seurat_obj@meta.data, aes(x = percent.mt)) +
+  geom_density(fill = "#FDE725FF", alpha = 0.7, color = "black") +
+  geom_vline(xintercept = max_mito, linetype = "dashed", color = "darkred", size = 1) +
+  labs(title = "Distribution of Mitochondrial Percentage",
+       subtitle = paste0("Cutoff: <", max_mito, "%"),
+       x = "Mitochondrial % (percent.mt)",
+       y = "Density") +
+  theme_minimal() +
+  theme(plot.title = element_text(face = "bold", size = 14)) +
+  annotate("text", x = max_mito, y = 0, label = paste0("Max ", max_mito, "%"), 
+           vjust = -1, color = "darkred", size = 3)
+
+# Combine plots
+combined <- p1 + p2 + p3
+print(combined)
+
+ggsave(file.path(reportsPath, "figures", "qc_density_plots_withlimits_sin_log.png"),
+       plot = combined, width = 14, height = 5, dpi = 300)
+
+```
+
+# Set final QC thereholds
+
+Based on the paper and your data, set the final thresholds:
+
+```{r set-thresholds}
+# FINAL QC THRESHOLDS
+# Adjust these based on your density plots and paper methods
+
+min_counts <- 4000     # Minimum UMI counts per cell (higher for myeloid)
+max_counts <- 50000    # Maximum UMI counts per cell (remove doublets)
+min_features <- 1000   # Minimum genes per cell (FROM PAPER)
+max_features <- 6000   # Maximum genes per cell (FROM PAPER)
+max_mito <- 7.5        # Maximum mitochondrial % (FROM PAPER)
+
+cat("FINAL QC THRESHOLDS SET\n")
+
+cat("nCount_RNA:\n")
+cat("  - min_counts:", min_counts, "\n")
+cat("  - max_counts:", max_counts, "\n\n")
+
+cat("nFeature_RNA:\n")
+cat("  - min_features:", min_features, "(paper)\n")
+cat("  - max_features:", max_features, "(paper)\n\n")
+
+cat("percent.mt:\n")
+cat("  - max_mito:", max_mito, "% (paper)\n\n")
+
+# Identify cells that pass QC
+cells_pass_qc <- seurat_obj$nCount_RNA >= min_counts &
+                 seurat_obj$nCount_RNA <= max_counts &
+                 seurat_obj$nFeature_RNA >= min_features &
+                 seurat_obj$nFeature_RNA <= max_features &
+                 seurat_obj$percent.mt <= max_mito
+
+cat("Cells passing QC:", sum(cells_pass_qc), "/", ncol(seurat_obj), 
+    "(", round(100 * sum(cells_pass_qc) / ncol(seurat_obj), 1), "%)\n")
+cat("Cells removed:", sum(!cells_pass_qc), 
+    "(", round(100 * sum(!cells_pass_qc) / ncol(seurat_obj), 1), "%)\n")
+```
+
+# Filter Seurat object
+
+## Apply QC Filters
+
+```{r filter-cells}
+cat("\nFiltering cells...\n")
+
+# Store pre-filter cell count
+cells_before <- ncol(seurat_obj)
+
+# Apply filters
+seurat_filtered <- subset(
+  seurat_obj,
+  subset = nCount_RNA >= min_counts &
+           nCount_RNA <= max_counts &
+           nFeature_RNA >= min_features &
+           nFeature_RNA <= max_features &
+           percent.mt <= max_mito
+)
+
+# Calculate cells removed
+cells_after <- ncol(seurat_filtered)
+cells_removed <- cells_before - cells_after
+
+cat("FILTERING SUMMARY\n")
+
+cat("Cells before filtering:", cells_before, "\n")
+cat("Cells after filtering:", cells_after, "\n")
+cat("Cells removed:", cells_removed, "(", 
+    round(100 * cells_removed / cells_before, 2), "%)\n\n")
+
+# Show breakdown by sample
+cells_per_sample <- table(seurat_filtered$sample_id)
+cat("Cells remaining per sample:\n")
+print(cells_per_sample)
+
+cat("\nCells by Kaede state:\n")
+print(table(seurat_filtered$kaede_state))
+
+cat("\nCells by treatment:\n")
+print(table(seurat_filtered$treatment))
+
+cat("\n2×2 Design after filtering:\n")
+print(table(seurat_filtered$kaede_state, seurat_filtered$treatment))
+```
+
+## Visualize QC After Filtering
+
+```{r qc-after-filter, fig.width=14, fig.height=10}
+# Prepare data for comparison
+meta_before <- seurat_obj@meta.data %>%
+  mutate(Stage = "Before Filtering")
+
+meta_after <- seurat_filtered@meta.data %>%
+  mutate(Stage = "After Filtering")
+
+meta_combined <- bind_rows(meta_before, meta_after)
+
+# Density plots comparison
+p1 <- ggplot(meta_combined, aes(x = nCount_RNA, fill = Stage)) +
+  geom_density(alpha = 0.5) +
+  scale_x_log10() +
+  scale_fill_manual(values = c("Before Filtering" = "#E69F00", 
+                                "After Filtering" = "#56B4E9")) +
+  labs(title = "UMI Counts Distribution",
+       x = "nCount_RNA (log scale)",
+       y = "Density") +
+  theme_minimal()
+
+p2 <- ggplot(meta_combined, aes(x = nFeature_RNA, fill = Stage)) +
+  geom_density(alpha = 0.5) +
+  scale_x_log10() +
+  scale_fill_manual(values = c("Before Filtering" = "#E69F00", 
+                                "After Filtering" = "#56B4E9")) +
+  labs(title = "Genes Detected Distribution",
+       x = "nFeature_RNA (log scale)",
+       y = "Density") +
+  theme_minimal()
+
+p3 <- ggplot(meta_combined, aes(x = percent.mt, fill = Stage)) +
+  geom_density(alpha = 0.5) +
+  scale_fill_manual(values = c("Before Filtering" = "#E69F00", 
+                                "After Filtering" = "#56B4E9")) +
+  labs(title = "Mitochondrial % Distribution",
+       x = "Mitochondrial %",
+       y = "Density") +
+  theme_minimal()
+
+# Scatter plot comparison
+p4 <- ggplot(meta_combined, aes(x = nCount_RNA, y = nFeature_RNA, color = Stage)) +
+  geom_point(alpha = 0.3, size = 0.5) +
+  scale_x_log10() +
+  scale_y_log10() +
+  scale_color_manual(values = c("Before Filtering" = "#E69F00", 
+                                 "After Filtering" = "#56B4E9")) +
+  labs(title = "UMIs vs Genes",
+       x = "nCount_RNA (log scale)",
+       y = "nFeature_RNA (log scale)") +
+  theme_minimal()
+
+combined_comparison <- (p1 + p2) / (p3 + p4)
+print(combined_comparison)
+
+ggsave(file.path(reportsPath, "figures", "qc_before_after_filtering.png"),
+       plot = combined_comparison, width = 14, height = 10, dpi = 300)
+```
+
+```{r qc-after-filter, fig.width=14, fig.height=10}
+# Prepare data for comparison
+meta_before <- seurat_obj@meta.data %>%
+  mutate(Stage = "Before Filtering")
+
+meta_after <- seurat_filtered@meta.data %>%
+  mutate(Stage = "After Filtering")
+
+meta_combined <- bind_rows(meta_before, meta_after)
+
+# Density plots comparison
+p1 <- ggplot(meta_combined, aes(x = nCount_RNA, fill = Stage)) +
+  geom_density(alpha = 0.5) +
+  scale_fill_manual(values = c("Before Filtering" = "#E69F00", 
+                                "After Filtering" = "#56B4E9")) +
+  labs(title = "UMI Counts Distribution",
+       x = "nCount_RNA",
+       y = "Density") +
+  theme_minimal()
+
+p2 <- ggplot(meta_combined, aes(x = nFeature_RNA, fill = Stage)) +
+  geom_density(alpha = 0.5) +
+  scale_fill_manual(values = c("Before Filtering" = "#E69F00", 
+                                "After Filtering" = "#56B4E9")) +
+  labs(title = "Genes Detected Distribution",
+       x = "nFeature_RNA",
+       y = "Density") +
+  theme_minimal()
+
+p3 <- ggplot(meta_combined, aes(x = percent.mt, fill = Stage)) +
+  geom_density(alpha = 0.5) +
+  scale_fill_manual(values = c("Before Filtering" = "#E69F00", 
+                                "After Filtering" = "#56B4E9")) +
+  labs(title = "Mitochondrial % Distribution",
+       x = "Mitochondrial %",
+       y = "Density") +
+  theme_minimal()
+
+# Scatter plot comparison
+p4 <- ggplot(meta_combined, aes(x = nCount_RNA, y = nFeature_RNA, color = Stage)) +
+  geom_point(alpha = 0.3, size = 0.5) +
+  scale_color_manual(values = c("Before Filtering" = "#E69F00", 
+                                 "After Filtering" = "#56B4E9")) +
+  labs(title = "UMIs vs Genes",
+       x = "nCount_RNA",
+       y = "nFeature_RNA") +
+  theme_minimal()
+
+combined_comparison <- (p1 + p2) / (p3 + p4)
+print(combined_comparison)
+
+ggsave(file.path(reportsPath, "figures", "qc_before_after_filtering_sin_log.png"),
+       plot = combined_comparison, width = 14, height = 10, dpi = 300)
+```
+
+
+
+# Verify filtred object structure
+
+## Check Object Integrity
+
+```{r verify-object}
+cat("FILTERED OBJECT VERIFICATION\n")
+# Basic checks
+cat("Project:", Project(seurat_filtered), "\n")
+cat("Total cells:", ncol(seurat_filtered), "\n")
+cat("Total genes:", nrow(seurat_filtered), "\n\n")
+
+# Check assays
+cat("Assays present:\n")
+for (assay_name in Assays(seurat_filtered)) {
+  assay_obj <- seurat_filtered[[assay_name]]
+  cat("  -", assay_name, ":", nrow(assay_obj), "features ×", 
+      ncol(assay_obj), "cells\n")
+}
+
+# Check metadata
+cat("Metadata columns:\n")
+print(colnames(seurat_filtered@meta.data))
+
+# Check data slots
+cat("RNA assay slots:\n")
+cat("  - counts:", !is.null(seurat_filtered[["RNA"]]@layers$counts.1), "\n")
+cat("  - counts:", !is.null(seurat_filtered[["RNA"]]@layers$counts.2), "\n")
+cat("  - counts:", !is.null(seurat_filtered[["RNA"]]@layers$counts.3), "\n")
+cat("  - counts:", !is.null(seurat_filtered[["RNA"]]@layers$counts.4), "\n")
+
+# cat("  - data:", nrow(seurat_filtered[["RNA"]]@data) > 0, 
+#     ifelse(nrow(seurat_filtered[["RNA"]]@data) > 0, 
+#            "(normalized - should be FALSE for raw object)", 
+#            "(not normalized yet - CORRECT)"), "\n")
+# cat("  - scale.data:", nrow(seurat_filtered[["RNA"]]@scale.data) > 0, 
+#     ifelse(nrow(seurat_filtered[["RNA"]]@scale.data) > 0, 
+#            "(scaled - should be FALSE for raw object)", 
+#            "(not scaled yet - CORRECT)"), "\n")
+```
+Tengo los counts en diferente layers. Solo tengo los cunts en raw y filtrados. 
+No hay data y no hay scale.data
+
+## Summary Statistics After Filtering
+
+```{r summary-stats}
+# Calculate summary statistics
+summary_stats <- seurat_filtered@meta.data %>%
+  group_by(treatment) %>%
+  summarise(
+    n_cells = n(),
+    median_UMIs = median(nCount_RNA),
+    mean_UMIs = round(mean(nCount_RNA), 0),
+    median_genes = median(nFeature_RNA),
+    mean_genes = round(mean(nFeature_RNA), 0),
+    median_mito = round(median(percent.mt), 2),
+    mean_mito = round(mean(percent.mt), 2),
+    .groups = "drop"
+  )
+
+cat("\nSummary statistics by condition (after filtering):\n")
+print(summary_stats)
+
+# Save summary
+write.csv(summary_stats, 
+          file.path(reportsPath, "qc_summary_after_filtering.csv"),
+          row.names = FALSE)
+```
+
+```{r summary-stats}
+# Calculate summary statistics
+summary_stats <- seurat_filtered@meta.data %>%
+  group_by(location) %>%
+  summarise(
+    n_cells = n(),
+    median_UMIs = median(nCount_RNA),
+    mean_UMIs = round(mean(nCount_RNA), 0),
+    median_genes = median(nFeature_RNA),
+    mean_genes = round(mean(nFeature_RNA), 0),
+    median_mito = round(median(percent.mt), 2),
+    mean_mito = round(mean(percent.mt), 2),
+    .groups = "drop"
+  )
+
+cat("\nSummary statistics by condition (after filtering):\n")
+print(summary_stats)
+
+# Save summary
+write.csv(summary_stats, 
+          file.path(reportsPath, "qc_summary_after_filtering_location.csv"),
+          row.names = FALSE)
+```
+
+```{r summary-stats}
+# Calculate summary statistics
+summary_stats <- seurat_filtered@meta.data %>%
+  group_by(kaede_state) %>%
+  summarise(
+    n_cells = n(),
+    median_UMIs = median(nCount_RNA),
+    mean_UMIs = round(mean(nCount_RNA), 0),
+    median_genes = median(nFeature_RNA),
+    mean_genes = round(mean(nFeature_RNA), 0),
+    median_mito = round(median(percent.mt), 2),
+    mean_mito = round(mean(percent.mt), 2),
+    .groups = "drop"
+  )
+
+cat("\nSummary statistics by condition (after filtering):\n")
+print(summary_stats)
+
+# Save summary
+write.csv(summary_stats, 
+          file.path(reportsPath, "qc_summary_after_filtering_kaede_state.csv"),
+          row.names = FALSE)
+```
+
+# Save filtered Seurat object
+
+```{r save-filtered}
+# Save the filtered object
+saveRDS(seurat_filtered, file = file.path(objectsPath, paste0(prefix, "_seurat_filtered.rds")))
+
+# raw_seurat_file <- file.path(objectsPath, "02_QC_filtering_GSE253586_seurat_filtered.rds")
+# seurat_filtered <- readRDS(raw_seurat_file)
+
+
+# Check file size
+file_size <- file.size(file.path(objectsPath, paste0(prefix, "_seurat_filtered.rds"))) / 1024^2  # MB
+cat("File size:", round(file_size, 2), "MB\n")
+```
+
+# Summary
+
+```{r summary-report}
+cat("QC AND FILTERING SUMMARY REPORT\n")
+
+cat("INPUT OBJECT:\n")
+cat("  - File:", basename(raw_seurat_file), "\n")
+cat("  - Total cells:", cells_before, "\n\n")
+
+cat("QC THRESHOLDS APPLIED:\n")
+cat("  - nCount_RNA: ", min_counts, "-", max_counts, "\n")
+cat("  - nFeature_RNA: ", min_features, "-", max_features, " (from paper)\n")
+cat("  - percent.mt: ≤", max_mito, "% (from paper)\n\n")
+
+cat("FILTERING RESULTS:\n")
+cat("  - Cells retained:", cells_after, "(", 
+    round(100 * cells_after / cells_before, 1), "%)\n")
+cat("  - Cells removed:", cells_removed, "(", 
+    round(100 * cells_removed / cells_before, 1), "%)\n\n")
+
+cat("OUTPUT OBJECT:\n")
+cat("  - File:", basename(file.path(objectsPath, paste0(prefix, "_seurat_filtered.rds"))), "\n")
+cat("  - Size:", round(file_size, 2), "MB\n\n")
+
+```
+NEXT STEPS:
+  1. Normalization (SCTransform)
+  2. Dimensionality reduction (PCA)
+  3. Clustering
+  4. Cell type annotation
+  5. DC subset identification
+  6. NMF for GEP extraction
+
+
+RECOMMENDATIONS
+
+✓ QC filtering completed successfully
+✓ Thresholds based on paper methods validated
+✓ Filtered object ready for normalization
+
+IMPORTANT NOTES:
+  1. DO NOT normalize the counts slot - keep raw counts
+  2. Normalization creates the 'data' slot (log-normalized)
+  3. Scaling creates the 'scale.data' slot (Z-scores for PCA)
+  4. Each step preserves the previous slots
+
+NEXT NOTEBOOK SHOULD:
+  1. Load this filtered object
+  2. Normalize RNA (SCTransform or LogNormalize)
+  3. Normalize ADT (CLR method)
+  4. Find highly variable features
+  5. Scale data
+  6. Run PCA
+  7. Run UMAP/tSNE
+  8. Perform clustering

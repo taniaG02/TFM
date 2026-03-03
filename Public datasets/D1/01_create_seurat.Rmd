@@ -1,0 +1,106 @@
+---
+title: "01_create_seurat_GSE253586.Rmd"
+author: "Tania Gonzalo Santana"
+date: "2025-10-29"
+output: html_document
+---
+
+## Setup
+```{r setup, include=FALSE}
+# Core single-cell analysis
+library(Seurat)           # Single-cell RNA-seq analysis framework
+library(SeuratObject)     # Seurat object structure
+
+# Data manipulation
+library(dplyr)            # Data wrangling
+library(tidyr)            # Data tidying
+library(tibble)           # Modern data frames
+
+# Visualization
+library(ggplot2)          # Plotting
+library(patchwork)        # Combine plots
+library(RColorBrewer)     # Color palettes
+library(viridis)          # Colorblind-friendly palettes
+
+# File paths
+library(here)             # Reproducible file paths
+
+# Utilities
+library(Matrix)           # Sparse matrices
+library(data.table)       # Fast data reading
+```
+
+#### Definir paths
+```{r}
+## paths
+projectPath <- here::here()
+dataPath <- here::here("data")
+# metadataPath <- here::here("metadata")
+# sourceCode <- here::here("src")
+objectsPath <- here::here("objects", "01_create_seurat")
+reportsPath <- here::here("reports/01_create_seurat")
+prefix <- "01_create_seurat"
+
+# ## scr code
+# source(file.path(sourceCode, "helperFunctions.R"))
+
+# # Create output directories if they don't exist
+# dir.create(objectsPath, showWarnings = FALSE, recursive = TRUE)
+# dir.create(reportsPath, showWarnings = FALSE, recursive = TRUE)
+# dir.create(file.path(reportsPath, "figures"), showWarnings = FALSE, recursive = TRUE)
+```
+
+#### rmarkdown settings
+```{r}
+# ## rmarkdown settings
+# knitr::opts_chunk$set(
+#   echo = FALSE,
+#   fig.align = "center",
+#   fig.path = file.path(reportsPath, "plots/"),
+#   fig.pos = "H",
+#   message = FALSE,
+#   warning = FALSE,
+#   comment = NA,
+#   dev = c("png"),
+#   dpi = 300
+# )
+# 
+# ## global options
+# options(encoding = 'UTF-8')
+```
+
+## Load data
+```{r}
+seurat_obj <- readRDS(file.path(objectsPath, "01.Exploratory.Analysis.seurat.DCs.Merad.rds"))
+```
+
+
+```{r}
+# Ver la clase del objeto
+class(seurat_obj)
+
+# Resumen general
+seurat_obj
+
+# Ver los slots disponibles
+slotNames(seurat_obj)
+
+# Dimensiones de la matriz de expresión
+dim(seurat_obj)
+
+# Nombres de las identidades (clusters)
+head(Idents(seurat_obj))
+
+# Metadatos asociados a las celdas
+head(seurat_obj@meta.data)
+
+# Ver las primeras features (genes)
+head(rownames(seurat_obj))
+```
+
+```{r}
+seurat_obj
+Assays(seurat_obj)
+head(seurat_obj@meta.data)
+```
+

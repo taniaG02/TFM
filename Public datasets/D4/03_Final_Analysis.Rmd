@@ -1,0 +1,1643 @@
+---
+title: "03_Final_Analysis"
+author: "Tania Gonzalo Santana"
+date: "2025-11-18"
+output: html_document
+---
+
+# GSE221513 - PIPELINE COMPLETO: DOBLETES + ANOTACIÓN
+
+```{r}
+# # 1. INSTALAR DoubletFinder
+# if (!requireNamespace("remotes", quietly = TRUE)) {
+#   install.packages("remotes")
+# }
+# remotes::install_github("chris-mcginnis-ucsf/DoubletFinder")
+# 
+# # 2. INSTALAR Presto (FindMarkers ultrarrápido)
+# if (!requireNamespace("devtools", quietly = TRUE)) {
+#   install.packages("devtools")
+# }
+# devtools::install_github("immunogenomics/presto")
+```
+
+# Setup
+
+## Load Libraries
+
+```{r libraries}
+library(Seurat)
+library(dplyr)
+library(ggplot2)
+library(patchwork)
+library(here)
+library(viridis)
+library(RColorBrewer)
+library(ggpubr)
+library(cowplot)
+library(DoubletFinder)
+library(presto)
+library(viridis)
+library(here)
+library(scDblFinder)
+library(SingleCellExperiment)
+library(cowplot)
+```
+
+## Set Paths
+
+```{r paths-seed}
+# Paths
+projectPath <- here::here()
+objectsPath <- here::here("objects", "04_Final_Analysis_GSE221513")
+reportsPath <- here::here("reports", "04_Final_Analysis_GSE221513")
+prefix <- "04_Final_GSE221513"
+set.seed(42)
+
+objectsPath.prev <- here::here("objects", "03_normalization_clustering_GSE221513")
+reportsPath.prev <- here::here("reports", "03_normalization_clustering_GSE221513")
+prefix.prev <- "03_normalization_clustering_GSE221513"
+
+# Create directories
+
+# dir.create(file.path(reportsPath, "figures"), 
+#            showWarnings = FALSE, recursive = TRUE)
+# dir.create(file.path(reportsPath, "tables"), 
+#            showWarnings = FALSE, recursive = TRUE)
+
+# Set random seed for reproducibility
+set.seed(42)  # IMPORTANT: Set seed for reproducible clustering
+```
+
+## Carga objetos generados en este notebook
+```{r}
+
+```
+
+
+# Load filtered object
+
+```{r}
+# CARGAR OBJETO PROCESADO
+input_file_221513 <- file.path(
+  here::here("objects", "03_normalization_clustering_GSE221513"),
+  "03_normalization_clustering_GSE221513_seurat_processed.rds"
+)
+
+seurat_obj <- readRDS(input_file_221513)
+
+cat("Células antes de dobletes:", ncol(seurat_obj), "\n")
+cat("Genes:", nrow(seurat_obj), "\n")
+cat("Assays:", paste(Assays(seurat_obj), collapse = ", "), "\n\n")
+```
+
+
+```{r}
+# Cargar objeto completo anotado
+seurat_obj <- readRDS(file.path(objectsPath.prev, paste0(prefix.prev, "_all_cells_annotated.rds")))
+cat("Cargado:", paste0(prefix.prev, "_all_cells_annotated.rds\n"))
+cat("  (", ncol(seurat_obj), " células)\n\n")
+
+# Cargar objeto solo DCs
+seurat_obj_DCs <- readRDS(file.path(objectsPath.prev, paste0(prefix.prev, "_DCs_only.rds")))
+cat("Cargado:", paste0(prefix, "_DCs_only.rds\n"))
+cat("  (", ncol(seurat_obj_DCs), " células DC)\n\n")
+
+# Cargar objeto solo mregDCs
+mregDC_path <- file.path(objectsPath.prev, paste0(prefix.prev, "_CCR7_DCs_only.rds"))
+seurat_obj_mregDC <- readRDS(mregDC_path)
+
+cat("Cargado:", paste0(prefix.prev, "_mregDCs_only.rds\n"))
+cat("  (", ncol(seurat_obj_mregDC), " células mregDC)\n\n")
+```
+
+
+```{r load-object}
+cat("Cells:", ncol(seurat_obj), "\n")
+cat("Genes:", nrow(seurat_obj), "\n")
+cat("Assays:", paste(Assays(seurat_obj), collapse = ", "), "\n")
+
+
+cat("Cells:", ncol(seurat_obj_DCs), "\n")
+cat("Genes:", nrow(seurat_obj_DCs), "\n")
+cat("Assays:", paste(Assays(seurat_obj_DCs), collapse = ", "), "\n")
+
+cat("Cells:", ncol(seurat_obj_mregDC), "\n")
+cat("Genes:", nrow(seurat_obj_mregDC), "\n")
+cat("Assays:", paste(Assays(seurat_obj_mregDC), collapse = ", "), "\n")
+```
+
+
+# Detección dobletes 1
+
+```{r}
+# # Cargar objeto
+# input_file_221513 <- file.path(
+#   here::here("objects", "03_normalization_clustering_GSE221513"),
+#   "03_normalization_clustering_GSE221513_seurat_processed.rds"
+# )
+# 
+# seurat_obj <- readRDS(input_file_221513)
+
+cat("Células antes de dobletes:", ncol(seurat_obj), "\n")
+cat("Genes:", nrow(seurat_obj), "\n")
+cat("Assays:", paste(Assays(seurat_obj), collapse = ", "), "\n\n")
+```
+
+```{r}
+# VERIFICAR QUE TIENE PCA Y CLUSTERING
+if (!"pca" %in% names(seurat_obj@reductions)) {
+  stop("❌ El objeto no tiene PCA. Ejecutar RunPCA primero.")
+}
+
+if (is.null(seurat_obj@meta.data$seurat_clusters)) {
+  stop("❌ El objeto no tiene clusters. Ejecutar FindClusters primero.")
+}
+```
+
+
+```{r}
+# PARÁMETROS DoubletFinder
+# Tasa de dobletes esperada: 0.8% por cada 1,000 células capturadas
+n_cells <- ncol(seurat_obj)
+doublet_rate_expected <- 0.008 * (n_cells / 1000)
+
+cat("Tasa de dobletes esperada:", round(doublet_rate_expected * 100, 2), "%\n")
+cat("Número estimado de dobletes:", round(n_cells * doublet_rate_expected), "\n\n")
+
+# # PREPROCESAMIENTO PARA DoubletFinder
+# cat("Preprocesando para DoubletFinder...\n")
+# 
+# seurat_obj <- NormalizeData(seurat_obj, verbose = FALSE)
+# seurat_obj <- FindVariableFeatures(seurat_obj, nfeatures = 2500, verbose = FALSE)
+# seurat_obj <- ScaleData(seurat_obj, verbose = FALSE)
+# seurat_obj <- RunPCA(seurat_obj, npcs = 25, verbose = FALSE)
+# seurat_obj <- RunUMAP(seurat_obj, dims = 1:25, verbose = FALSE)
+# seurat_obj <- FindNeighbors(seurat_obj, dims = 1:25, verbose = FALSE)
+# seurat_obj <- FindClusters(seurat_obj, resolution = 0.8, verbose = FALSE)
+```
+```{r}
+# # OPTIMIZAR PARÁMETROS pK (opcional pero recomendado)
+# cat("\nOptimizando parámetro pK (esto puede tardar)...\n")
+# 
+# sweep.res <- paramSweep_v3(seurat_obj, PCs = 1:25, sct = FALSE)
+# sweep.stats <- summarizeSweep(sweep.res, GT = FALSE)
+# bcmvn <- find.pK(sweep.stats)
+# 
+# # Mejor pK
+# optimal_pK <- as.numeric(as.character(bcmvn$pK[which.max(bcmvn$BCmetric)]))
+# cat("pK óptimo:", optimal_pK, "\n\n")
+# 
+# # ESTIMACIÓN DE HOMOTYPIC DOUBLETS
+# annotations <- seurat_obj@meta.data$seurat_clusters
+# homotypic.prop <- modelHomotypic(annotations)
+# nExp_poi <- round(doublet_rate_expected * n_cells)  # Expected doublets
+# nExp_poi.adj <- round(nExp_poi * (1 - homotypic.prop))  # Ajustado
+# 
+# cat("Dobletes esperados (bruto):", nExp_poi, "\n")
+# cat("Dobletes esperados (ajustado):", nExp_poi.adj, "\n\n")
+# 
+# # EJECUTAR DoubletFinder
+# cat("Ejecutando DoubletFinder...\n")
+# 
+# seurat_obj <- doubletFinder_v3(
+#   seurat_obj,
+#   PCs = 1:30,
+#   pN = 0.25,
+#   pK = optimal_pK,
+#   nExp = nExp_poi.adj,
+#   reuse.pANN = FALSE,
+#   sct = FALSE
+# )
+```
+```{r}
+library(DoubletFinder)
+
+# Paso 1: Barrido de parámetros
+sweep.res.list <- paramSweep(seurat_obj, PCs = 1:25, sct = FALSE)
+
+# Paso 2: Resumen
+sweep.stats <- summarizeSweep(sweep.res.list, GT = FALSE)
+
+# Paso 3: Encontrar pK óptimo
+bcmvn <- find.pK(sweep.stats)
+
+# Mejor pK
+optimal_pK <- as.numeric(as.character(bcmvn$pK[which.max(bcmvn$BCmetric)]))
+cat("pK óptimo:", optimal_pK, "\n\n")
+
+
+```
+
+```{r}
+annotations <- seurat_obj$seurat_clusters
+homotypic.prop <- modelHomotypic(annotations)
+nExp_poi <- round(0.12 * nrow(seurat_obj@meta.data)) # Ajusta 0.075 según tu estimación
+nExp_poi.adj <- round(nExp_poi * (1 - homotypic.prop))
+
+cat("Dobletes esperados (bruto):", nExp_poi, "\n")
+cat("Dobletes esperados (ajustado):", nExp_poi.adj, "\n\n")
+
+seurat_obj <- doubletFinder(seurat_obj,
+                                PCs = 1:25,
+                                pN = 0.25,
+                                pK = optimal_pK, # Sustituye por el valor óptimo
+                                nExp = nExp_poi.adj)
+
+```
+
+
+```{r}
+# IDENTIFICAR COLUMNA DE CLASIFICACIÓN
+doublet_col <- grep("^DF.classifications", colnames(seurat_obj@meta.data), value = TRUE)
+pANN_col <- grep("^pANN", colnames(seurat_obj@meta.data), value = TRUE)
+
+# RENOMBRAR PARA CLARIDAD
+seurat_obj$doublet_class <- seurat_obj@meta.data[[doublet_col]]
+seurat_obj$doublet_score <- seurat_obj@meta.data[[pANN_col]]
+
+```
+
+
+## Resumen
+```{r}
+doublet_summary <- table(seurat_obj$doublet_class)
+print(doublet_summary)
+
+pct_doublets <- 100 * doublet_summary["Doublet"] / n_cells
+cat("\nPorcentaje de dobletes detectados:", round(pct_doublets, 2), "%\n\n")
+```
+
+## Visualización final
+
+```{r}
+p1 <- DimPlot(seurat_obj, reduction = "umap", group.by = "doublet_class",
+              cols = c("Singlet" = "grey80", "Doublet" = "#E74C3C"),
+              pt.size = 0.3) +
+  ggtitle(paste0("Detección de Dobletes (", round(pct_doublets, 1), "%)"))
+
+p2 <- FeaturePlot(seurat_obj, features = "doublet_score", reduction = "umap") +
+  scale_color_viridis() +
+  ggtitle("Doublet Score (pANN)")
+
+combined_doublets <- p1 | p2
+
+ggsave(file.path(reportsPath, "figures", "01_doublet_detection_repeat.png"),
+       plot = combined_doublets, width = 14, height = 5, dpi = 300)
+```
+¿Dónde caen los dobletes en el PCA (PC1 vs PC2)?
+```{r}
+p_pca_doublets <- DimPlot(
+  seurat_obj,
+  reduction = "pca",
+  dims = c(1, 2),
+  group.by = "doublet_class",
+  cols = c("Singlet" = "grey80", "Doublet" = "#E74C3C"),
+  pt.size = 0.4
+) + ggtitle("Distribución de dobletes en PCA (PC1 vs PC2)")
+
+p_pca_doublets
+
+ggsave(file.path(reportsPath, "figures", "Doublet_detection_PCA_repeat.png"),
+       plot = p_pca_doublets, width = 14, height = 5, dpi = 300)
+
+```
+
+```{r}
+p_pca_score <- FeaturePlot(
+  seurat_obj,
+  reduction = "pca",
+  dims = c(1,2),
+  features = "doublet_score"
+) + scale_color_viridis() +
+  ggtitle("Doublet Score (pANN) en PCA")
+
+p_pca_score
+
+ggsave(file.path(reportsPath, "figures", "Doublet_detection_PCA_score_repeat.png"),
+       plot = p_pca_score, width = 14, height = 5, dpi = 300)
+
+```
+```{r}
+# Porcentaje de dobletes por cluster
+doublet_by_cluster <- table(seurat_obj$seurat_clusters, seurat_obj$doublet_class)
+doublet_percent_cluster <- prop.table(doublet_by_cluster, 1) * 100
+
+print(round(doublet_percent_cluster, 2))
+
+```
+```{r}
+library(reshape2)
+library(ggplot2)
+
+df_cluster <- melt(doublet_percent_cluster)
+colnames(df_cluster) <- c("cluster", "class", "percent")
+
+ggplot(df_cluster[df_cluster$class == "Doublet",], 
+       aes(x = cluster, y = percent)) +
+  geom_bar(stat = "identity", fill = "#E74C3C") +
+  theme_bw() +
+  ylab("% dobletes") +
+  ggtitle("Porcentaje de dobletes por cluster")
+
+```
+
+# Guardar con dobletes anotados
+```{r}
+saveRDS(seurat_obj,
+        file.path(objectsPath, paste0(prefix, "_with_doublets_repeat.rds")))
+
+cat("✅ Objeto con dobletes anotados guardado\n\n")
+```
+
+
+# Detecion obletes 2 (scDblFinder)
+Ventajas:
+- No necesitas pK, pN ni paramSweep: scDblFinder automáticamente estima parámetros óptimos.
+- Funciona más rápido y tiende a dar menos falsos positivos que DoubletFinder.
+- Si tienes muestras múltiples, se puede pasar samples = "sample_column".
+
+```{r}
+# Cargar objeto
+seurat_obj <- readRDS(file.path(objectsPath.prev, paste0(prefix.prev, "_all_cells_annotated.rds")))
+cat("Cargado:", paste0(prefix.prev, "_all_cells_annotated.rds\n"))
+cat("  (", ncol(seurat_obj), " células)\n\n")
+```
+```{r}
+# seurat_obj$seurat_clusters <- NULL
+# 
+# seurat_obj$seurat_clusters <- seurat_obj$PCA.k15_res.0.8
+# Idents(seurat_obj) <- "seurat_clusters"
+
+```
+
+1. Convertir Seurat → SCE
+2. Ejecutar scDblFinder --> Este método automáticamente:
+- estima la tasa esperada de dobletes
+- genera dobletes sintéticos
+- clasifica células
+
+Nº muestras: 4 muestras --> usar argumento samples, porque:
+- scDblFinder detecta dobletes por muestra, no mezcladas
+- evita que células de distintas muestras formen “dobletes falsos”
+- produce una clasificación mucho más realista
+
+```{r}
+library(scDblFinder)
+library(BiocParallel)
+
+sce <- as.SingleCellExperiment(seurat_obj)
+
+# Crear copia limpia si quieres
+sce_rna <- sce
+altExp(sce_rna) <- NULL
+
+# Número de PCs a usar (escoge 25 o menos)
+n_pcs <- min(25, ncol(reducedDim(sce_rna, "PCA")))
+
+# Ejecutar scDblFinder (dims debe ser un único número)
+# Opcional: BPPARAM=SerialParam() para evitar paralelismo y ver errores en consola
+sce_rna <- scDblFinder(
+  sce_rna,
+  samples = sce_rna$sample_id,
+  dbr = NULL,
+  dims = n_pcs,
+  BPPARAM = BiocParallel::SerialParam()
+)
+```
+
+
+```{r}
+# Añadir columnas de scDblFinder al Seurat
+seurat_obj$doublet_class <- sce_rna$scDblFinder.class
+seurat_obj$doublet_score <- sce_rna$scDblFinder.score
+```
+
+## Resumen
+```{r}
+table(seurat_obj$doublet_class)
+
+pct_doublets <- mean(seurat_obj$doublet_class == "doublet") * 100
+cat("Porcentaje de dobletes detectados:", round(pct_doublets, 2), "%\n")
+
+```
+
+## Visualización
+
+```{r}
+library(patchwork)
+library(viridis)
+
+p1 <- DimPlot(
+  seurat_obj, reduction = "umap",
+  group.by = "doublet_class",
+  cols = c("singlet" = "grey80", "doublet" = "#E74C3C"),
+  pt.size = 0.3
+) + ggtitle(paste0("scDblFinder (", round(pct_doublets, 1), "% dobletes)"))
+
+p2 <- FeaturePlot(
+  seurat_obj,
+  features = "doublet_score",
+  reduction = "umap"
+) + scale_color_viridis() +
+  ggtitle("Doublet Score (scDblFinder)")
+
+p_combine <- p1 | p2
+
+ggsave(file.path(reportsPath, "figures", "Doublet_detection_UMAP_scDblFinder.png"),
+       plot = p_combine, width = 10, height = 8, dpi = 300)
+
+```
+
+```{r}
+p_pca_doublets <- DimPlot(
+  seurat_obj,
+  reduction = "pca",
+  dims = c(1, 2),
+  group.by = "doublet_class",
+  cols = c("singlet" = "grey80", "doublet" = "#E74C3C")
+) + ggtitle("scDblFinder — PCA")
+
+p_pca_doublets
+
+ggsave(file.path(reportsPath, "figures", "Doublet_detection_PCA_scDblFinder.png"),
+       plot = p_pca_doublets, width = 10, height = 8, dpi = 300)
+
+```
+## Guardar dobletes anotados
+```{r}
+saveRDS(seurat_obj,
+        file.path(objectsPath, paste0(prefix, "_with_doublets_scDblFinder.rds")))
+
+cat("✅ Objeto con dobletes anotados guardado\n\n")
+```
+
+
+```{r}
+# CARGAR OBJETO PROCESADO
+input_file_221513 <- file.path(objectsPath, paste0(prefix, "_with_doublets_scDblFinder.rds"))
+
+seurat_obj <- readRDS(input_file_221513)
+```
+
+
+```{r}
+# Tabla cruda de número de dobles por cluster
+table(seurat_obj$seurat_clusters, seurat_obj$doublet_class)
+
+```
+
+```{r}
+library(dplyr)
+
+doublet_prop <- seurat_obj@meta.data %>%
+  group_by(seurat_clusters) %>%
+  summarise(
+    total_cells = n(),
+    doublets = sum(doublet_class == "doublet"),
+    prop_doublet = doublets / total_cells
+  )
+
+doublet_prop
+
+```
+
+```{r}
+DimPlot(seurat_obj, group.by = "doublet_class")
+
+DimPlot(seurat_obj)
+DimPlot(seurat_obj, group.by = "PCA.k15_res.0.8")
+
+p <- DimPlot(seurat_obj, group.by = "cell_type", label = TRUE, repel = TRUE)
+
+ggsave(file.path(reportsPath, "figures", "UMAP_labels.png"),
+       plot = p, width = 10, height = 8, dpi = 300)
+
+```
+
+```{r}
+library(dplyr)
+
+cluster_celltype <- seurat_obj@meta.data %>%
+  group_by(seurat_clusters, cell_type) %>%
+  summarise(n = n()) %>%
+  arrange(seurat_clusters)
+
+cluster_celltype
+
+```
+
+
+```{r}
+doublet_celltype <- seurat_obj@meta.data %>%
+  group_by(cell_type) %>%
+  summarise(
+    total_cells = n(),
+    doublets = sum(doublet_class == "doublet"),
+    prop_doublet = doublets / total_cells
+  ) %>%
+  arrange(desc(prop_doublet))
+
+doublet_celltype
+
+```
+
+```{r}
+doublet_cluster_celltype <- seurat_obj@meta.data %>%
+  group_by(seurat_clusters, cell_type) %>%
+  summarise(
+    total = n(),
+    doublets = sum(doublet_class == "doublet"),
+    prop = doublets / total
+  ) %>%
+  arrange(desc(prop))
+
+doublet_cluster_celltype
+
+```
+
+
+```{r}
+library(ggplot2)
+
+ggplot(doublet_prop, aes(x = seurat_clusters, y = prop_doublet)) +
+  geom_bar(stat = "identity") +
+  theme_classic() +
+  ylab("Proporción de dobletes") +
+  xlab("Cluster")
+
+```
+
+
+## Eliminar clusters no deseados
+Clusters a ELIMINAR completamente:
+-g14: Proliferating (Histones)
+-g15: Fibroblast (Col1a1+, Col3a1+)
+-g18: Basophil/Mast (Fcer1a+)
+```{r}
+# # IDENTIFICAR IDs DE CLUSTER
+# # Asumiendo que los clusters son 0-20 y queremos eliminar 14, 15, 18
+# clusters_to_remove <- c(14, 15, 18)
+# 
+# cat("Células ANTES de eliminar clusters:\n")
+# cat("  Total:", ncol(seurat_obj), "\n")
+# cat("  Distribución:\n")
+# print(table(Idents(seurat_obj)))
+# cat("\n")
+# 
+# # FILTRAR
+# seurat_obj_filtered <- subset(
+#   seurat_obj,
+#   idents = clusters_to_remove,
+#   invert = TRUE  # Mantener todos EXCEPTO estos
+# )
+# 
+# cat("Células DESPUÉS de eliminar clusters:\n")
+# cat("  Total:", ncol(seurat_obj_filtered), "\n")
+# cat("  Distribución:\n")
+# print(table(Idents(seurat_obj_filtered)))
+```
+
+# Anotación conservadora final
+```{r}
+# CARGAR EXPRESIÓN PROMEDIO
+cluster_avg <- read.csv(
+  file.path(
+    here::here("reports", "03_normalization_clustering_GSE221513"),
+    "cluster_marker_expression.csv"
+  ),
+  row.names = 1
+)
+
+# Renombrar columnas (quitar 'g' si existe)
+colnames(cluster_avg) <- gsub("^g", "", colnames(cluster_avg))
+
+# ANOTACIÓN CONSERVADORA (sin nombres arriesgados)
+annotations_conservative <- c(
+  # MONOCITOS/MACRÓFAGOS (ELIMINAR) ❌
+  "0"  = "Monocyte (Ly6c2+, Ccr2+, Thbs1+)",
+  "1"  = "Monocyte (Ly6c2+, Nos2+, Ly6i+)",
+  "8"  = "Macrophage (C1qa+, Ms4a7+)",
+  "16" = "Macrophage_M2 (Cd36+)",
+  
+  # CÉLULAS DENDRÍTICAS (MANTENER) ✅
+  "2"  = "cDC2 (Sirpa+, Itgam+)",
+  "3"  = "CCR7_DC (Ccr7+_Fscn1+, Tnfsf4+)", 
+  "4"  = "cDC1 (Cd8a+)",
+  "5"  = "CCR7_DC (Ccr7+_Fscn1+, Dusp6+)",   
+  "6"  = "DC (Ace+,Treml4+)",            
+  "7"  = "DC (Gpnmb+, Hmox1+)",         
+  "10" = "cDC2 (Cd209a+)",
+  "11" = "CCR7_DC (Ccr7+, Il4i1+, Ccl22+)", 
+  "13" = "DC (Il4i1+, Ccl22+)",
+  
+  # OTROS (ELIMINAR) ❌
+  "9"  = "T_cell (Foxp3+)",
+  "12" = "T_cell_CD8 (Gzma+)",
+  "17" = "Neutrophil (S100a8+)",
+  "19" = "Doublet (Gm42418+)",
+  "14" = "Proliferating (Hist1h2af, Nusap1)",
+  "15" = "Fibroblast_CAF(Dcn+, Col3a1+)",
+  "18" = "Basophil_Mast (Gm42418+)",       
+  "20" = "Osteoclast (Ctsk+)"
+)
+
+# APLICAR
+current_clusters <- as.character(Idents(seurat_obj))
+
+seurat_obj$cell_type_conservative <- recode(
+  current_clusters,
+  !!!annotations_conservative
+)
+
+seurat_obj$cell_type_conservative[is.na(seurat_obj$cell_type_conservative)] <- "Unknown"
+
+cat("✅ Anotaciones conservadoras aplicadas\n\n")
+
+markers <- wilcoxauc(seurat_obj, group_by = "cell_type_conservative")
+
+write.csv(markers,
+          file.path(reportsPath, "tables", "All_markers_presto.csv"),
+          row.names = FALSE)
+
+# # TABLA RESUMEN
+# annotation_table <- data.frame(
+#   Cluster = names(annotations_conservative),
+#   Cell_Type = annotations_conservative,
+#   N_Cells = NA,  # Rellenar después
+#   keep = c(
+#     rep("NO", 12),
+#     rep ("SI", 9)
+#   ),
+#   Key_Markers = c(
+#     # Monocitos/Macrófagos
+#     "Ly6c2=33.9, Ccr2=3.4",
+#     "Ly6c2=42.2, Nos2+",
+#     "C1qa=41.6!, Ms4a7+",
+#     "Lyz1/2+, C1qa=7.8",
+#     "Cd36+, Treml4+",
+#     "Apoe+, Mafb+",
+#     "Il18+, Cfb+",
+#     # DCs
+#     "Sirpa+, F13a1+",
+#     "Ccr7=41.5!, Fscn1=7.5!, Tnfsf4+",
+#     "Cd8a=8.4, H2-Oa+",
+#     "Ccr7=18.6, Dusp6+, posible exhausted",
+#     "Ace+, Treml4+ (revisar si DC o Macro)",
+#     "Gpnmb+, Hmox1+, Cd68=9.4 (revisar)",
+#     "Cd209a+, Clec10a+",
+#     "Ccr7=2.9, Il4i1+, H2-Eb2+",
+#     "Il4i1+, Ccl22+",
+#     # Otros
+#     "Foxp3+, Ikzf2+",
+#     "Gzma+, Gzmc+, Prf1+",
+#     "S100a9+, S100a8+",
+#     "Mixed markers"
+#   ),
+#   stringsAsFactors = FALSE
+# )
+
+# # Rellenar counts
+# for (i in seq_len(nrow(annotation_table))) {
+#   cluster_id <- annotation_table$Cluster[i]
+#   if (cluster_id %in% current_clusters) {
+#     annotation_table$N_Cells[i] <- sum(current_clusters == cluster_id)
+#   } else {
+#     annotation_table$N_Cells[i] <- 0
+#   }
+# }
+
+# write.csv(
+#   annotation_table,
+#   file.path(reportsPath, "tables", "01_annotation_summary.csv"),
+#   row.names = FALSE
+# )
+# 
+# cat("✅ Tabla de anotación guardada\n\n")
+# print(annotation_table)
+```
+
+resumen notacion con marcadores
+```{r}
+# Número de genes top a mostrar
+top_n <- 10
+
+# markers: salida de presto con columnas feature, group, logFC, etc.
+
+summary_df <- markers %>%
+  group_by(group) %>%
+  arrange(desc(logFC)) %>%        # ordenar por logFC
+  slice_head(n = top_n) %>%       # top genes
+  summarise(
+    top_markers = paste(feature, collapse = ", "),
+    .groups = "drop"
+  ) %>%
+  arrange(group)
+
+summary_df
+
+write.csv(summary_df,
+          file.path(reportsPath, "tables", "Cluster_annotations_topMarkers.csv"),
+          row.names = FALSE)
+
+```
+
+
+```{r}
+library(dplyr)
+
+# Filtrar solo CCR7_DC (Dusp6+)
+ccr7_markers <- markers %>%
+  filter(group == "CCR7_DC (Ccr7+_Fscn1+, Dusp6+)") %>%
+  arrange(padj)  # si quieres por p-value más pequeño, sustituye por p_val si existe
+
+# Tomar los 10 genes con mayor logFC
+top10_ccr7 <- ccr7_markers %>%
+  arrange(desc(logFC)) %>%
+  slice_head(n = 10)
+
+top10_ccr7
+
+```
+
+
+Filtrado final
+```{r}
+cat("Células ANTES de filtrar:\n")
+cat("  Total:", ncol(seurat_obj), "\n")
+cat("  Dobletes:", sum(seurat_obj@meta.data$doublet_class == "Doublet"), "\n\n")
+
+# TIPOS DC A MANTENER
+dc_types_keep <- c(
+  "2"  = "cDC2 (Sirpa+, Itgam+)",
+  "3"  = "CCR7_DC (Ccr7+_Fscn1+, Tnfsf4+)", 
+  "4"  = "cDC1 (Cd8a+)",
+  "5"  = "CCR7_DC (Ccr7+_Fscn1+, Dusp6+)",   
+  "6"  = "DC (Ace+,Treml4+)",            
+  "7"  = "DC (Gpnmb+, Hmox1+)",         
+  "10" = "cDC2 (Cd209a+)",
+  "11" = "CCR7_DC (Ccr7+, Il4i1+, Ccl22+)", 
+  "13" = "DC (Il4i1+, Ccl22+)"
+  
+)
+
+# FILTRAR
+seurat_DCs <- subset(
+  seurat_obj,
+  subset = cell_type_conservative %in% dc_types_keep # & doublet_class == "Singlet"
+)
+
+cat("Células DESPUÉS de filtrar:\n")
+cat("  Total DCs:", ncol(seurat_DCs), "\n")
+cat("  Porcentaje retenido:", 
+    round(100 * ncol(seurat_DCs) / ncol(seurat_obj), 1), "%\n\n")
+
+cat("Distribución final DCs:\n")
+print(table(seurat_DCs$cell_type_conservative))
+cat("\n")
+
+# RE-PROCESAMIENTO
+cat("Re-procesando solo DCs...\n")
+
+DefaultAssay(seurat_DCs) <- "RNA"
+
+seurat_DCs <- NormalizeData(seurat_DCs, verbose = FALSE)
+```
+
+
+```{r}
+# RE-PROCESAMIENTO (continuación)
+seurat_DCs <- FindVariableFeatures(seurat_DCs, nfeatures = 2500, verbose = FALSE)
+seurat_DCs <- ScaleData(seurat_DCs, 
+                               vars.to.regress = "percent.mt",
+                               verbose = FALSE)
+
+seurat_DCs <- RunPCA(seurat_DCs, npcs = 25, verbose = FALSE, seed.use = 42)
+seurat_DCs <- RunUMAP(seurat_DCs, dims = 1:25, verbose = FALSE, seed.use = 42)
+seurat_DCs <- FindNeighbors(seurat_DCs, dims = 1:25, verbose = FALSE)
+seurat_DCs <- FindClusters(seurat_DCs, resolution = 0.4, 
+                                  random.seed = 42, verbose = FALSE)
+
+cat("✅ Re-clustering completado\n")
+cat("  Nuevos clusters:", length(unique(Idents(seurat_DCs))), "\n\n")
+
+# MARCADORES CON PRESTO (ultrarrápido)
+cat("Calculando marcadores con Presto...\n")
+
+markers_DCs <- wilcoxauc(seurat_DCs, group_by = "cell_type_conservative")
+
+write.csv(markers_DCs,
+          file.path(reportsPath, "tables", "02_DC_markers_presto.csv"),
+          row.names = FALSE)
+
+cat("✅ Marcadores calculados\n\n")
+```
+
+# Análisis especifico: Kaede + tratamiento
+```{r}
+# VERIFICAR METADATA
+cat("Variables experimentales disponibles:\n")
+cat("  kaede_state:", "kaede_state" %in% colnames(seurat_DCs@meta.data), "\n")
+cat("  treatment:", "treatment" %in% colnames(seurat_DCs@meta.data), "\n\n")
+
+# ANÁLISIS KAEDE (Green vs Red)
+if ("kaede_state" %in% colnames(seurat_DCs@meta.data)) {
+  
+  cat("ANÁLISIS KAEDE: GREEN vs RED\n")
+  
+  cat("HIPÓTESIS DEL PAPER:\n")
+  cat("  - Green (nuevas): DCs recién infiltradas\n")
+  cat("  - Red (retenidas): DCs que permanecen en tumor\n")
+  cat("  → Red DCs tienen fenotipo exhausted (PD-L1+, menor función)\n\n")
+  
+  # Distribución general
+  kaede_dist <- table(seurat_DCs$kaede_state)
+  cat("Distribución Kaede (DCs):\n")
+  print(kaede_dist)
+  cat("\n")
+  
+  # Por tipo celular
+  cat("Kaede por tipo DC:\n")
+  kaede_by_type <- table(seurat_DCs$cell_type_conservative, 
+                         seurat_DCs$kaede_state)
+  print(kaede_by_type)
+  cat("\n")
+  
+  # Proporciones
+  kaede_prop <- prop.table(kaede_by_type, 1)
+  cat("Proporción Red en cada tipo:\n")
+  print(round(kaede_prop, 3))
+  cat("\n")
+  
+  # CCR7+ DCs específicamente
+  ccr7_types <- c("CCR7_DC (Ccr7+_Fscn1+)", 
+                  "CCR7_DC_Exhausted (Ccr7+)", 
+                  "CCR7_DC_Regulatory (Il4i1+)")
+  
+  ccr7_cells <- seurat_DCs$cell_type_conservative %in% ccr7_types
+  
+  if (sum(ccr7_cells) > 0) {
+    cat("CCR7+ DCs por Kaede:\n")
+    ccr7_kaede <- table(seurat_DCs$cell_type_conservative[ccr7_cells],
+                        seurat_DCs$kaede_state[ccr7_cells])
+    print(ccr7_kaede)
+    
+    red_pct <- 100 * sum(seurat_DCs$kaede_state[ccr7_cells] == "Red") / sum(ccr7_cells)
+    cat("\nPorcentaje Red en CCR7+ DCs:", round(red_pct, 1), "%\n")
+    cat("VALIDACIÓN PAPER: Se espera enriquecimiento de Red (tumor-retenidas)\n\n")
+  }
+  
+  # VISUALIZACIÓN
+  p_kaede <- DimPlot(seurat_DCs,
+                     group.by = "kaede_state",
+                     cols = c("Green" = "#2ECC40", "Red" = "#FF4136"),
+                     pt.size = 0.5) +
+    ggtitle("Kaede Photoconversion State (DCs only)")
+  
+  ggsave(file.path(reportsPath, "figures", "02_DCs_by_kaede.png"),
+         plot = p_kaede, width = 8, height = 6, dpi = 300)
+  
+  # Split por tipo DC
+  p_kaede_split <- DimPlot(seurat_DCs,
+                           split.by = "kaede_state",
+                           group.by = "cell_type_conservative",
+                           ncol = 2,
+                           pt.size = 0.3) +
+    plot_annotation(title = "DCs: Green (nuevas) vs Red (retenidas)")
+  
+  ggsave(file.path(reportsPath, "figures", "03_DCs_split_kaede.png"),
+         plot = p_kaede_split, width = 14, height = 6, dpi = 300)
+}
+
+# ANÁLISIS TRATAMIENTO (Isotype vs anti-PD-L1)
+if ("treatment" %in% colnames(seurat_DCs@meta.data)) {
+  
+  cat("ANÁLISIS TRATAMIENTO\n")
+  
+  cat("HIPÓTESIS DEL PAPER:\n")
+  cat("  - Isotype (control): DCs exhausted\n")
+  cat("  - anti-PD-L1: Restaura función DC\n\n")
+  
+  # Distribución
+  treatment_dist <- table(seurat_DCs$treatment)
+  cat("Distribución tratamiento (DCs):\n")
+  print(treatment_dist)
+  cat("\n")
+  
+  # Por tipo celular
+  cat("Tratamiento por tipo DC:\n")
+  treatment_by_type <- table(seurat_DCs$cell_type_conservative,
+                             seurat_DCs$treatment)
+  print(treatment_by_type)
+  cat("\n")
+  
+  # VISUALIZACIÓN
+  p_treatment <- DimPlot(seurat_DCs,
+                         group.by = "treatment",
+                         cols = c("Isotype" = "grey60", "anti-PD-L1" = "#0074D9"),
+                         pt.size = 0.5) +
+    ggtitle("Treatment Group (DCs only)")
+  
+  ggsave(file.path(reportsPath, "figures", "04_DCs_by_treatment.png"),
+         plot = p_treatment, width = 8, height = 6, dpi = 300)
+  
+  # Split por tratamiento
+  p_treatment_split <- DimPlot(seurat_DCs,
+                               split.by = "treatment",
+                               group.by = "cell_type_conservative",
+                               ncol = 2,
+                               pt.size = 0.3) +
+    plot_annotation(title = "DCs: Isotype vs anti-PD-L1")
+  
+  ggsave(file.path(reportsPath, "figures", "05_DCs_split_treatment.png"),
+         plot = p_treatment_split, width = 14, height = 6, dpi = 300)
+}
+
+# ANÁLISIS COMBINADO (Kaede × Tratamiento)
+if ("kaede_state" %in% colnames(seurat_DCs@meta.data) &&
+    "treatment" %in% colnames(seurat_DCs@meta.data)) {
+  
+  cat("ANÁLISIS COMBINADO: KAEDE × TRATAMIENTO\n")
+  
+  # Crear variable combinada
+  seurat_DCs$condition_combined <- paste0(
+    seurat_DCs$kaede_state, "_", 
+    seurat_DCs$treatment
+  )
+  
+  cat("Distribución 2×2:\n")
+  combined_dist <- table(seurat_DCs$kaede_state, seurat_DCs$treatment)
+  print(combined_dist)
+  cat("\n")
+  
+  # Por tipo DC
+  cat("CCR7+ DCs en cada condición:\n")
+  if (sum(ccr7_cells) > 0) {
+    ccr7_combined <- table(
+      seurat_DCs$kaede_state[ccr7_cells],
+      seurat_DCs$treatment[ccr7_cells]
+    )
+    print(ccr7_combined)
+    cat("\n")
+  }
+  
+  # VISUALIZACIÓN 2×2
+  p_combined <- DimPlot(seurat_DCs,
+                        group.by = "condition_combined",
+                        pt.size = 0.3) +
+    ggtitle("Condiciones 2×2: Kaede × Tratamiento")
+  
+  ggsave(file.path(reportsPath, "figures", "06_DCs_kaede_x_treatment.png"),
+         plot = p_combined, width = 10, height = 6, dpi = 300)
+  
+  # Split 2×2
+  p_split_2x2 <- DimPlot(seurat_DCs,
+                         split.by = "condition_combined",
+                         ncol = 2,
+                         pt.size = 0.2) +
+    plot_annotation(title = "DCs: 2×2 Design")
+  
+  ggsave(file.path(reportsPath, "figures", "07_DCs_split_2x2.png"),
+         plot = p_split_2x2, width = 14, height = 12, dpi = 300)
+}
+
+cat("✅ Análisis Kaede y Tratamiento completado\n\n")
+```
+
+# Análisis de exhaustion 
+```{r}
+# MARCADORES DE EXHAUSTION
+exhaustion_markers <- c(
+  "Cd274",    # PD-L1
+  "Pdcd1lg2", # PD-L2
+  "Lag3",     # LAG-3
+  "Havcr2",   # Tim-3
+  "Tigit",    # TIGIT
+  "Dusp6",    # Phosphatase (exhaustion)
+  "Btla"      # BTLA
+)
+
+available_exh <- intersect(exhaustion_markers, rownames(seurat_DCs))
+
+cat("Marcadores exhaustion disponibles:", length(available_exh), "\n")
+print(available_exh)
+cat("\n")
+
+if (length(available_exh) >= 3) {
+  
+  # CALCULAR EXHAUSTION SCORE
+  seurat_DCs <- AddModuleScore(
+    seurat_DCs,
+    features = list(available_exh),
+    name = "Exhaustion_Score"
+  )
+  
+  # Renombrar columna
+  colnames(seurat_DCs@meta.data)[
+    grep("Exhaustion_Score", colnames(seurat_DCs@meta.data))
+  ] <- "exhaustion_score"
+  
+  cat("✅ Exhaustion score calculado\n\n")
+  
+  # VISUALIZACIÓN GENERAL
+  p_exh_umap <- FeaturePlot(seurat_DCs,
+                            features = "exhaustion_score",
+                            reduction = "umap",
+                            pt.size = 0.5) +
+    scale_color_viridis() +
+    ggtitle("DC Exhaustion Score")
+  
+  ggsave(file.path(reportsPath, "figures", "08_exhaustion_score_umap.png"),
+         plot = p_exh_umap, width = 8, height = 6, dpi = 300)
+  
+  # POR KAEDE STATE
+  if ("kaede_state" %in% colnames(seurat_DCs@meta.data)) {
+    
+    cat("Exhaustion score por Kaede:\n")
+    kaede_exh_summary <- seurat_DCs@meta.data %>%
+      group_by(kaede_state) %>%
+      summarise(
+        n = n(),
+        mean_exh = mean(exhaustion_score, na.rm = TRUE),
+        median_exh = median(exhaustion_score, na.rm = TRUE),
+        sd_exh = sd(exhaustion_score, na.rm = TRUE),
+        .groups = "drop"
+      )
+    
+    print(kaede_exh_summary)
+    cat("\n")
+    
+    p_exh_kaede <- VlnPlot(seurat_DCs,
+                           features = "exhaustion_score",
+                           group.by = "kaede_state",
+                           cols = c("Green" = "#2ECC40", "Red" = "#FF4136"),
+                           pt.size = 0.3) +
+      ggtitle("Exhaustion Score: Green vs Red") +
+      labs(subtitle = "Expected: Red (retained) > Green (newly infiltrated)") +
+      stat_compare_means(method = "wilcox.test", label = "p.format")
+    
+    print(p_exh_kaede)
+    
+    ggsave(file.path(reportsPath, "figures", "09_exhaustion_by_kaede.png"),
+           plot = p_exh_kaede, width = 8, height = 6, dpi = 300)
+  }
+  
+  # POR TRATAMIENTO
+  if ("treatment" %in% colnames(seurat_DCs@meta.data)) {
+    
+    cat("Exhaustion score por tratamiento:\n")
+    treatment_exh_summary <- seurat_DCs@meta.data %>%
+      group_by(treatment) %>%
+      summarise(
+        n = n(),
+        mean_exh = mean(exhaustion_score, na.rm = TRUE),
+        median_exh = median(exhaustion_score, na.rm = TRUE),
+        sd_exh = sd(exhaustion_score, na.rm = TRUE),
+        .groups = "drop"
+      )
+    
+    print(treatment_exh_summary)
+    cat("\n")
+    
+    p_exh_treatment <- VlnPlot(seurat_DCs,
+                               features = "exhaustion_score",
+                               group.by = "treatment",
+                               cols = c("Isotype" = "grey60", "anti-PD-L1" = "#0074D9"),
+                               pt.size = 0.3) +
+      ggtitle("Exhaustion Score: Isotype vs anti-PD-L1") +
+      labs(subtitle = "Expected: Isotype > anti-PD-L1 (treatment rescues function)") +
+      stat_compare_means(method = "wilcox.test", label = "p.format")
+    
+    print(p_exh_treatment)
+    
+    ggsave(file.path(reportsPath, "figures", "10_exhaustion_by_treatment.png"),
+           plot = p_exh_treatment, width = 8, height = 6, dpi = 300)
+  }
+  
+  # 2×2 ANÁLISIS (Kaede × Tratamiento)
+  if ("condition_combined" %in% colnames(seurat_DCs@meta.data)) {
+    
+    cat("Exhaustion score por condición combinada:\n")
+    combined_exh_summary <- seurat_DCs@meta.data %>%
+      group_by(kaede_state, treatment) %>%
+      summarise(
+        n = n(),
+        mean_exh = mean(exhaustion_score, na.rm = TRUE),
+        median_exh = median(exhaustion_score, na.rm = TRUE),
+        .groups = "drop"
+      )
+    
+    print(combined_exh_summary)
+    cat("\n")
+    
+    # Heatmap resumen
+    exh_matrix <- combined_exh_summary %>%
+      select(kaede_state, treatment, mean_exh) %>%
+      pivot_wider(names_from = treatment, values_from = mean_exh) %>%
+      column_to_rownames("kaede_state") %>%
+      as.matrix()
+    
+    p_exh_heatmap <- pheatmap(
+      exh_matrix,
+      cluster_rows = FALSE,
+      cluster_cols = FALSE,
+      display_numbers = TRUE,
+      number_format = "%.3f",
+      color = viridis(100),
+      main = "Mean Exhaustion Score: Kaede × Treatment",
+      fontsize_number = 12
+    )
+    
+    ggsave(file.path(reportsPath, "figures", "11_exhaustion_heatmap_2x2.png"),
+           plot = p_exh_heatmap, width = 6, height = 5, dpi = 300)
+    
+    # Violin plot 2×2
+    p_exh_2x2 <- VlnPlot(seurat_DCs,
+                         features = "exhaustion_score",
+                         group.by = "condition_combined",
+                         pt.size = 0.1) +
+      ggtitle("Exhaustion Score: 2×2 Design") +
+      theme(axis.text.x = element_text(angle = 45, hjust = 1))
+    
+    ggsave(file.path(reportsPath, "figures", "12_exhaustion_violin_2x2.png"),
+           plot = p_exh_2x2, width = 10, height = 6, dpi = 300)
+  }
+  
+  # POR TIPO DC
+  cat("Exhaustion score por tipo DC:\n")
+  type_exh_summary <- seurat_DCs@meta.data %>%
+    group_by(cell_type_conservative) %>%
+    summarise(
+      n = n(),
+      mean_exh = mean(exhaustion_score, na.rm = TRUE),
+      median_exh = median(exhaustion_score, na.rm = TRUE),
+      .groups = "drop"
+    ) %>%
+    arrange(desc(mean_exh))
+  
+  print(type_exh_summary)
+  cat("\n")
+  
+  p_exh_by_type <- VlnPlot(seurat_DCs,
+                           features = "exhaustion_score",
+                           group.by = "cell_type_conservative",
+                           pt.size = 0.1) +
+    ggtitle("Exhaustion Score by DC Type") +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1))
+  
+  ggsave(file.path(reportsPath, "figures", "13_exhaustion_by_dctype.png"),
+         plot = p_exh_by_type, width = 12, height = 6, dpi = 300)
+  
+  cat("✅ Análisis de exhaustion completado\n\n")
+}
+```
+
+# Subset específico: CCR7 + DCs
+```{r}
+# IDENTIFICAR CCR7+ DCs
+ccr7_dc_types <- c(
+  "CCR7_DC (Ccr7+_Fscn1+)",
+  "CCR7_DC_Exhausted (Ccr7+)",
+  "CCR7_DC_Regulatory (Il4i1+)"
+)
+
+seurat_221513_CCR7 <- subset(
+  seurat_DCs,
+  subset = cell_type_conservative %in% ccr7_dc_types
+)
+
+cat("CCR7+ DCs totales:", ncol(seurat_221513_CCR7), "\n")
+cat("Porcentaje de DCs:", 
+    round(100 * ncol(seurat_221513_CCR7) / ncol(seurat_DCs), 1), "%\n\n")
+
+cat("Distribución CCR7+ subtipos:\n")
+print(table(seurat_221513_CCR7$cell_type_conservative))
+cat("\n")
+
+# POR KAEDE
+if ("kaede_state" %in% colnames(seurat_221513_CCR7@meta.data)) {
+  cat("CCR7+ DCs por Kaede:\n")
+  ccr7_kaede_table <- table(seurat_221513_CCR7$cell_type_conservative,
+                            seurat_221513_CCR7$kaede_state)
+  print(ccr7_kaede_table)
+  
+  cat("\nProporción Red:\n")
+  print(round(prop.table(ccr7_kaede_table, 1), 3))
+  cat("\n")
+}
+
+# POR TRATAMIENTO
+if ("treatment" %in% colnames(seurat_221513_CCR7@meta.data)) {
+  cat("CCR7+ DCs por tratamiento:\n")
+  ccr7_trt_table <- table(seurat_221513_CCR7$cell_type_conservative,
+                          seurat_221513_CCR7$treatment)
+  print(ccr7_trt_table)
+  cat("\n")
+}
+
+# VISUALIZACIÓN CCR7+ específica
+p_ccr7 <- DimPlot(seurat_221513_CCR7,
+                  group.by = "cell_type_conservative",
+                  label = TRUE,
+                  repel = TRUE,
+                  pt.size = 1) +
+  ggtitle(paste0("CCR7+ DCs (n=", ncol(seurat_221513_CCR7), ")"))
+
+ggsave(file.path(reportsPath, "figures", "14_CCR7_DCs_umap.png"),
+       plot = p_ccr7, width = 8, height = 6, dpi = 300)
+
+# Split por Kaede
+if ("kaede_state" %in% colnames(seurat_221513_CCR7@meta.data)) {
+  p_ccr7_kaede <- DimPlot(seurat_221513_CCR7,
+                          split.by = "kaede_state",
+                          group.by = "cell_type_conservative",
+                          ncol = 2,
+                          pt.size = 1) +
+    plot_annotation(title = "CCR7+ DCs: Green vs Red")
+  
+  ggsave(file.path(reportsPath, "figures", "15_CCR7_DCs_by_kaede.png"),
+         plot = p_ccr7_kaede, width = 14, height = 6, dpi = 300)
+}
+
+cat("✅ Análisis CCR7+ DCs completado\n\n")
+```
+
+# guardar objetos finales 
+
+```{r}
+# 1. Objeto completo con dobletes anotados
+saveRDS(seurat_obj,
+        file.path(objectsPath, paste0(prefix, "_all_cells_with_doublets.rds")))
+
+cat("✅ Guardado: all_cells_with_doublets.rds\n")
+cat("   Células:", ncol(seurat_obj), "\n\n")
+
+# 2. Objeto solo DCs
+saveRDS(seurat_DCs,
+        file.path(objectsPath, paste0(prefix, "_DCs_only_clean.rds")))
+
+cat("✅ Guardado: DCs_only_clean.rds\n")
+cat("   Células DC:", ncol(seurat_DCs), "\n\n")
+
+# 3. Objeto CCR7+ DCs
+saveRDS(seurat_221513_CCR7,
+        file.path(objectsPath, paste0(prefix, "_CCR7_DCs_only.rds")))
+
+cat("✅ Guardado: CCR7_DCs_only.rds\n")
+cat("   Células CCR7+:", ncol(seurat_221513_CCR7), "\n\n")
+
+# 4. Metadata summary
+metadata_summary_221513 <- seurat_DCs@meta.data %>%
+  select(cell_type_conservative, kaede_state, treatment, 
+         exhaustion_score, nFeature_RNA, nCount_RNA, percent.mt) %>%
+  mutate(across(where(is.numeric), ~round(., 2)))
+
+write.csv(metadata_summary_221513,
+          file.path(reportsPath, "tables", "03_metadata_summary.csv"),
+          row.names = TRUE)
+
+cat("✅ Guardado: metadata_summary.csv\n\n")
+```
+
+# Resumen
+```{r}
+# ESTADÍSTICAS GENERALES
+cat("📊 ESTADÍSTICAS GENERALES:\n")
+cat("─────────────────────────────────────────\n")
+cat("Células iniciales:           ", ncol(seurat_obj), "\n")
+# cat("Dobletes detectados:         ", sum(seurat_obj$doublet_class == "Doublet"),
+#     " (", round(100 * mean(seurat_221513$doublet_class == "Doublet"), 1), "%)\n", sep = "")
+cat("Clusters eliminados:          3 (g14, g15, g18)\n")
+cat("Células DC finales:          ", ncol(seurat_DCs),
+    " (", round(100 * ncol(seurat_DCs) / ncol(seurat_obj), 1), "%)\n", sep = "")
+cat("CCR7+ DCs:                   ", ncol(seurat_221513_CCR7),
+    " (", round(100 * ncol(seurat_221513_CCR7) / ncol(seurat_DCs), 1), "% de DCs)\n\n", sep = "")
+
+# TIPOS DC IDENTIFICADOS
+cat("🔬 TIPOS DC IDENTIFICADOS:\n")
+cat("─────────────────────────────────────────\n")
+dc_summary_221513 <- table(seurat_DCs$cell_type_conservative)
+dc_summary_sorted_221513 <- sort(dc_summary_221513, decreasing = TRUE)
+
+for (i in seq_along(dc_summary_sorted_221513)) {
+  type <- names(dc_summary_sorted_221513)[i]
+  count <- dc_summary_sorted_221513[i]
+  pct <- round(100 * count / ncol(seurat_221513_DCs), 1)
+  
+  emoji <- if (grepl("CCR7", type)) "⭐" else "✓"
+  
+  cat(sprintf("%s %-35s: %5d células (%4.1f%%)\n", emoji, type, count, pct))
+}
+cat("\n")
+
+# DISEÑO EXPERIMENTAL 2×2
+if ("kaede_state" %in% colnames(seurat_DCs@meta.data) &&
+    "treatment" %in% colnames(seurat_DCs@meta.data)) {
+  
+  cat("🔬 DISEÑO EXPERIMENTAL 2×2:\n")
+  cat("─────────────────────────────────────────\n")
+  design_table <- table(seurat_DCs$kaede_state, seurat_DCs$treatment)
+  print(design_table)
+  cat("\n")
+}
+
+# CCR7+ DCs ESPECÍFICAMENTE
+cat("⭐ CCR7+ DCs DETALLE:\n")
+cat("─────────────────────────────────────────\n")
+cat("Total CCR7+ DCs:             ", ncol(seurat_221513_CCR7), "\n\n")
+
+if ("kaede_state" %in% colnames(seurat_221513_CCR7@meta.data)) {
+  cat("Por Kaede state:\n")
+  ccr7_kaede_counts <- table(seurat_221513_CCR7$kaede_state)
+  for (state in names(ccr7_kaede_counts)) {
+    cat("  ", state, ": ", ccr7_kaede_counts[state],
+        " (", round(100 * ccr7_kaede_counts[state] / ncol(seurat_221513_CCR7), 1), "%)\n", sep = "")
+  }
+  cat("\n")
+}
+
+if ("treatment" %in% colnames(seurat_221513_CCR7@meta.data)) {
+  cat("Por tratamiento:\n")
+  ccr7_trt_counts <- table(seurat_221513_CCR7$treatment)
+  for (trt in names(ccr7_trt_counts)) {
+    cat("  ", trt, ": ", ccr7_trt_counts[# Por tratamiento (continuación)
+    cat("  ", trt, ": ", ccr7_trt_counts[trt], "\n", sep = "")
+  }
+  cat("\n")
+}
+
+# EXHAUSTION ANALYSIS
+if ("exhaustion_score" %in% colnames(seurat_DCs@meta.data)) {
+  cat("💤 ANÁLISIS EXHAUSTION:\n")
+  cat("─────────────────────────────────────────\n")
+  
+  if ("kaede_state" %in% colnames(seurat_DCs@meta.data)) {
+    exh_by_kaede <- seurat_DCs@meta.data %>%
+      group_by(kaede_state) %>%
+      summarise(mean_exhaustion = mean(exhaustion_score, na.rm = TRUE), .groups = "drop")
+    
+    cat("Exhaustion score por Kaede:\n")
+    for (i in seq_len(nrow(exh_by_kaede))) {
+      cat("  ", exh_by_kaede$kaede_state[i], ": ", 
+          round(exh_by_kaede$mean_exhaustion[i], 3), "\n", sep = "")
+    }
+    cat("\n")
+  }
+  
+  if ("treatment" %in% colnames(seurat_DCs@meta.data)) {
+    exh_by_treatment <- seurat_DCs@meta.data %>%
+      group_by(treatment) %>%
+      summarise(mean_exhaustion = mean(exhaustion_score, na.rm = TRUE), .groups = "drop")
+    
+    cat("Exhaustion score por tratamiento:\n")
+    for (i in seq_len(nrow(exh_by_treatment))) {
+      cat("  ", exh_by_treatment$treatment[i], ": ", 
+          round(exh_by_treatment$mean_exhaustion[i], 3), "\n", sep = "")
+    }
+    cat("\n")
+  }
+}
+
+# ARCHIVOS GENERADOS
+cat("📁 ARCHIVOS GENERADOS:\n")
+cat("─────────────────────────────────────────\n")
+cat("Objetos RDS:\n")
+cat("  ✓ all_cells_with_doublets.rds\n")
+cat("  ✓ DCs_only_clean.rds\n")
+cat("  ✓ CCR7_DCs_only.rds\n\n")
+
+cat("Tablas CSV:\n")
+cat("  ✓ 01_annotation_summary.csv\n")
+cat("  ✓ 02_DC_markers_presto.csv\n")
+cat("  ✓ 03_metadata_summary.csv\n\n")
+
+cat("Figuras PNG:\n")
+figures_221513 <- list.files(file.path(reportsPath, "figures"), pattern = "\\.png$")
+for (fig in figures) {
+  cat("  ✓", fig, "\n")
+}
+cat("\n")
+
+# VALIDACIÓN PAPER
+cat("📝 VALIDACIÓN HALLAZGOS PAPER:\n")
+cat("─────────────────────────────────────────\n")
+cat("✓ CCR7+ DC clusters identificados\n")
+cat("✓ Kaede Green vs Red analizado\n")
+cat("✓ Tratamiento Isotype vs anti-PD-L1 analizado\n")
+cat("✓ Exhaustion score calculado\n")
+cat("✓ Diseño experimental 2×2 preservado\n\n")
+
+cat("═══════════════════════════════════════════════════════\n")
+cat("            ✅ ANÁLISIS GSE221513 COMPLETADO            \n")
+cat("═══════════════════════════════════════════════════════\n\n")
+
+# GUARDAR RESUMEN
+sink(file.path(reportsPath, "RESUMEN_FINAL_GSE221513.txt"))
+cat("═══════════════════════════════════════════════════════\n")
+cat("        RESUMEN FINAL - GSE221513 COLON CCR7+          \n")
+cat("═══════════════════════════════════════════════════════\n\n")
+cat("Fecha:", Sys.time(), "\n\n")
+cat("Células iniciales:", ncol(seurat_obj), "\n")
+cat("Células DC finales:", ncol(seurat_DCs), "\n")
+cat("CCR7+ DCs:", ncol(seurat_221513_CCR7), "\n\n")
+
+cat("DISEÑO EXPERIMENTAL:\n")
+cat("  Kaede: Green (nuevas) vs Red (retenidas)\n")
+cat("  Tratamiento: Isotype vs anti-PD-L1\n\n")
+
+cat("TIPOS DC IDENTIFICADOS:\n")
+print(table(seurat_DCs$cell_type_conservative))
+cat("\n")
+
+if ("exhaustion_score" %in% colnames(seurat_DCs@meta.data)) {
+  cat("EXHAUSTION SCORE:\n")
+  cat("  Media general:", round(mean(seurat_DCs$exhaustion_score, na.rm = TRUE), 3), "\n")
+  cat("  Mediana general:", round(median(seurat_DCs$exhaustion_score, na.rm = TRUE), 3), "\n\n")
+}
+sink()
+
+cat("✅ Resumen guardado en: RESUMEN_FINAL_GSE221513.txt\n\n")
+```
+## Cargar objeto generado
+```{r}
+# Ruta al archivo guardado
+file_path <- file.path(objectsPath, paste0(prefix, "_DCs_only_clean.rds"))
+
+# Cargar el objeto Seurat
+seurat_DCs <- readRDS(file_path)
+
+# Comprobar que se cargó correctamente
+cat("✅ Objeto cargado desde:", file_path, "\n")
+cat("   Células DC:", ncol(seurat_DCs), "\n\n")
+```
+
+
+```{r}
+library(ggplot2)
+
+p1 <- DimPlot(
+  seurat_DCs,
+  reduction = "umap",
+  group.by = "cell_type_conservative",
+  label = TRUE,
+  repel = TRUE,
+  label.size = 4
+) + ggtitle("UMAP – DCs por tipo celular (cell_type_conservative)")
+
+ggsave(file.path(reportsPath, "figures", "DCs_umap.png"),
+       plot = p1, width = 8, height = 6, dpi = 300)
+```
+
+```{r}
+library(ggplot2)
+library(dittoSeq)
+
+DimPlot(
+  seurat_DCs,
+  reduction = "umap",
+  group.by = "cell_type_conservative",
+  label = TRUE,
+  repel = TRUE
+) +
+  scale_color_manual(values = dittoColors()) +
+  ggtitle("UMAP – DCs anotados")
+
+```
+
+```{r}
+library(Seurat)
+library(ggplot2)
+library(patchwork)
+
+# ------------------------------------------------
+# 1. Definir marcadores
+# ------------------------------------------------
+
+# DCs
+dc1_markers <- c("Xcr1", "Clec9a", "Cadm1")       # ejemplo, reemplazar con tus genes
+dc2_markers <- c("Cd1c", "Fcer1a", "Clec10a")
+mregdc_markers <- c("Lamp3", "Ccr7", "Ido1")
+
+# Macrófagos
+macro_markers <- c("Cd68", "Cd163", "Mrc1", "Csf1r")
+
+all_markers <- c(dc1_markers, dc2_markers, mregdc_markers, macro_markers)
+
+# ------------------------------------------------
+# 2. Resumen de expresión media por cluster
+# ------------------------------------------------
+avg_expr <- AverageExpression(seurat_DCs,
+                              features = all_markers,
+                              assays = "RNA",
+                              return.seurat = FALSE)
+
+# Mostrar tabla para DCs y macrófagos
+cat("Promedio de expresión por cluster (RNA):\n")
+print(round(avg_expr$RNA, 2))
+
+# ------------------------------------------------
+# 3. Violin plots para marcadores clave
+# ------------------------------------------------
+VlnPlot(seurat_DCs, features = c(dc1_markers[1], dc2_markers[1], mregdc_markers[1]),
+        group.by = "cell_type_conservative",
+        pt.size = 0.1, ncol = 3) + ggtitle("Violin plots: DC markers")
+
+# ------------------------------------------------
+# 4. UMAP con notación final (cell_type_conservative)
+# ------------------------------------------------
+# Crear una nueva columna con nombres simplificados
+seurat_DCs$cell_type_simple <- seurat_DCs$cell_type_conservative
+
+# Mapear cada subtipo a un grupo general
+seurat_DCs$cell_type_simple[grepl("cDC1", seurat_DCs$cell_type_simple)] <- "DC1"
+seurat_DCs$cell_type_simple[grepl("cDC2", seurat_DCs$cell_type_simple)] <- "DC2"
+seurat_DCs$cell_type_simple[grepl("CCR7_DC|DC \\(Ccr7\\+\\)|DC \\(Hmox1\\+\\)|DC \\(Ace\\+\\)|CCR7_DC", seurat_DCs$cell_type_simple)] <- "mregDC"
+seurat_DCs$cell_type_simple[grepl("Macrophage", seurat_DCs$cell_type_simple)] <- "Macrophage"
+
+# Convertir a factor con niveles en el orden deseado
+seurat_DCs$cell_type_simple <- factor(seurat_DCs$cell_type_simple, levels = c("DC1","DC2","mregDC","Macrophage"))
+
+# Plot
+p_umap <- DimPlot(seurat_DCs,
+                  reduction = "umap",
+                  group.by = "cell_type_simple",
+                  label = TRUE,
+                  label.size = 4,
+                  pt.size = 0.3,
+                  cols = c(
+                    "DC1" = "#1f78b4",
+                    "DC2" = "#33a02c",
+                    "mregDC" = "#e31a1c",
+                    "Macrophage" = "#ff7f00"
+                  )) +
+  ggtitle("UMAP - DCs y Macrófagos")
+
+p_umap
+
+
+# Guardar figura
+ggsave(file.path(reportsPath, "figures", "UMAP_DCs_Macrophages.png"),
+       plot = p_umap, width = 8, height = 6, dpi = 300)
+
+# ------------------------------------------------
+# 5. Feature plots de marcadores individuales
+# ------------------------------------------------
+FeaturePlot(seurat_DCs,
+            features = c(dc1_markers[1], dc2_markers[1], mregdc_markers[1], macro_markers[1]),
+            reduction = "umap",
+            cols = c("lightgrey", "red"),
+            pt.size = 0.3,
+            ncol = 2) + ggtitle("FeaturePlot: DC and Macrophage markers")
+
+# ------------------------------------------------
+# 6. Tabla de células positivas por tipo
+# ------------------------------------------------
+expr_matrix <- GetAssayData(seurat_DCs, assay = "RNA", slot = "data")
+
+# Ejemplo: porcentaje de células expresando cada marcador (>0)
+marker_pct <- sapply(all_markers, function(gene){
+  colMeans(expr_matrix[gene, , drop=FALSE] > 0) * 100
+})
+
+cat("Porcentaje de células positivas por marcador:\n")
+print(round(marker_pct, 1))
+
+```
+```{r}
+# Convertir a factor
+seurat_DCs$cell_type_conservative <- factor(seurat_DCs$cell_type_conservative)
+
+# Comprobar niveles
+levels(seurat_DCs$cell_type_conservative)
+
+```
+
+```{r}
+cluster_colors <- c(
+  "DC (Ccr7+)" = "#1f78b4",
+  "CCR7_DC (Ccr7+_Fscn1+)" = "#33a02c",
+  "cDC1 (Cd8a+)" = "#e31a1c",
+  "DC (Hmox1+)" = "#ff7f00",
+  "cDC2 (Sirpa+)" = "#6a3d9a",
+  "cDC2 (Cd209a+)" = "#b15928",
+  "CCR7_DC (Il4i1+)" = "#a6cee3",
+  "DC (Ace+)" = "#fb9a99"
+)
+
+# Plot
+p_umap <- DimPlot(seurat_DCs,
+                  reduction = "umap",
+                  group.by = "cell_type_conservative",
+                  label = TRUE,
+                  label.size = 4,
+                  pt.size = 0.3,
+                  cols = cluster_colors) +
+  ggtitle("UMAP - DCs y Macrófagos")
+
+p_umap
+
+ggsave(file.path(reportsPath, "figures", "UMAP_DCs_final_notation.png"),
+       plot = p_umap, width = 8, height = 6, dpi = 300)
+
+```
+

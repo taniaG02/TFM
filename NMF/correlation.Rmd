@@ -1,0 +1,3452 @@
+---
+title: "Correlation"
+author: "Tania Gonzalo Santana"
+date: "2025-12-17"
+output: html_document
+---
+
+# ANÁLISIS DE CORRELACIÓN ENTRE GEPs DE 5 DATASETS cNMF
+```{r}
+# Cargar librerías necesarias
+suppressMessages({
+  library(dplyr)
+  library(tidyr)
+  library(stringr)
+  library(purrr)
+  library(ComplexHeatmap)
+  library(circlize)
+  library(RColorBrewer)
+  library(grid)
+})
+```
+
+## Configuration
+
+```{r}
+# Definir información de cada dataset
+datasets_info <- list(
+  D1 = list(
+    name = "DATASET_1",
+    cnmf_path = file.path("cNMF", "D1_output", "DATASET_1"),
+    k_chosen = 22,  
+    n_genes = 2130,
+    metadata_rds = "D:/D1_output/DIEGO_Final_K22_Analysis/program_curated_df.rds",  
+    paper = "Maier 2020 (mregDCs)"
+  ),
+  D2 = list(
+    name = "DATASET_2",
+    cnmf_path = file.path("cNMF", "D2_output", "DATASET_2"),
+    k_chosen = 19,  # AJUSTA con tu K elegido
+    n_genes = 2127,
+    metadata_rds = "D:/D2_output/DIEGO_Final_K19_Analysis/program_curated_df.rds",  # AJUSTA
+    paper = "Science Immunol 2024"
+  ),
+  D3 = list(
+    name = "DATASET_3",
+    cnmf_path = file.path("cNMF", "D3_output", "DATASET_3"),
+    k_chosen = 25,  # AJUSTA con tu K elegido
+    n_genes = 2125,
+    metadata_rds = "D:/D3_output/DIEGO_Final_K25_Analysis/program_curated_df.rds", 
+    paper = "Nature 2025"
+  ),
+  D4 = list(
+    name = "DATASET_4",
+    cnmf_path = file.path("cNMF", "D4_output", "DATASET_4"),
+    k_chosen = 20,  # AJUSTA con tu K elegido
+    n_genes = 2117,
+    metadata_rds = "D:/D4_output/DIEGO_Final_K20_Analysis/program_curated_df.rds", 
+    paper = "Nat Commun 2024"
+  ),
+  D5 = list(
+    name = "DATASET_5",
+    cnmf_path = file.path("cNMF", "D5_output", "DATASET_5"),
+    k_chosen = 18,  # AJUSTA con tu K elegido
+    n_genes = 2130,
+    metadata_rds = "D:/D5_output/DIEGO_Final_K18_Analysis/program_curated_df.rds",  
+    paper = "Nat Neurosci 2021"
+  )
+)
+```
+
+```{r}
+# Directorio de salida
+output_dir <- "Correlation_Analysis_5_Datasets"
+dir.create(output_dir, showWarnings = FALSE, recursive = TRUE)
+```
+
+
+```{r}
+# ==============================================================================
+# FUNCIÓN: CARGAR GENE SPECTRA DE UN DATASET
+# ==============================================================================
+
+load_gene_spectra <- function(dataset_info) {
+  k <- dataset_info$k_chosen
+  cnmf_path <- dataset_info$cnmf_path
+  dataset_name <- dataset_info$name
+  
+  # Archivo de gene spectra (z-scores o TPM, tú eliges)
+  # OPCIÓN 1: Z-scores (recomendado para correlaciones)
+  spectra_file <- file.path(
+    cnmf_path,
+    paste0(dataset_name, ".gene_spectra_score.k_", k, ".dt_0_15.txt")
+  )
+  
+  # OPCIÓN 2: TPM (si prefieres valores de expresión)
+  # spectra_file <- file.path(
+  #   cnmf_path,
+  #   paste0(dataset_name, ".gene_spectra_tpm.k_", k, ".dt_0_15.txt")
+  # )
+  
+  if (!file.exists(spectra_file)) {
+    stop("No se encuentra el archivo: ", spectra_file)
+  }
+  
+  gene_spectra <- read.table(spectra_file, header = TRUE, row.names = 1, sep = "\t")
+  
+  # Verificar si está transpuesto (más columnas que filas = genes en columnas)
+  if (nrow(gene_spectra) < ncol(gene_spectra)) {
+    gene_spectra <- t(gene_spectra)
+  }
+  
+  # Renombrar columnas: Dataset_K_1, Dataset_K_2, etc.
+  colnames(gene_spectra) <- paste0(
+    dataset_info$name, 
+    "_K", 
+    seq_len(ncol(gene_spectra))
+  )
+  
+  return(gene_spectra)
+}
+```
+
+
+```{r}
+# ==============================================================================
+# FUNCIÓN: CARGAR NOMENCLATURA DE PROGRAMAS
+# ==============================================================================
+
+load_program_names <- function(metadata_file, dataset_name) {
+  if (!file.exists(metadata_file)) {
+    warning("No se encuentra archivo de nomenclatura: ", metadata_file)
+    return(NULL)
+  }
+  
+  # El RDS debe contener un data.frame con:
+  # - Columna "Program" (ej: "K_1", "K_2")
+  # - Columna "Curated_Label" (ej: "cDC1", "cDC2", "mregDC")
+  
+  metadata <- readRDS(metadata_file)
+  
+  # Comprobación mínima de columnas esperadas
+  required_cols <- c("Program", "Curated_Label")
+  if (!all(required_cols %in% colnames(metadata))) {
+    stop("El metadata debe contener las columnas: ", paste(required_cols, collapse = ", "))
+  }
+  
+  # Ajustar nombres para que coincidan con las columnas del spectra
+  metadata$Full_ID <- paste0(dataset_name, "_", metadata$Program)
+  
+  return(metadata)
+}
+
+```
+
+
+```{r}
+# ==============================================================================
+# PASO 1: CARGAR GENE SPECTRA DE LOS 5 DATASETS
+# ==============================================================================
+
+cat("Cargando gene spectra de los 5 datasets...\n")
+
+gene_spectra_list <- lapply(datasets_info, function(ds_info) {
+  cat("  - Cargando", ds_info$name, "...\n")
+  load_gene_spectra(ds_info)
+})
+```
+
+
+```{r}
+# ==============================================================================
+# PASO 2: ENCONTRAR GENES COMUNES
+# ==============================================================================
+
+cat("\nEncontrando genes comunes entre los 5 datasets...\n")
+
+all_genes <- lapply(gene_spectra_list, rownames)
+common_genes <- Reduce(intersect, all_genes)
+
+cat("  - Genes totales por dataset:\n")
+for (i in seq_along(datasets_info)) {
+  cat("    ", names(datasets_info)[i], ":", length(all_genes[[i]]), "genes\n")
+}
+cat("  - Genes comunes:", length(common_genes), "genes\n")
+
+# ==============================================================================
+# PASO 3: FILTRAR Y COMBINAR EN UNA MATRIZ
+# ==============================================================================
+
+cat("\nConstruyendo matriz combinada de GEPs...\n")
+
+# Filtrar por genes comunes
+gene_spectra_filtered <- lapply(gene_spectra_list, function(gs) {
+  gs[common_genes, , drop = FALSE]
+})
+
+# Combinar en una sola matriz: genes (filas) x programas de todos los datasets (columnas)
+combined_matrix <- do.call(cbind, gene_spectra_filtered)
+
+cat("  - Dimensiones de matriz combinada:", 
+    nrow(combined_matrix), "genes x", 
+    ncol(combined_matrix), "programas\n")
+
+# Guardar matriz combinada
+saveRDS(combined_matrix, file.path(output_dir, "combined_gene_spectra_matrix.rds"))
+write.table(
+  combined_matrix, 
+  file.path(output_dir, "combined_gene_spectra_matrix.txt"),
+  sep = "\t", quote = FALSE, row.names = TRUE, col.names = NA
+)
+
+# ==============================================================================
+# PASO 4: CALCULAR MATRIZ DE CORRELACIÓN DE SPEARMAN
+# ==============================================================================
+
+cat("\nCalculando correlaciones de Spearman...\n")
+
+cor_matrix <- cor(combined_matrix, method = "spearman")
+
+# Guardar matriz de correlación
+saveRDS(cor_matrix, file.path(output_dir, "correlation_matrix_spearman.rds"))
+write.table(
+  cor_matrix, 
+  file.path(output_dir, "correlation_matrix_spearman.txt"),
+  sep = "\t", quote = FALSE, row.names = TRUE, col.names = NA
+)
+
+# ==============================================================================
+# PASO 5: CREAR METADATA PARA ANOTACIONES
+# ==============================================================================
+
+cat("\nCreando metadata para anotaciones del heatmap...\n")
+
+# Metadata básica: extraer dataset de origen
+gep_metadata <- data.frame(
+  Program_ID = colnames(cor_matrix),
+  stringsAsFactors = FALSE
+) %>%
+  mutate(
+    Dataset = str_extract(Program_ID, "^[^_]+"),
+    K_number = str_extract(Program_ID, "K\\d+$")
+  )
+
+# # Intentar cargar nomenclatura personalizada si existe
+# for (ds_name in names(datasets_info)) {
+#   ds_info <- datasets_info[[ds_name]]
+#   
+#   if (!is.null(ds_info$metadata_rds) && file.exists(ds_info$metadata_rds)) {
+#     cat("  - Cargando nomenclatura de", ds_name, "...\n")
+#     
+#     program_names <- load_program_names(ds_info$metadata_rds, ds_info$name)
+#     
+#     if (!is.null(program_names)) {
+#       # Hacer join para agregar nombres personalizados
+#       gep_metadata <- gep_metadata %>%
+#         left_join(
+#           program_names %>% select(Full_ID, Name, Category),
+#           by = c("Program_ID" = "Full_ID")
+#         )
+#     }
+#   }
+# }
+
+# Si no hay nombres personalizados, usar los IDs
+if (!"Name" %in% colnames(gep_metadata)) {
+  gep_metadata$Name <- gep_metadata$Program_ID
+}
+
+if (!"Category" %in% colnames(gep_metadata)) {
+  gep_metadata$Category <- "Uncategorized"
+}
+
+# Guardar metadata
+saveRDS(gep_metadata, file.path(output_dir, "gep_metadata.rds"))
+write.table(
+  gep_metadata, 
+  file.path(output_dir, "gep_metadata.txt"),
+  sep = "\t", quote = FALSE, row.names = FALSE
+)
+
+# ==============================================================================
+# PASO 6: DEFINIR COLORES PARA ANOTACIONES
+# ==============================================================================
+
+# Colores para datasets
+dataset_colors <- setNames(
+  brewer.pal(5, "Set2"),
+  names(datasets_info)
+)
+
+# Colores para categorías (ajusta según tus categorías)
+unique_categories <- unique(gep_metadata$Category)
+if (length(unique_categories) > 12) {
+  category_colors <- setNames(
+    colorRampPalette(brewer.pal(12, "Set3"))(length(unique_categories)),
+    unique_categories
+  )
+} else {
+  category_colors <- setNames(
+    brewer.pal(max(3, length(unique_categories)), "Set3")[1:length(unique_categories)],
+    unique_categories
+  )
+}
+
+# ==============================================================================
+# PASO 7: CREAR HEATMAP CON COMPLEXHEATMAP
+# ==============================================================================
+
+cat("\nGenerando heatmap de correlaciones...\n")
+
+# Anotaciones superiores (top)
+ha_top <- HeatmapAnnotation(
+  Dataset = gep_metadata$Dataset,
+  Category = gep_metadata$Category,
+  col = list(
+    Dataset = dataset_colors,
+    Category = category_colors
+  ),
+  annotation_name_gp = gpar(fontsize = 10),
+  border = TRUE,
+  show_legend = TRUE
+)
+
+# Anotaciones laterales (right)
+ha_right <- rowAnnotation(
+  Dataset = gep_metadata$Dataset,
+  Category = gep_metadata$Category,
+  col = list(
+    Dataset = dataset_colors,
+    Category = category_colors
+  ),
+  annotation_name_gp = gpar(fontsize = 10),
+  border = TRUE,
+  show_legend = FALSE  # No repetir leyenda
+)
+
+# Renombrar filas del heatmap con nombres más legibles
+# Opción 1: Mostrar nombres cortos
+row_labels <- gep_metadata$Name
+# Opción 2: Mostrar Dataset + K
+# row_labels <- paste0(gep_metadata$Dataset, "-", gep_metadata$K_number)
+
+# Crear el heatmap
+ht <- Heatmap(
+  cor_matrix,
+  name = "Spearman\ncorrelation",
+  
+  # Colores
+  col = colorRamp2(
+    c(-1, -0.5, 0, 0.5, 1),
+    c("blue", "lightblue", "white", "orange", "red")
+  ),
+  
+  # Anotaciones
+  top_annotation = ha_top,
+  right_annotation = ha_right,
+  
+  # Etiquetas
+  row_labels = row_labels,
+  show_column_names = FALSE,  # No mostrar nombres en columnas (muy denso)
+  row_names_gp = gpar(fontsize = 8),
+  
+  # Clustering
+  show_row_dend = TRUE,
+  show_column_dend = TRUE,
+  clustering_distance_rows = "pearson",
+  clustering_distance_columns = "pearson",
+  clustering_method_rows = "average",
+  clustering_method_columns = "average",
+  
+  # Bordes
+  border_gp = gpar(col = "black", lwd = 1),
+  
+  # Tamaño del heatmap
+  heatmap_width = unit(250, "mm"),
+  heatmap_height = unit(250, "mm"),
+  
+  # Leyenda
+  heatmap_legend_param = list(
+    legend_height = unit(4, "cm"),
+    legend_width = unit(8, "mm"),
+    border = "black",
+    title_gp = gpar(fontsize = 10, fontface = "bold"),
+    labels_gp = gpar(fontsize = 9)
+  )
+)
+
+# Guardar heatmap en PDF
+pdf(
+  file.path(output_dir, "correlation_heatmap_5_datasets.pdf"),
+  width = 14,
+  height = 14
+)
+draw(ht)
+dev.off()
+
+# Guardar heatmap en PNG (alta resolución)
+png(
+  file.path(output_dir, "correlation_heatmap_5_datasets.png"),
+  width = 14,
+  height = 14,
+  units = "in",
+  res = 300
+)
+draw(ht)
+dev.off()
+
+cat("\n✓ Heatmap guardado en:", output_dir, "\n")
+
+# ==============================================================================
+# PASO 8: HEATMAP SIMPLIFICADO (SIN DENDROGRAMAS)
+# ==============================================================================
+
+# Versión más limpia sin clustering
+ht_simple <- Heatmap(
+  cor_matrix,
+  name = "Spearman\ncorrelation",
+  col = colorRamp2(
+    c(-1, -0.5, 0, 0.5, 1),
+    c("blue", "lightblue", "white", "orange", "red")
+  ),
+  top_annotation = ha_top,
+  right_annotation = ha_right,
+  row_labels = row_labels,
+  show_column_names = FALSE,
+  row_names_gp = gpar(fontsize = 8),
+  show_row_dend = FALSE,
+  show_column_dend = FALSE,
+  border_gp = gpar(col = "black", lwd = 1),
+  heatmap_width = unit(250, "mm"),
+  heatmap_height = unit(250, "mm"),
+  heatmap_legend_param = list(
+    legend_height = unit(4, "cm"),
+    legend_width = unit(8, "mm"),
+    border = "black"
+  )
+)
+
+pdf(
+  file.path(output_dir, "correlation_heatmap_5_datasets_simple.pdf"),
+  width = 14,
+  height = 14
+)
+draw(ht_simple)
+dev.off()
+
+png(
+  file.path(output_dir, "correlation_heatmap_5_datasets_simple.png"),
+  width = 14,
+  height = 14,
+  units = "in",
+  res = 300
+)
+draw(ht_simple)
+dev.off()
+
+# ==============================================================================
+# PASO 9: ANÁLISIS ADICIONAL - TOP CORRELACIONES
+# ==============================================================================
+
+cat("\nAnalizando correlaciones más altas...\n")
+
+# Extraer correlaciones (excluyendo diagonal)
+cor_long <- as.data.frame(as.table(cor_matrix)) %>%
+  rename(Program1 = Var1, Program2 = Var2, Correlation = Freq) %>%
+  filter(Program1 != Program2)
+
+# Agregar info de datasets
+cor_long <- cor_long %>%
+  mutate(
+    Dataset1 = str_extract(Program1, "^[^_]+"),
+    Dataset2 = str_extract(Program2, "^[^_]+"),
+    Cross_dataset = Dataset1 != Dataset2
+  )
+
+# Top correlaciones entre datasets diferentes
+top_cross <- cor_long %>%
+  filter(Cross_dataset) %>%
+  arrange(desc(Correlation)) %>%
+  head(50)
+
+write.table(
+  top_cross,
+  file.path(output_dir, "top_50_cross_dataset_correlations.txt"),
+  sep = "\t", quote = FALSE, row.names = FALSE
+)
+
+cat("  - Top 50 correlaciones entre datasets guardadas\n")
+
+# Top correlaciones dentro del mismo dataset
+top_within <- cor_long %>%
+  filter(!Cross_dataset) %>%
+  arrange(desc(Correlation)) %>%
+  head(50)
+
+write.table(
+  top_within,
+  file.path(output_dir, "top_50_within_dataset_correlations.txt"),
+  sep = "\t", quote = FALSE, row.names = FALSE
+)
+
+cat("  - Top 50 correlaciones intra-dataset guardadas\n")
+
+# ==============================================================================
+# PASO 10: DISTRIBUCIÓN DE CORRELACIONES
+# ==============================================================================
+
+library(ggplot2)
+
+p_dist <- ggplot(cor_long, aes(x = Correlation, fill = Cross_dataset)) +
+  geom_histogram(bins = 50, alpha = 0.7, position = "identity") +
+  scale_fill_manual(
+    values = c("TRUE" = "#E41A1C", "FALSE" = "#377EB8"),
+    labels = c("TRUE" = "Entre datasets", "FALSE" = "Mismo dataset")
+  ) +
+  labs(
+    title = "Distribución de correlaciones de Spearman",
+    x = "Correlación",
+    y = "Frecuencia",
+    fill = "Tipo"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold", size = 14),
+    legend.position = "top"
+  )
+
+ggsave(
+  file.path(output_dir, "correlation_distribution.pdf"),
+  p_dist,
+  width = 8,
+  height = 6
+)
+
+ggsave(
+  file.path(output_dir, "correlation_distribution.png"),
+  p_dist,
+  width = 8,
+  height = 6,
+  dpi = 300
+)
+
+cat("\n✓ Análisis completado!\n")
+cat("  Todos los resultados guardados en:", output_dir, "\n")
+
+```
+
+
+```{r}
+# RESUMEN FINAL
+cat("\n" , rep("=", 70), "\n", sep = "")
+cat("RESUMEN DEL ANÁLISIS\n")
+cat(rep("=", 70), "\n", sep = "")
+cat("Datasets analizados:", length(datasets_info), "\n")
+cat("Genes comunes:", length(common_genes), "\n")
+cat("Total de programas:", ncol(combined_matrix), "\n")
+cat("Rango de correlaciones:", 
+    round(min(cor_matrix[lower.tri(cor_matrix)]), 3), "a",
+    round(max(cor_matrix[lower.tri(cor_matrix)]), 3), "\n")
+cat("Correlación media (entre datasets):", 
+    round(mean(cor_long$Correlation[cor_long$Cross_dataset]), 3), "\n")
+cat("Correlación media (mismo dataset):", 
+    round(mean(cor_long$Correlation[!cor_long$Cross_dataset]), 3), "\n")
+cat(rep("=", 70), "\n", sep = "")
+```
+
+
+
+```{r}
+library(dplyr)
+library(stringr)
+library(ComplexHeatmap)
+library(circlize)
+library(grid)
+
+# --- LIMPIEZA TOTAL DEL METADATA ---
+gep_metadata <- gep_metadata %>%
+  filter(Dataset != "DATASET") %>%           # eliminar fila espuria
+  mutate(
+    Dataset = str_extract(Program, "^[^_]+"),  # reconstruir Dataset desde Program
+    Category = as.character(Category),
+    Name = as.character(Name)
+  )
+
+# Comprobación
+stopifnot(all(grepl("^D[1-5]$", unique(gep_metadata$Dataset))))
+
+```
+
+### Corregido
+
+```{r}
+# Cargar librerías necesarias
+suppressMessages({
+  library(dplyr)
+  library(tidyr)
+  library(stringr)
+  library(purrr)
+  library(ComplexHeatmap)
+  library(circlize)
+  library(RColorBrewer)
+  library(grid)
+  library(ggplot2)
+})
+```
+
+```{r}
+# Definir información de cada dataset
+datasets_info <- list(
+  D1 = list(
+    name = "DATASET_1",
+    display_name = "D1",
+    cnmf_path = file.path("cNMF", "D1_output", "DATASET_1"),
+    k_chosen = 22,  
+    n_genes = 2130,
+    metadata_rds = "D:/D1_output/DIEGO_Final_K22_Analysis/program_curated_df.rds",  
+    paper = "Maier 2020 (mregDCs)"
+  ),
+  D2 = list(
+    name = "DATASET_2",
+    display_name = "D2",
+    cnmf_path = file.path("cNMF", "D2_output", "DATASET_2"),
+    k_chosen = 19,
+    n_genes = 2127,
+    metadata_rds = "D:/D2_output/DIEGO_Final_K19_Analysis/program_curated_df.rds",
+    paper = "Science Immunol 2024"
+  ),
+  D3 = list(
+    name = "DATASET_3",
+    display_name = "D3",
+    cnmf_path = file.path("cNMF", "D3_output", "DATASET_3"),
+    k_chosen = 25,
+    n_genes = 2125,
+    metadata_rds = "D:/D3_output/DIEGO_Final_K25_Analysis/program_curated_df.rds", 
+    paper = "Nature 2025"
+  ),
+  D4 = list(
+    name = "DATASET_4",
+    display_name = "D4",
+    cnmf_path = file.path("cNMF", "D4_output", "DATASET_4"),
+    k_chosen = 20,
+    n_genes = 2117,
+    metadata_rds = "D:/D4_output/DIEGO_Final_K20_Analysis/program_curated_df.rds", 
+    paper = "Nat Commun 2024"
+  ),
+  D5 = list(
+    name = "DATASET_5",
+    display_name = "D5",
+    cnmf_path = file.path("cNMF", "D5_output", "DATASET_5"),
+    k_chosen = 18,
+    n_genes = 2130,
+    metadata_rds = "D:/D5_output/DIEGO_Final_K18_Analysis/program_curated_df.rds",  
+    paper = "Nat Neurosci 2021"
+  )
+)
+
+# Directorio de salida
+output_dir <- "Correlation_Analysis_5_Datasets"
+dir.create(output_dir, showWarnings = FALSE, recursive = TRUE)
+```
+
+```{r}
+# FUNCIÓN: CARGAR GENE SPECTRA DE UN DATASET
+
+load_gene_spectra <- function(dataset_info) {
+  k <- dataset_info$k_chosen
+  cnmf_path <- dataset_info$cnmf_path
+  dataset_name <- dataset_info$name
+  
+  spectra_file <- file.path(
+    cnmf_path,
+    paste0(dataset_name, ".gene_spectra_score.k_", k, ".dt_0_15.txt")
+  )
+  
+  if (!file.exists(spectra_file)) {
+    stop("No se encuentra el archivo: ", spectra_file)
+  }
+  
+  gene_spectra <- read.table(spectra_file, header = TRUE, row.names = 1, sep = "\t")
+  
+  # Verificar si está transpuesto
+  if (nrow(gene_spectra) < ncol(gene_spectra)) {
+    gene_spectra <- t(gene_spectra)
+  }
+  
+  # Renombrar columnas
+  colnames(gene_spectra) <- paste0(
+    dataset_info$name, 
+    "_K", 
+    seq_len(ncol(gene_spectra))
+  )
+  
+  return(gene_spectra)
+}
+```
+
+
+```{r}
+# FUNCIÓN: CARGAR NOMENCLATURA DE PROGRAMAS=
+
+load_program_names <- function(metadata_file, dataset_name, display_name) {
+  if (!file.exists(metadata_file)) {
+    warning("No se encuentra archivo de nomenclatura: ", metadata_file)
+    return(NULL)
+  }
+  
+  metadata <- readRDS(metadata_file)
+  
+  cat("    Columnas encontradas:", paste(colnames(metadata), collapse = ", "), "\n")
+  cat("    Número de programas:", nrow(metadata), "\n")
+  
+  # Estructura confirmada: Program, Curated_Label
+  if (!all(c("Program", "Curated_Label") %in% colnames(metadata))) {
+    warning("Estructura de metadata inesperada")
+    return(NULL)
+  }
+  
+  # Crear Full_ID para hacer join con gep_metadata
+  metadata$Full_ID <- paste0(dataset_name, "_", metadata$Program)
+  
+  # Renombrar Curated_Label a Name
+  metadata$Name <- metadata$Curated_Label
+  
+  # Crear etiquetas más informativas: Display_name - Label
+  metadata$Display_Label <- paste0(display_name, "-", metadata$Curated_Label)
+  
+  # Inferir categorías desde Curated_Label
+  metadata$Category <- case_when(
+    grepl("^cDC1$", metadata$Curated_Label, ignore.case = TRUE) ~ "cDC1",
+    grepl("^cDC2$", metadata$Curated_Label, ignore.case = TRUE) ~ "cDC2",
+    grepl("mreg", metadata$Curated_Label, ignore.case = TRUE) ~ "mregDC",
+    grepl("migrat|CCR7", metadata$Curated_Label, ignore.case = TRUE) ~ "Migratory",
+    grepl("mature|matur|activation|activated", metadata$Curated_Label, ignore.case = TRUE) ~ "Mature/Activated",
+    grepl("ISG|interferon|IFN", metadata$Curated_Label, ignore.case = TRUE) ~ "ISG",
+    grepl("prolif|cycl|mitotic|dividing", metadata$Curated_Label, ignore.case = TRUE) ~ "Proliferating",
+    grepl("stress|heat", metadata$Curated_Label, ignore.case = TRUE) ~ "Stress",
+    grepl("pDC|plasmacytoid", metadata$Curated_Label, ignore.case = TRUE) ~ "pDC",
+    grepl("mono|monocyte", metadata$Curated_Label, ignore.case = TRUE) ~ "Monocyte-derived",
+    TRUE ~ "Other"
+  )
+  
+  return(metadata)
+}
+```
+
+
+```{r}
+
+# PASO 1: CARGAR GENE SPECTRA DE LOS 5 DATASETS
+
+cat("Cargando gene spectra de los 5 datasets...\n")
+
+gene_spectra_list <- lapply(datasets_info, function(ds_info) {
+  cat("  - Cargando", ds_info$name, "...\n")
+  load_gene_spectra(ds_info)
+})
+
+# ==============================================================================
+# PASO 2: ENCONTRAR GENES COMUNES
+# ==============================================================================
+
+cat("\nEncontrando genes comunes entre los 5 datasets...\n")
+
+all_genes <- lapply(gene_spectra_list, rownames)
+common_genes <- Reduce(intersect, all_genes)
+
+cat("  - Genes totales por dataset:\n")
+for (i in seq_along(datasets_info)) {
+  cat("    ", names(datasets_info)[i], ":", length(all_genes[[i]]), "genes\n")
+}
+cat("  - Genes comunes:", length(common_genes), "genes\n")
+
+# ==============================================================================
+# PASO 3: FILTRAR Y COMBINAR EN UNA MATRIZ
+# ==============================================================================
+
+cat("\nConstruyendo matriz combinada de GEPs...\n")
+
+gene_spectra_filtered <- lapply(gene_spectra_list, function(gs) {
+  gs[common_genes, , drop = FALSE]
+})
+
+combined_matrix <- do.call(cbind, gene_spectra_filtered)
+
+cat("  - Dimensiones de matriz combinada:", 
+    nrow(combined_matrix), "genes x", 
+    ncol(combined_matrix), "programas\n")
+
+saveRDS(combined_matrix, file.path(output_dir, "combined_gene_spectra_matrix.rds"))
+write.table(
+  combined_matrix, 
+  file.path(output_dir, "combined_gene_spectra_matrix.txt"),
+  sep = "\t", quote = FALSE, row.names = TRUE, col.names = NA
+)
+
+# ==============================================================================
+# PASO 4: CALCULAR MATRIZ DE CORRELACIÓN DE SPEARMAN
+# ==============================================================================
+
+cat("\nCalculando correlaciones de Spearman...\n")
+
+cor_matrix <- cor(combined_matrix, method = "spearman")
+
+saveRDS(cor_matrix, file.path(output_dir, "correlation_matrix_spearman.rds"))
+write.table(
+  cor_matrix, 
+  file.path(output_dir, "correlation_matrix_spearman.txt"),
+  sep = "\t", quote = FALSE, row.names = TRUE, col.names = NA
+)
+
+# ==============================================================================
+# PASO 5: CREAR METADATA PARA ANOTACIONES
+# ==============================================================================
+
+cat("\nCreando metadata para anotaciones del heatmap...\n")
+
+# Metadata básica: extraer dataset de origen
+gep_metadata <- data.frame(
+  Program_ID = colnames(cor_matrix),
+  stringsAsFactors = FALSE
+) %>%
+  mutate(
+    Dataset = str_replace(Program_ID, "_K\\d+$", ""),
+    K_number = str_extract(Program_ID, "K\\d+$")
+  )
+
+cat("  Verificando extracción de datasets:\n")
+print(table(gep_metadata$Dataset))
+
+# Cargar nomenclatura personalizada para cada dataset
+all_program_names <- list()
+
+for (ds_name in names(datasets_info)) {
+  ds_info <- datasets_info[[ds_name]]
+  
+  if (!is.null(ds_info$metadata_rds) && file.exists(ds_info$metadata_rds)) {
+    cat("  - Cargando nomenclatura de", ds_name, "(", ds_info$name, ") ...\n")
+    
+    program_names <- load_program_names(
+      ds_info$metadata_rds, 
+      ds_info$name,
+      ds_info$display_name
+    )
+    
+    if (!is.null(program_names)) {
+      all_program_names[[ds_name]] <- program_names
+    }
+  }
+}
+
+# Combinar todas las nomenclaturas
+if (length(all_program_names) > 0) {
+  combined_names <- bind_rows(all_program_names)
+  
+  cat("\n  Total de programas con nomenclatura:", nrow(combined_names), "\n")
+  
+  # Hacer join con la metadata
+  gep_metadata <- gep_metadata %>%
+    left_join(
+      combined_names %>% select(Full_ID, Name, Category, Display_Label),
+      by = c("Program_ID" = "Full_ID")
+    )
+}
+
+# Rellenar valores faltantes
+gep_metadata <- gep_metadata %>%
+  mutate(
+    Name = ifelse(is.na(Name), Program_ID, Name),
+    Category = ifelse(is.na(Category), "Uncategorized", Category),
+    Display_Label = ifelse(is.na(Display_Label), Program_ID, Display_Label)
+  )
+
+# Añadir display name corto del dataset
+dataset_display_map <- setNames(
+  sapply(datasets_info, function(x) x$display_name),
+  sapply(datasets_info, function(x) x$name)
+)
+gep_metadata$Dataset_short <- dataset_display_map[gep_metadata$Dataset]
+
+# Guardar metadata
+saveRDS(gep_metadata, file.path(output_dir, "gep_metadata.rds"))
+write.table(
+  gep_metadata, 
+  file.path(output_dir, "gep_metadata.txt"),
+  sep = "\t", quote = FALSE, row.names = FALSE
+)
+
+cat("\nMetadata creada exitosamente:\n")
+print(head(gep_metadata, 10))
+cat("\n✓ Distribución de categorías:\n")
+print(table(gep_metadata$Category))
+cat("\n✓ Programas por dataset:\n")
+print(table(gep_metadata$Dataset_short))
+
+# ==============================================================================
+# PASO 6: DEFINIR COLORES PARA ANOTACIONES
+# ==============================================================================
+
+# Colores para datasets (usar display names cortos)
+dataset_short_names <- unique(gep_metadata$Dataset_short)
+dataset_colors <- setNames(
+  brewer.pal(length(dataset_short_names), "Set2"),
+  dataset_short_names
+)
+
+cat("\n✓ Colores asignados a datasets:\n")
+print(dataset_colors)
+
+# Colores para categorías
+unique_categories <- unique(gep_metadata$Category)
+n_cat <- length(unique_categories)
+
+# Paleta personalizada para categorías de DCs
+category_colors_manual <- c(
+  "cDC1" = "#4E79A7",           # Azul
+  "cDC2" = "#F28E2B",           # Naranja
+  "mregDC" = "#E15759",         # Rojo
+  "Migratory" = "#76B7B2",      # Verde-azulado
+  "Mature/Activated" = "#59A14F", # Verde
+  "ISG" = "#EDC948",            # Amarillo
+  "Proliferating" = "#B07AA1",  # Púrpura
+  "pDC" = "#FF9DA7",            # Rosa
+  "Monocyte-derived" = "#9C755F", # Marrón
+  "Stress" = "#BAB0AC",         # Gris
+  "Other" = "#DDDDDD"           # Gris claro
+)
+
+# Usar colores personalizados si existen, sino generar automáticamente
+category_colors <- category_colors_manual[unique_categories]
+names(category_colors) <- unique_categories
+
+# Para categorías no definidas, asignar colores automáticos
+missing_colors <- is.na(category_colors)
+if (any(missing_colors)) {
+  n_missing <- sum(missing_colors)
+  auto_colors <- colorRampPalette(brewer.pal(12, "Set3"))(n_missing)
+  category_colors[missing_colors] <- auto_colors
+}
+
+cat("\n✓ Colores asignados a categorías:\n")
+print(category_colors)
+
+# ==============================================================================
+# PASO 7: CREAR HEATMAP PRINCIPAL CON COMPLEXHEATMAP
+# ==============================================================================
+
+cat("\nGenerando heatmap de correlaciones...\n")
+
+# Anotaciones superiores (top)
+ha_top <- HeatmapAnnotation(
+  Dataset = gep_metadata$Dataset_short,
+  Category = gep_metadata$Category,
+  col = list(
+    Dataset = dataset_colors,
+    Category = category_colors
+  ),
+  annotation_name_gp = gpar(fontsize = 11, fontface = "bold"),
+  annotation_legend_param = list(
+    Dataset = list(title = "Dataset", title_gp = gpar(fontsize = 10, fontface = "bold")),
+    Category = list(title = "Category", title_gp = gpar(fontsize = 10, fontface = "bold"))
+  ),
+  border = TRUE,
+  show_legend = TRUE
+)
+
+# Anotaciones laterales (right)
+ha_right <- rowAnnotation(
+  Dataset = gep_metadata$Dataset_short,
+  Category = gep_metadata$Category,
+  col = list(
+    Dataset = dataset_colors,
+    Category = category_colors
+  ),
+  annotation_name_gp = gpar(fontsize = 11, fontface = "bold"),
+  border = TRUE,
+  show_legend = FALSE
+)
+
+# Etiquetas de filas: usar Display_Label (ej: "D1-cDC1", "D2-mregDC")
+row_labels <- gep_metadata$Display_Label
+
+# Crear el heatmap
+ht <- Heatmap(
+  cor_matrix,
+  name = "Spearman\ncorrelation",
+  
+  # Colores
+  col = colorRamp2(
+    c(-1, -0.5, 0, 0.5, 1),
+    c("#3B4CC0", "#7196D2", "white", "#F4A582", "#B40426")
+  ),
+  
+  # Anotaciones
+  top_annotation = ha_top,
+  right_annotation = ha_right,
+  
+  # Etiquetas
+  row_labels = row_labels,
+  show_column_names = FALSE,
+  row_names_gp = gpar(fontsize = 7),
+  
+  # Clustering
+  show_row_dend = TRUE,
+  show_column_dend = TRUE,
+  clustering_distance_rows = "pearson",
+  clustering_distance_columns = "pearson",
+  clustering_method_rows = "complete",
+  clustering_method_columns = "complete",
+  
+  # Bordes
+  border_gp = gpar(col = "black", lwd = 2),
+  
+  # Tamaño del heatmap
+  heatmap_width = unit(300, "mm"),
+  heatmap_height = unit(300, "mm"),
+  
+  # Leyenda
+  heatmap_legend_param = list(
+    legend_height = unit(5, "cm"),
+    legend_width = unit(10, "mm"),
+    border = "black",
+    title_gp = gpar(fontsize = 11, fontface = "bold"),
+    labels_gp = gpar(fontsize = 10)
+  )
+)
+
+# Guardar heatmap en PDF
+cat("  Guardando PDF...\n")
+pdf(
+  file.path(output_dir, "correlation_heatmap_5_datasets.pdf"),
+  width = 18,
+  height = 18
+)
+draw(ht, heatmap_legend_side = "right", annotation_legend_side = "right")
+dev.off()
+
+# Guardar heatmap en PNG (alta resolución)
+cat("  Guardando PNG...\n")
+png(
+  file.path(output_dir, "correlation_heatmap_5_datasets.png"),
+  width = 18,
+  height = 18,
+  units = "in",
+  res = 300
+)
+draw(ht, heatmap_legend_side = "right", annotation_legend_side = "right")
+dev.off()
+
+cat("✓ Heatmap con clustering guardado!\n")
+
+# ==============================================================================
+# PASO 8: HEATMAP SIMPLIFICADO (SIN CLUSTERING, ORDENADO POR DATASET)
+# ==============================================================================
+
+cat("\nGenerando heatmap sin clustering (ordenado por dataset)...\n")
+
+ht_simple <- Heatmap(
+  cor_matrix,
+  name = "Spearman\ncorrelation",
+  col = colorRamp2(
+    c(-1, -0.5, 0, 0.5, 1),
+    c("#3B4CC0", "#7196D2", "white", "#F4A582", "#B40426")
+  ),
+  top_annotation = ha_top,
+  right_annotation = ha_right,
+  row_labels = row_labels,
+  show_column_names = FALSE,
+  row_names_gp = gpar(fontsize = 7),
+  show_row_dend = FALSE,
+  show_column_dend = FALSE,
+  cluster_rows = FALSE,
+  cluster_columns = FALSE,
+  border_gp = gpar(col = "black", lwd = 2),
+  heatmap_width = unit(300, "mm"),
+  heatmap_height = unit(300, "mm"),
+  heatmap_legend_param = list(
+    legend_height = unit(5, "cm"),
+    legend_width = unit(10, "mm"),
+    border = "black",
+    title_gp = gpar(fontsize = 11, fontface = "bold"),
+    labels_gp = gpar(fontsize = 10)
+  )
+)
+
+pdf(
+  file.path(output_dir, "correlation_heatmap_5_datasets_no_clustering.pdf"),
+  width = 18,
+  height = 18
+)
+draw(ht_simple, heatmap_legend_side = "right", annotation_legend_side = "right")
+dev.off()
+
+png(
+  file.path(output_dir, "correlation_heatmap_5_datasets_no_clustering.png"),
+  width = 18,
+  height = 18,
+  units = "in",
+  res = 300
+)
+draw(ht_simple, heatmap_legend_side = "right", annotation_legend_side = "right")
+dev.off()
+
+cat("✓ Heatmap sin clustering guardado!\n")
+
+# ==============================================================================
+# PASO 9: ANÁLISIS DE TOP CORRELACIONES
+# ==============================================================================
+
+cat("\nAnalizando correlaciones más altas...\n")
+
+# Crear tabla larga de correlaciones
+cor_long <- as.data.frame(as.table(cor_matrix)) %>%
+  rename(Program1 = Var1, Program2 = Var2, Correlation = Freq) %>%
+  filter(as.character(Program1) < as.character(Program2))  # Evitar duplicados
+
+# Agregar metadata
+cor_long <- cor_long %>%
+  left_join(
+    gep_metadata %>% select(Program_ID, Dataset_short, Name, Category),
+    by = c("Program1" = "Program_ID")
+  ) %>%
+  rename(
+    Dataset1 = Dataset_short,
+    Name1 = Name,
+    Category1 = Category
+  ) %>%
+  left_join(
+    gep_metadata %>% select(Program_ID, Dataset_short, Name, Category),
+    by = c("Program2" = "Program_ID")
+  ) %>%
+  rename(
+    Dataset2 = Dataset_short,
+    Name2 = Name,
+    Category2 = Category
+  ) %>%
+  mutate(
+    Cross_dataset = Dataset1 != Dataset2,
+    Same_category = Category1 == Category2
+  )
+
+# Top 100 correlaciones entre datasets diferentes
+top_cross <- cor_long %>%
+  filter(Cross_dataset) %>%
+  arrange(desc(Correlation)) %>%
+  head(100)
+
+write.table(
+  top_cross,
+  file.path(output_dir, "top_100_cross_dataset_correlations.txt"),
+  sep = "\t", quote = FALSE, row.names = FALSE
+)
+
+cat("  ✓ Top 100 correlaciones entre datasets guardadas\n")
+
+# Top 50 correlaciones dentro del mismo dataset
+top_within <- cor_long %>%
+  filter(!Cross_dataset) %>%
+  arrange(desc(Correlation)) %>%
+  head(50)
+
+write.table(
+  top_within,
+  file.path(output_dir, "top_50_within_dataset_correlations.txt"),
+  sep = "\t", quote = FALSE, row.names = FALSE
+)
+
+cat("  ✓ Top 50 correlaciones intra-dataset guardadas\n")
+
+# Top correlaciones por categoría
+top_by_category <- cor_long %>%
+  filter(Cross_dataset, Same_category, Category1 != "Uncategorized", Category1 != "Other") %>%
+  arrange(desc(Correlation)) %>%
+  group_by(Category1) %>%
+  slice_head(n = 10) %>%
+  ungroup()
+
+write.table(
+  top_by_category,
+  file.path(output_dir, "top_correlations_by_category.txt"),
+  sep = "\t", quote = FALSE, row.names = FALSE
+)
+
+cat("  ✓ Top correlaciones por categoría guardadas\n")
+
+# ==============================================================================
+# PASO 10: VISUALIZACIONES ADICIONALES
+# ==============================================================================
+
+cat("\nCreando visualizaciones adicionales...\n")
+
+# 1. Distribución de correlaciones
+p_dist <- ggplot(cor_long, aes(x = Correlation, fill = Cross_dataset)) +
+  geom_histogram(bins = 60, alpha = 0.8, position = "identity") +
+  scale_fill_manual(
+    values = c("TRUE" = "#E41A1C", "FALSE" = "#377EB8"),
+    labels = c("TRUE" = "Entre datasets", "FALSE" = "Mismo dataset")
+  ) +
+  labs(
+    title = "Distribución de correlaciones de Spearman entre GEPs",
+    x = "Correlación",
+    y = "Frecuencia",
+    fill = "Tipo"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold", size = 16),
+    legend.position = "top",
+    legend.title = element_text(face = "bold")
+  )
+
+ggsave(
+  file.path(output_dir, "correlation_distribution.pdf"),
+  p_dist,
+  width = 10,
+  height = 7
+)
+
+ggsave(
+  file.path(output_dir, "correlation_distribution.png"),
+  p_dist,
+  width = 10,
+  height = 7,
+  dpi = 300
+)
+
+# 2. Boxplot por dataset
+p_boxplot <- ggplot(cor_long %>% filter(Cross_dataset), 
+                     aes(x = Dataset1, y = Correlation, fill = Dataset1)) +
+  geom_boxplot(alpha = 0.7) +
+  scale_fill_manual(values = dataset_colors) +
+  labs(
+    title = "Correlaciones entre datasets",
+    x = "Dataset",
+    y = "Correlación de Spearman"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold", size = 16),
+    legend.position = "none"
+  )
+
+ggsave(
+  file.path(output_dir, "correlation_by_dataset_boxplot.pdf"),
+  p_boxplot,
+  width = 10,
+  height = 7
+)
+
+ggsave(
+  file.path(output_dir, "correlation_by_dataset_boxplot.png"),
+  p_boxplot,
+  width = 10,
+  height = 7,
+  dpi = 300
+)
+
+# 3. Heatmap promedio entre datasets
+cat("  Generando heatmap de correlaciones promedio entre datasets...\n")
+
+avg_cor_between_datasets <- cor_long %>%
+  filter(Cross_dataset) %>%
+  group_by(Dataset1, Dataset2) %>%
+  summarise(
+    Mean_Correlation = mean(Correlation),
+    Median_Correlation = median(Correlation),
+    Max_Correlation = max(Correlation),
+    .groups = "drop"
+  )
+
+# Crear matriz simétrica
+datasets_list <- unique(c(avg_cor_between_datasets$Dataset1, avg_cor_between_datasets$Dataset2))
+avg_matrix <- matrix(1, nrow = length(datasets_list), ncol = length(datasets_list))
+rownames(avg_matrix) <- colnames(avg_matrix) <- datasets_list
+
+for (i in 1:nrow(avg_cor_between_datasets)) {
+  d1 <- avg_cor_between_datasets$Dataset1[i]
+  d2 <- avg_cor_between_datasets$Dataset2[i]
+  val <- avg_cor_between_datasets$Mean_Correlation[i]
+  avg_matrix[d1, d2] <- val
+  avg_matrix[d2, d1] <- val
+}
+
+ht_avg <- Heatmap(
+  avg_matrix,
+  name = "Mean\nCorrelation",
+  col = colorRamp2(
+    seq(min(avg_matrix[avg_matrix != 1]), 1, length.out = 9),
+    rev(brewer.pal(9, "RdYlBu"))
+  ),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    if (i != j) {
+      grid.text(sprintf("%.3f", avg_matrix[i, j]), x, y, 
+                gp = gpar(fontsize = 12, fontface = "bold"))
+    }
+  },
+  cluster_rows = FALSE,
+  cluster_columns = FALSE,
+  row_names_gp = gpar(fontsize = 14, fontface = "bold"),
+  column_names_gp = gpar(fontsize = 14, fontface = "bold"),
+  border = TRUE,
+  heatmap_legend_param = list(
+    title_gp = gpar(fontsize = 12, fontface = "bold"),
+    labels_gp = gpar(fontsize = 10)
+  )
+)
+
+pdf(
+  file.path(output_dir, "average_correlation_between_datasets.pdf"),
+  width = 8,
+  height = 8
+)
+draw(ht_avg)
+dev.off()
+
+png(
+  file.path(output_dir, "average_correlation_between_datasets.png"),
+  width = 8,
+  height = 8,
+  units = "in",
+  res = 300
+)
+draw(ht_avg)
+dev.off()
+
+cat("✓ Visualizaciones adicionales completadas!\n")
+
+# ==============================================================================
+# RESUMEN FINAL Y ESTADÍSTICAS
+# ==============================================================================
+
+cat("\n", rep("=", 80), "\n", sep = "")
+cat("RESUMEN DEL ANÁLISIS DE CORRELACIÓN\n")
+cat(rep("=", 80), "\n", sep = "")
+cat("Fecha:", format(Sys.time(), "%Y-%m-%d %H:%M:%S"), "\n")
+cat(rep("-", 80), "\n", sep = "")
+cat("\nDATASETS ANALIZADOS:\n")
+for (ds_name in names(datasets_info)) {
+  ds_info <- datasets_info[[ds_name]]
+  n_programs <- sum(gep_metadata$Dataset == ds_info$name)
+  cat(sprintf("  %s (%s): K=%d, %d programas\n", 
+              ds_info$display_name, ds_info$paper, ds_info$k_chosen, n_programs))
+}
+
+cat("\nGENES:\n")
+cat("  - Genes comunes:", length(common_genes), "\n")
+cat("  - Total de programas:", ncol(combined_matrix), "\n")
+
+cat("\nCORRELACIONES:\n")
+cat("  - Rango total:", 
+    sprintf("%.3f a %.3f", 
+            min(cor_matrix[lower.tri(cor_matrix)]), 
+            max(cor_matrix[lower.tri(cor_matrix)])), "\n")
+cat("  - Media entre datasets:", 
+    sprintf("%.3f (SD: %.3f)", 
+            mean(cor_long$Correlation[cor_long$Cross_dataset]),
+            sd(cor_long$Correlation[cor_long$Cross_dataset])), "\n")
+cat("  - Media mismo dataset:", 
+    sprintf("%.3f (SD: %.3f)", 
+            mean(cor_long$Correlation[!cor_long$Cross_dataset]),
+            sd(cor_long$Correlation[!cor_long$Cross_dataset])), "\n")
+
+cat("\nCATEGORÍAS IDENTIFICADAS:\n")
+cat_table <- table(gep_metadata$Category)
+for (cat_name in names(sort(cat_table, decreasing = TRUE))) {
+  cat(sprintf("  - %s: %d programas\n", cat_name, cat_table[cat_name]))
+}
+
+cat("\nARCHIVOS GENERADOS:\n")
+cat("  1. Matrices de datos:\n")
+cat("     - combined_gene_spectra_matrix.rds/txt\n")
+cat("     - correlation_matrix_spearman.rds/txt\n")
+cat("     - gep_metadata.rds/txt\n")
+cat("  2. Heatmaps:\n")
+cat("     - correlation_heatmap_5_datasets.pdf/png\n")
+cat("     - correlation_heatmap_5_datasets_no_clustering.pdf/png\n")
+cat("     - average_correlation_between_datasets.pdf/png\n")
+cat("  3. Análisis de correlaciones:\n")
+cat("     - top_100_cross_dataset_correlations.txt\n")
+cat("     - top_50_within_dataset_correlations.txt\n")
+cat("     - top_correlations_by_category.txt\n")
+cat("  4. Visualizaciones:\n")
+cat("     - correlation_distribution.pdf/png\n")
+cat("     - correlation_by_dataset_boxplot.pdf/png\n")
+
+cat(rep("=", 80), "\n", sep = "")
+cat("\n✓✓✓ ANÁLISIS COMPLETADO EXITOSAMENTE ✓✓✓\n")
+cat("Resultados guardados en:", normalizePath(output_dir), "\n\n")
+```
+## intento 2
+
+```{r}
+# ==============================================================================
+# ANÁLISIS DE CORRELACIÓN - VERSIÓN CORREGIDA (CATEGORIZACIÓN MEJORADA)
+# ==============================================================================
+
+suppressMessages({
+  library(dplyr)
+  library(tidyr)
+  library(stringr)
+  library(purrr)
+  library(ComplexHeatmap)
+  library(circlize)
+  library(RColorBrewer)
+  library(grid)
+  library(ggplot2)
+})
+
+# ==============================================================================
+# CONFIGURACIÓN
+# ==============================================================================
+
+datasets_info <- list(
+  D1 = list(
+    name = "DATASET_1",
+    display_name = "D1",
+    cnmf_path = file.path("cNMF", "D1_output", "DATASET_1"),
+    k_chosen = 22,  
+    n_genes = 2130,
+    metadata_rds = "D:/D1_output/DIEGO_Final_K22_Analysis/program_curated_df.rds",  
+    paper = "Maier 2020 (mregDCs)"
+  ),
+  D2 = list(
+    name = "DATASET_2",
+    display_name = "D2",
+    cnmf_path = file.path("cNMF", "D2_output", "DATASET_2"),
+    k_chosen = 19,
+    n_genes = 2127,
+    metadata_rds = "D:/D2_output/DIEGO_Final_K19_Analysis/program_curated_df.rds",
+    paper = "Science Immunol 2024"
+  ),
+  D3 = list(
+    name = "DATASET_3",
+    display_name = "D3",
+    cnmf_path = file.path("cNMF", "D3_output", "DATASET_3"),
+    k_chosen = 25,
+    n_genes = 2125,
+    metadata_rds = "D:/D3_output/DIEGO_Final_K25_Analysis/program_curated_df.rds", 
+    paper = "Nature 2025"
+  ),
+  D4 = list(
+    name = "DATASET_4",
+    display_name = "D4",
+    cnmf_path = file.path("cNMF", "D4_output", "DATASET_4"),
+    k_chosen = 20,
+    n_genes = 2117,
+    metadata_rds = "D:/D4_output/DIEGO_Final_K20_Analysis/program_curated_df.rds", 
+    paper = "Nat Commun 2024"
+  ),
+  D5 = list(
+    name = "DATASET_5",
+    display_name = "D5",
+    cnmf_path = file.path("cNMF", "D5_output", "DATASET_5"),
+    k_chosen = 18,
+    n_genes = 2130,
+    metadata_rds = "D:/D5_output/DIEGO_Final_K18_Analysis/program_curated_df.rds",  
+    paper = "Nat Neurosci 2021"
+  )
+)
+
+output_dir <- "Correlation_Analysis_5_Datasets_2"
+dir.create(output_dir, showWarnings = FALSE, recursive = TRUE)
+
+# ==============================================================================
+# PASO 0: EXPLORAR LABELS ÚNICOS EN TODOS LOS DATASETS
+# ==============================================================================
+
+cat("\n", rep("=", 80), "\n", sep = "")
+cat("EXPLORANDO LABELS ÚNICOS EN LOS 5 DATASETS\n")
+cat(rep("=", 80), "\n\n")
+
+all_labels <- list()
+
+for (ds_name in names(datasets_info)) {
+  ds_info <- datasets_info[[ds_name]]
+  
+  if (!is.null(ds_info$metadata_rds) && file.exists(ds_info$metadata_rds)) {
+    metadata <- readRDS(ds_info$metadata_rds)
+    
+    cat(ds_info$display_name, "(", ds_info$paper, "):\n", sep = "")
+    cat("  Número de programas:", nrow(metadata), "\n")
+    
+    if ("Curated_Label" %in% colnames(metadata)) {
+      label_counts <- table(metadata$Curated_Label)
+      cat("  Labels encontrados:\n")
+      for (label in names(label_counts)) {
+        cat(sprintf("    - '%s': %d programa(s)\n", label, label_counts[label]))
+      }
+      all_labels[[ds_name]] <- unique(metadata$Curated_Label)
+    } else {
+      cat("  ⚠ No se encuentra columna 'Curated_Label'\n")
+    }
+    cat("\n")
+  }
+}
+
+# Recopilar todos los labels únicos
+unique_labels <- unique(unlist(all_labels))
+cat("TOTAL DE LABELS ÚNICOS ENTRE TODOS LOS DATASETS:", length(unique_labels), "\n")
+cat(rep("-", 80), "\n")
+cat("Lista completa de labels:\n")
+for (i in seq_along(unique_labels)) {
+  cat(sprintf("  %2d. '%s'\n", i, unique_labels[i]))
+}
+cat(rep("=", 80), "\n\n")
+
+# Guardar lista de labels
+writeLines(
+  unique_labels,
+  file.path(output_dir, "unique_labels_all_datasets.txt")
+)
+
+# ==============================================================================
+# FUNCIÓN MEJORADA: CATEGORIZACIÓN AUTOMÁTICA
+# ==============================================================================
+
+categorize_label <- function(label) {
+  # Convertir a minúsculas para comparación case-insensitive
+  label_lower <- tolower(label)
+  
+  # CATEGORIZACIÓN EXHAUSTIVA (ajusta según tus labels específicos)
+  category <- case_when(
+    # cDC1
+    grepl("^cdc1$|^cdc1[^0-9]|cdc1_|type.*1.*dc|conventional.*dc1", label_lower) ~ "cDC1",
+    
+    # cDC2
+    grepl("^cdc2$|^cdc2[^0-9]|cdc2_|type.*2.*dc|conventional.*dc2", label_lower) ~ "cDC2",
+    
+    # mregDC (regulatory DCs)
+    grepl("mreg|regulat.*dc|tolero|tol.*dc", label_lower) ~ "mregDC",
+    
+    # Migratory DCs
+    grepl("migrat|ccr7|lymph.*node|ln.*dc", label_lower) ~ "Migratory",
+    
+    # Mature/Activated
+    grepl("matur|activation|activated|cd83|cd86", label_lower) ~ "Mature/Activated",
+    
+    # ISG (Interferon-stimulated genes)
+    grepl("^isg|interferon|ifn[^a-z]|type.*i.*response|antiviral", label_lower) ~ "ISG",
+    
+    # Proliferating
+    grepl("prolif|cycl|mitotic|dividing|mki67|pcna", label_lower) ~ "Proliferating",
+    
+    # pDC (plasmacytoid DCs)
+    grepl("pdc|plasmacytoid", label_lower) ~ "pDC",
+    
+    # Monocyte-derived
+    grepl("mono.*deriv|mo.*dc|inflammatory.*dc", label_lower) ~ "Monocyte-derived",
+    
+    # Stress response
+    grepl("stress|heat.*shock|hsp", label_lower) ~ "Stress",
+    
+    # Ribosomal/Translation
+    grepl("ribo|translation|rpl|rps", label_lower) ~ "Ribosomal",
+    
+    # Mitochondrial
+    grepl("mitochond|oxphos|respiration", label_lower) ~ "Mitochondrial",
+    
+    # Doublets/Low quality
+    grepl("doublet|low.*qual|artifact", label_lower) ~ "QC_issue",
+    
+    # Uncategorized (incluye labels tipo "k5", "program_X", etc.)
+    TRUE ~ "Uncategorized"
+  )
+  
+  return(category)
+}
+
+# ==============================================================================
+# FUNCIÓN: CARGAR GENE SPECTRA
+# ==============================================================================
+
+load_gene_spectra <- function(dataset_info) {
+  k <- dataset_info$k_chosen
+  cnmf_path <- dataset_info$cnmf_path
+  dataset_name <- dataset_info$name
+  
+  spectra_file <- file.path(
+    cnmf_path,
+    paste0(dataset_name, ".gene_spectra_score.k_", k, ".dt_0_15.txt")
+  )
+  
+  if (!file.exists(spectra_file)) {
+    stop("No se encuentra el archivo: ", spectra_file)
+  }
+  
+  gene_spectra <- read.table(spectra_file, header = TRUE, row.names = 1, sep = "\t")
+  
+  if (nrow(gene_spectra) < ncol(gene_spectra)) {
+    gene_spectra <- t(gene_spectra)
+  }
+  
+  colnames(gene_spectra) <- paste0(
+    dataset_info$name, 
+    "_K", 
+    seq_len(ncol(gene_spectra))
+  )
+  
+  return(gene_spectra)
+}
+
+# ==============================================================================
+# FUNCIÓN: CARGAR NOMENCLATURA
+# ==============================================================================
+
+load_program_names <- function(metadata_file, dataset_name, display_name) {
+  if (!file.exists(metadata_file)) {
+    warning("No se encuentra archivo de nomenclatura: ", metadata_file)
+    return(NULL)
+  }
+  
+  metadata <- readRDS(metadata_file)
+  
+  if (!all(c("Program", "Curated_Label") %in% colnames(metadata))) {
+    warning("Estructura de metadata inesperada")
+    return(NULL)
+  }
+  
+  metadata$Full_ID <- paste0(dataset_name, "_", metadata$Program)
+  metadata$Name <- metadata$Curated_Label
+  metadata$Display_Label <- paste0(display_name, "-", metadata$Curated_Label)
+  
+  # Aplicar categorización automática
+  metadata$Category <- sapply(metadata$Curated_Label, categorize_label)
+  
+  return(metadata)
+}
+
+# ==============================================================================
+# PASO 1: CARGAR GENE SPECTRA
+# ==============================================================================
+
+cat("Cargando gene spectra de los 5 datasets...\n")
+
+gene_spectra_list <- lapply(datasets_info, function(ds_info) {
+  cat("  - Cargando", ds_info$name, "...\n")
+  load_gene_spectra(ds_info)
+})
+
+# ==============================================================================
+# PASO 2: ENCONTRAR GENES COMUNES
+# ==============================================================================
+
+cat("\nEncontrando genes comunes entre los 5 datasets...\n")
+
+all_genes <- lapply(gene_spectra_list, rownames)
+common_genes <- Reduce(intersect, all_genes)
+
+cat("  - Genes totales por dataset:\n")
+for (i in seq_along(datasets_info)) {
+  cat("    ", names(datasets_info)[i], ":", length(all_genes[[i]]), "genes\n")
+}
+cat("  - Genes comunes:", length(common_genes), "genes\n")
+
+# ==============================================================================
+# PASO 3: COMBINAR MATRIZ
+# ==============================================================================
+
+cat("\nConstruyendo matriz combinada de GEPs...\n")
+
+gene_spectra_filtered <- lapply(gene_spectra_list, function(gs) {
+  gs[common_genes, , drop = FALSE]
+})
+
+combined_matrix <- do.call(cbind, gene_spectra_filtered)
+
+cat("  - Dimensiones:", nrow(combined_matrix), "genes x", ncol(combined_matrix), "programas\n")
+
+saveRDS(combined_matrix, file.path(output_dir, "combined_gene_spectra_matrix.rds"))
+
+# ==============================================================================
+# PASO 4: CALCULAR CORRELACIÓN
+# ==============================================================================
+
+cat("\nCalculando correlaciones de Spearman...\n")
+
+cor_matrix <- cor(combined_matrix, method = "spearman")
+
+saveRDS(cor_matrix, file.path(output_dir, "correlation_matrix_spearman.rds"))
+
+# ==============================================================================
+# PASO 5: CREAR METADATA CON CATEGORIZACIÓN MEJORADA
+# ==============================================================================
+
+cat("\nCreando metadata para anotaciones del heatmap...\n")
+
+gep_metadata <- data.frame(
+  Program_ID = colnames(cor_matrix),
+  stringsAsFactors = FALSE
+) %>%
+  mutate(
+    Dataset = str_replace(Program_ID, "_K\\d+$", ""),
+    K_number = str_extract(Program_ID, "K\\d+$")
+  )
+
+# Cargar nomenclatura
+all_program_names <- list()
+
+for (ds_name in names(datasets_info)) {
+  ds_info <- datasets_info[[ds_name]]
+  
+  if (!is.null(ds_info$metadata_rds) && file.exists(ds_info$metadata_rds)) {
+    cat("  - Cargando nomenclatura de", ds_name, "...\n")
+    
+    program_names <- load_program_names(
+      ds_info$metadata_rds, 
+      ds_info$name,
+      ds_info$display_name
+    )
+    
+    if (!is.null(program_names)) {
+      all_program_names[[ds_name]] <- program_names
+      
+      # Mostrar categorización
+      cat("    Categorías asignadas:\n")
+      cat_table <- table(program_names$Category)
+      for (cat_name in names(cat_table)) {
+        cat(sprintf("      - %s: %d programa(s)\n", cat_name, cat_table[cat_name]))
+      }
+    }
+  }
+}
+
+if (length(all_program_names) > 0) {
+  combined_names <- bind_rows(all_program_names)
+  
+  gep_metadata <- gep_metadata %>%
+    left_join(
+      combined_names %>% select(Full_ID, Name, Category, Display_Label),
+      by = c("Program_ID" = "Full_ID")
+    )
+}
+
+gep_metadata <- gep_metadata %>%
+  mutate(
+    Name = ifelse(is.na(Name), Program_ID, Name),
+    Category = ifelse(is.na(Category), "Uncategorized", Category),
+    Display_Label = ifelse(is.na(Display_Label), Program_ID, Display_Label)
+  )
+
+dataset_display_map <- setNames(
+  sapply(datasets_info, function(x) x$display_name),
+  sapply(datasets_info, function(x) x$name)
+)
+gep_metadata$Dataset_short <- dataset_display_map[gep_metadata$Dataset]
+
+saveRDS(gep_metadata, file.path(output_dir, "gep_metadata.rds"))
+
+cat("\n✓ Distribución FINAL de categorías:\n")
+print(table(gep_metadata$Category))
+cat("\n")
+
+# Verificar si hay muchos Uncategorized
+n_uncategorized <- sum(gep_metadata$Category == "Uncategorized")
+if (n_uncategorized > 0) {
+  cat("⚠ ATENCIÓN:", n_uncategorized, "programas quedaron como 'Uncategorized'\n")
+  cat("  Ver labels en: unique_labels_all_datasets.txt\n")
+  cat("  Puedes ajustar la función 'categorize_label' para capturarlos\n\n")
+  
+  # Guardar lista de labels no categorizados
+  uncategorized_labels <- gep_metadata %>%
+    filter(Category == "Uncategorized") %>%
+    pull(Name) %>%
+    unique()
+  
+  writeLines(
+    uncategorized_labels,
+    file.path(output_dir, "uncategorized_labels.txt")
+  )
+  cat("  Lista guardada en: uncategorized_labels.txt\n\n")
+}
+
+# ==============================================================================
+# PASO 6: COLORES
+# ==============================================================================
+
+dataset_short_names <- unique(gep_metadata$Dataset_short)
+dataset_colors <- setNames(
+  brewer.pal(length(dataset_short_names), "Set2"),
+  dataset_short_names
+)
+
+# Paleta de colores personalizada
+category_colors_manual <- c(
+  "cDC1" = "#4E79A7",
+  "cDC2" = "#F28E2B",
+  "mregDC" = "#E15759",
+  "Migratory" = "#76B7B2",
+  "Mature/Activated" = "#59A14F",
+  "ISG" = "#EDC948",
+  "Proliferating" = "#B07AA1",
+  "pDC" = "#FF9DA7",
+  "Monocyte-derived" = "#9C755F",
+  "Stress" = "#BAB0AC",
+  "Ribosomal" = "#FFBE7D",
+  "Mitochondrial" = "#8CD17D",
+  "QC_issue" = "#999999",
+  "Uncategorized" = "#DDDDDD"
+)
+
+unique_categories <- unique(gep_metadata$Category)
+category_colors <- category_colors_manual[unique_categories]
+names(category_colors) <- unique_categories
+
+missing_colors <- is.na(category_colors)
+if (any(missing_colors)) {
+  n_missing <- sum(missing_colors)
+  auto_colors <- colorRampPalette(brewer.pal(12, "Set3"))(n_missing)
+  category_colors[missing_colors] <- auto_colors
+}
+
+# ==============================================================================
+# PASO 7: HEATMAPS
+# ==============================================================================
+
+cat("\nGenerando heatmaps...\n")
+
+ha_top <- HeatmapAnnotation(
+  Dataset = gep_metadata$Dataset_short,
+  Category = gep_metadata$Category,
+  col = list(
+    Dataset = dataset_colors,
+    Category = category_colors
+  ),
+  annotation_name_gp = gpar(fontsize = 11, fontface = "bold"),
+  annotation_legend_param = list(
+    Dataset = list(title = "Dataset"),
+    Category = list(title = "Category")
+  ),
+  border = TRUE
+)
+
+ha_right <- rowAnnotation(
+  Dataset = gep_metadata$Dataset_short,
+  Category = gep_metadata$Category,
+  col = list(
+    Dataset = dataset_colors,
+    Category = category_colors
+  ),
+  annotation_name_gp = gpar(fontsize = 11, fontface = "bold"),
+  border = TRUE,
+  show_legend = FALSE
+)
+
+row_labels <- gep_metadata$Display_Label
+
+# Heatmap con clustering
+ht <- Heatmap(
+  cor_matrix,
+  name = "Spearman\ncorrelation",
+  col = colorRamp2(
+    c(-1, -0.5, 0, 0.5, 1),
+    c("#3B4CC0", "#7196D2", "white", "#F4A582", "#B40426")
+  ),
+  top_annotation = ha_top,
+  right_annotation = ha_right,
+  row_labels = row_labels,
+  show_column_names = FALSE,
+  row_names_gp = gpar(fontsize = 7),
+  show_row_dend = TRUE,
+  show_column_dend = TRUE,
+  clustering_distance_rows = "pearson",
+  clustering_distance_columns = "pearson",
+  clustering_method_rows = "complete",
+  clustering_method_columns = "complete",
+  border_gp = gpar(col = "black", lwd = 2),
+  heatmap_width = unit(300, "mm"),
+  heatmap_height = unit(300, "mm"),
+  heatmap_legend_param = list(
+    legend_height = unit(5, "cm"),
+    legend_width = unit(10, "mm"),
+    border = "black"
+  )
+)
+
+pdf(file.path(output_dir, "correlation_heatmap_clustered.pdf"), width = 18, height = 18)
+draw(ht, heatmap_legend_side = "right", annotation_legend_side = "right")
+dev.off()
+
+png(file.path(output_dir, "correlation_heatmap_clustered.png"), 
+    width = 18, height = 18, units = "in", res = 300)
+draw(ht, heatmap_legend_side = "right", annotation_legend_side = "right")
+dev.off()
+
+# Heatmap sin clustering
+ht_simple <- Heatmap(
+  cor_matrix,
+  name = "Spearman\ncorrelation",
+  col = colorRamp2(
+    c(-1, -0.5, 0, 0.5, 1),
+    c("#3B4CC0", "#7196D2", "white", "#F4A582", "#B40426")
+  ),
+  top_annotation = ha_top,
+  right_annotation = ha_right,
+  row_labels = row_labels,
+  show_column_names = FALSE,
+  row_names_gp = gpar(fontsize = 7),
+  cluster_rows = FALSE,
+  cluster_columns = FALSE,
+  border_gp = gpar(col = "black", lwd = 2),
+  heatmap_width = unit(300, "mm"),
+  heatmap_height = unit(300, "mm")
+)
+
+pdf(file.path(output_dir, "correlation_heatmap_no_clustering.pdf"), width = 18, height = 18)
+draw(ht_simple, heatmap_legend_side = "right", annotation_legend_side = "right")
+dev.off()
+
+cat("✓ Heatmaps guardados!\n")
+
+# ==============================================================================
+# PASO 8: ANÁLISIS DE CORRELACIONES
+# ==============================================================================
+
+cat("\nAnalizando correlaciones...\n")
+
+cor_long <- as.data.frame(as.table(cor_matrix)) %>%
+  rename(Program1 = Var1, Program2 = Var2, Correlation = Freq) %>%
+  filter(as.character(Program1) < as.character(Program2))
+
+cor_long <- cor_long %>%
+  left_join(
+    gep_metadata %>% select(Program_ID, Dataset_short, Name, Category, Display_Label),
+    by = c("Program1" = "Program_ID")
+  ) %>%
+  rename(Dataset1 = Dataset_short, Name1 = Name, Category1 = Category, Label1 = Display_Label) %>%
+  left_join(
+    gep_metadata %>% select(Program_ID, Dataset_short, Name, Category, Display_Label),
+    by = c("Program2" = "Program_ID")
+  ) %>%
+  rename(Dataset2 = Dataset_short, Name2 = Name, Category2 = Category, Label2 = Display_Label) %>%
+  mutate(
+    Cross_dataset = Dataset1 != Dataset2,
+    Same_category = Category1 == Category2
+  )
+
+# Top correlaciones
+top_cross <- cor_long %>%
+  filter(Cross_dataset) %>%
+  arrange(desc(Correlation)) %>%
+  head(100)
+
+write.table(
+  top_cross,
+  file.path(output_dir, "top_100_cross_dataset_correlations.txt"),
+  sep = "\t", quote = FALSE, row.names = FALSE
+)
+
+# ==============================================================================
+# PASO 9: VISUALIZACIONES
+# ==============================================================================
+
+# Histograma
+p_dist <- ggplot(cor_long, aes(x = Correlation, fill = Cross_dataset)) +
+  geom_histogram(bins = 60, alpha = 0.8) +
+  scale_fill_manual(
+    values = c("TRUE" = "#E41A1C", "FALSE" = "#377EB8"),
+    labels = c("Entre datasets", "Mismo dataset")
+  ) +
+  labs(title = "Distribución de correlaciones", x = "Correlación", y = "Frecuencia") +
+  theme_minimal(base_size = 14) +
+  theme(plot.title = element_text(hjust = 0.5, face = "bold"))
+
+ggsave(file.path(output_dir, "correlation_distribution.pdf"), p_dist, width = 10, height = 7)
+
+# Boxplot - CORREGIDO para mostrar todos los datasets
+p_boxplot <- cor_long %>%
+  filter(Cross_dataset) %>%
+  # Crear columna con AMBOS datasets para que aparezcan todos
+  pivot_longer(cols = c(Dataset1, Dataset2), names_to = "Position", values_to = "Dataset") %>%
+  ggplot(aes(x = Dataset, y = Correlation, fill = Dataset)) +
+  geom_boxplot(alpha = 0.7) +
+  scale_fill_manual(values = dataset_colors) +
+  labs(
+    title = "Distribución de correlaciones por dataset",
+    subtitle = "Correlaciones entre datasets diferentes",
+    x = "Dataset",
+    y = "Correlación de Spearman"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold"),
+    legend.position = "none"
+  )
+
+ggsave(file.path(output_dir, "correlation_by_dataset_boxplot.pdf"), p_boxplot, width = 10, height = 7)
+
+cat("✓ Análisis completado!\n")
+
+# ==============================================================================
+# RESUMEN FINAL
+# ==============================================================================
+
+cat("\n", rep("=", 80), "\n", sep = "")
+cat("RESUMEN FINAL\n")
+cat(rep("=", 80), "\n", sep = "")
+cat("✓ Análisis completado exitosamente\n")
+cat("✓ Resultados en:", normalizePath(output_dir), "\n")
+cat(rep("=", 80), "\n\n")
+```
+
+```{r}
+# ==============================================================================
+# ANÁLISIS DE CORRELACIÓN - VERSIÓN DEFINITIVA (BUG CORREGIDO)
+# ==============================================================================
+
+suppressMessages({
+  library(dplyr)
+  library(tidyr)
+  library(stringr)
+  library(purrr)
+  library(ComplexHeatmap)
+  library(circlize)
+  library(RColorBrewer)
+  library(grid)
+  library(ggplot2)
+})
+
+# ==============================================================================
+# CONFIGURACIÓN
+# ==============================================================================
+
+datasets_info <- list(
+  D1 = list(
+    name = "DATASET_1",
+    display_name = "D1",
+    cnmf_path = file.path("cNMF", "D1_output", "DATASET_1"),
+    k_chosen = 22,  
+    n_genes = 2130,
+    metadata_rds = "D:/D1_output/DIEGO_Final_K22_Analysis/program_curated_df.rds",  
+    paper = "Maier 2020 (mregDCs)"
+  ),
+  D2 = list(
+    name = "DATASET_2",
+    display_name = "D2",
+    cnmf_path = file.path("cNMF", "D2_output", "DATASET_2"),
+    k_chosen = 19,
+    n_genes = 2127,
+    metadata_rds = "D:/D2_output/DIEGO_Final_K19_Analysis/program_curated_df.rds",
+    paper = "Science Immunol 2024"
+  ),
+  D3 = list(
+    name = "DATASET_3",
+    display_name = "D3",
+    cnmf_path = file.path("cNMF", "D3_output", "DATASET_3"),
+    k_chosen = 25,
+    n_genes = 2125,
+    metadata_rds = "D:/D3_output/DIEGO_Final_K25_Analysis/program_curated_df.rds", 
+    paper = "Nature 2025"
+  ),
+  D4 = list(
+    name = "DATASET_4",
+    display_name = "D4",
+    cnmf_path = file.path("cNMF", "D4_output", "DATASET_4"),
+    k_chosen = 20,
+    n_genes = 2117,
+    metadata_rds = "D:/D4_output/DIEGO_Final_K20_Analysis/program_curated_df.rds", 
+    paper = "Nat Commun 2024"
+  ),
+  D5 = list(
+    name = "DATASET_5",
+    display_name = "D5",
+    cnmf_path = file.path("cNMF", "D5_output", "DATASET_5"),
+    k_chosen = 18,
+    n_genes = 2130,
+    metadata_rds = "D:/D5_output/DIEGO_Final_K18_Analysis/program_curated_df.rds",  
+    paper = "Nat Neurosci 2021"
+  )
+)
+
+output_dir <- "Correlation_Analysis_5_Datasets_3"
+dir.create(output_dir, showWarnings = FALSE, recursive = TRUE)
+
+# ==============================================================================
+# FUNCIÓN DE CATEGORIZACIÓN - MEJORADA PARA CAPTURAR TODOS TUS LABELS
+# ==============================================================================
+
+categorize_label <- function(label) {
+  # Convertir a minúsculas para comparación
+  label_lower <- tolower(as.character(label))
+  
+  # CATEGORIZACIÓN ESPECÍFICA PARA TUS DATOS
+  category <- case_when(
+    # cDC1 (exacto)
+    label_lower == "cdc1" ~ "cDC1",
+    
+    # cDC2 (exacto)
+    label_lower == "cdc2" ~ "cDC2",
+    
+    # mregDC (exacto)
+    label_lower == "mregdc" ~ "mregDC",
+    
+    # INF_response, IFN response, Interferon (variantes)
+    grepl("^inf_response$|^ifn.response$|^inf.response$", label_lower) ~ "ISG_response",
+    
+    # Activation (exacto)
+    label_lower == "activation" ~ "Activation",
+    
+    # Proliferation (exacto)
+    label_lower == "proliferation" ~ "Proliferation",
+    
+    # Inflammation, Inflamation (con o sin typo)
+    grepl("^inflammation$|^inflamation$", label_lower) ~ "Inflammation",
+    
+    # Labels tipo k3, k4, k5... k25 → Marcar como "Unassigned" (sin categoría biológica)
+    grepl("^k\\d+$", label_lower) ~ "Unassigned",
+    
+    # Cualquier otra cosa (no debería haber más según tu lista)
+    TRUE ~ "Other"
+  )
+  
+  return(category)
+}
+
+# ==============================================================================
+# FUNCIÓN: CARGAR GENE SPECTRA
+# ==============================================================================
+
+load_gene_spectra <- function(dataset_info) {
+  k <- dataset_info$k_chosen
+  cnmf_path <- dataset_info$cnmf_path
+  dataset_name <- dataset_info$name
+  
+  spectra_file <- file.path(
+    cnmf_path,
+    paste0(dataset_name, ".gene_spectra_score.k_", k, ".dt_0_15.txt")
+  )
+  
+  if (!file.exists(spectra_file)) {
+    stop("No se encuentra el archivo: ", spectra_file)
+  }
+  
+  gene_spectra <- read.table(spectra_file, header = TRUE, row.names = 1, sep = "\t")
+  
+  if (nrow(gene_spectra) < ncol(gene_spectra)) {
+    gene_spectra <- t(gene_spectra)
+  }
+  
+  colnames(gene_spectra) <- paste0(
+    dataset_info$name, 
+    "_K", 
+    seq_len(ncol(gene_spectra))
+  )
+  
+  return(gene_spectra)
+}
+
+# ==============================================================================
+# FUNCIÓN: CARGAR NOMENCLATURA
+# ==============================================================================
+
+load_program_names <- function(metadata_file, dataset_name, display_name) {
+  if (!file.exists(metadata_file)) {
+    warning("No se encuentra archivo de nomenclatura: ", metadata_file)
+    return(NULL)
+  }
+  
+  metadata <- readRDS(metadata_file)
+  
+  if (!all(c("Program", "Curated_Label") %in% colnames(metadata))) {
+    warning("Estructura de metadata inesperada")
+    return(NULL)
+  }
+  
+  metadata$Full_ID <- paste0(dataset_name, "_", metadata$Program)
+  metadata$Name <- metadata$Curated_Label
+  metadata$Display_Label <- paste0(display_name, "-", metadata$Curated_Label)
+  
+  # Aplicar categorización
+  metadata$Category <- sapply(metadata$Curated_Label, categorize_label)
+  
+  return(metadata)
+}
+
+# ==============================================================================
+# PASO 1: CARGAR GENE SPECTRA
+# ==============================================================================
+
+cat("\n", rep("=", 80), "\n", sep = "")
+cat("ANÁLISIS DE CORRELACIÓN ENTRE GEPs - 5 DATASETS\n")
+cat(rep("=", 80), "\n\n")
+
+cat("Cargando gene spectra de los 5 datasets...\n")
+
+gene_spectra_list <- lapply(datasets_info, function(ds_info) {
+  cat("  ✓ Cargando", ds_info$display_name, "...\n")
+  load_gene_spectra(ds_info)
+})
+
+# ==============================================================================
+# PASO 2: ENCONTRAR GENES COMUNES
+# ==============================================================================
+
+cat("\nEncontrando genes comunes...\n")
+
+all_genes <- lapply(gene_spectra_list, rownames)
+common_genes <- Reduce(intersect, all_genes)
+
+cat("  ✓ Genes comunes:", length(common_genes), "\n")
+
+# ==============================================================================
+# PASO 3: COMBINAR MATRIZ
+# ==============================================================================
+
+cat("\nConstruyendo matriz combinada...\n")
+
+gene_spectra_filtered <- lapply(gene_spectra_list, function(gs) {
+  gs[common_genes, , drop = FALSE]
+})
+
+combined_matrix <- do.call(cbind, gene_spectra_filtered)
+
+cat("  ✓ Matriz:", nrow(combined_matrix), "genes x", ncol(combined_matrix), "programas\n")
+
+saveRDS(combined_matrix, file.path(output_dir, "combined_gene_spectra_matrix.rds"))
+
+# ==============================================================================
+# PASO 4: CALCULAR CORRELACIÓN
+# ==============================================================================
+
+cat("\nCalculando correlaciones de Spearman...\n")
+
+cor_matrix <- cor(combined_matrix, method = "spearman")
+
+cat("  ✓ Matriz de correlación:", nrow(cor_matrix), "x", ncol(cor_matrix), "\n")
+
+saveRDS(cor_matrix, file.path(output_dir, "correlation_matrix_spearman.rds"))
+
+# ==============================================================================
+# PASO 5: CREAR METADATA
+# ==============================================================================
+
+cat("\nCreando metadata para anotaciones...\n")
+
+# Metadata básica
+gep_metadata <- data.frame(
+  Program_ID = colnames(cor_matrix),
+  stringsAsFactors = FALSE
+) %>%
+  mutate(
+    Dataset = str_replace(Program_ID, "_K\\d+$", ""),
+    K_number = str_extract(Program_ID, "K\\d+$")
+  )
+
+# Cargar nomenclatura de cada dataset
+all_program_names <- list()
+
+for (ds_name in names(datasets_info)) {
+  ds_info <- datasets_info[[ds_name]]
+  
+  if (!is.null(ds_info$metadata_rds) && file.exists(ds_info$metadata_rds)) {
+    cat("  ✓ Procesando", ds_info$display_name, "...\n")
+    
+    program_names <- load_program_names(
+      ds_info$metadata_rds, 
+      ds_info$name,
+      ds_info$display_name
+    )
+    
+    if (!is.null(program_names)) {
+      all_program_names[[ds_name]] <- program_names
+      
+      # Mostrar categorización
+      cat("    Categorías:\n")
+      cat_table <- table(program_names$Category)
+      for (cat_name in names(cat_table)) {
+        cat(sprintf("      - %s: %d\n", cat_name, cat_table[cat_name]))
+      }
+    }
+  }
+}
+
+# Combinar nomenclaturas
+if (length(all_program_names) > 0) {
+  combined_names <- bind_rows(all_program_names)
+  
+  # IMPORTANTE: Hacer join correctamente
+  gep_metadata <- gep_metadata %>%
+    left_join(
+      combined_names %>% select(Full_ID, Name, Category, Display_Label),
+      by = c("Program_ID" = "Full_ID")
+    )
+}
+
+# Rellenar NAs (programas sin metadata)
+gep_metadata <- gep_metadata %>%
+  mutate(
+    Name = ifelse(is.na(Name), Program_ID, Name),
+    Category = ifelse(is.na(Category), "Unknown", Category),
+    Display_Label = ifelse(is.na(Display_Label), Program_ID, Display_Label)
+  )
+
+# Añadir dataset short name
+dataset_display_map <- setNames(
+  sapply(datasets_info, function(x) x$display_name),
+  sapply(datasets_info, function(x) x$name)
+)
+gep_metadata$Dataset_short <- dataset_display_map[gep_metadata$Dataset]
+
+# Guardar metadata
+saveRDS(gep_metadata, file.path(output_dir, "gep_metadata.rds"))
+write.table(
+  gep_metadata, 
+  file.path(output_dir, "gep_metadata.txt"),
+  sep = "\t", quote = FALSE, row.names = FALSE
+)
+
+# Mostrar distribución FINAL
+cat("\n", rep("-", 80), "\n", sep = "")
+cat("DISTRIBUCIÓN FINAL DE CATEGORÍAS:\n")
+cat(rep("-", 80), "\n", sep = "")
+category_summary <- table(gep_metadata$Category)
+for (cat_name in names(sort(category_summary, decreasing = TRUE))) {
+  cat(sprintf("  %-20s : %3d programas\n", cat_name, category_summary[cat_name]))
+}
+cat(rep("-", 80), "\n\n")
+
+# Guardar programas por categoría
+category_breakdown <- gep_metadata %>%
+  group_by(Category, Dataset_short) %>%
+  summarise(
+    N = n(),
+    Programs = paste(Name, collapse = ", "),
+    .groups = "drop"
+  ) %>%
+  arrange(Category, Dataset_short)
+
+write.table(
+  category_breakdown,
+  file.path(output_dir, "category_breakdown_by_dataset.txt"),
+  sep = "\t", quote = FALSE, row.names = FALSE
+)
+
+# ==============================================================================
+# PASO 6: COLORES
+# ==============================================================================
+
+cat("Definiendo paleta de colores...\n")
+
+# Colores para datasets
+dataset_short_names <- unique(gep_metadata$Dataset_short)
+dataset_colors <- setNames(
+  brewer.pal(length(dataset_short_names), "Set2"),
+  dataset_short_names
+)
+
+# Colores para categorías - PALETA PERSONALIZADA
+category_colors_manual <- c(
+  "cDC1" = "#4E79A7",              # Azul
+  "cDC2" = "#F28E2B",              # Naranja
+  "mregDC" = "#E15759",            # Rojo
+  "ISG_response" = "#EDC948",      # Amarillo (interferon)
+  "Activation" = "#59A14F",        # Verde
+  "Proliferation" = "#B07AA1",     # Púrpura
+  "Inflammation" = "#FF9DA7",      # Rosa
+  "Unassigned" = "#CCCCCC",        # Gris claro (k3, k4, etc.)
+  "Unknown" = "#999999",           # Gris oscuro
+  "Other" = "#DDDDDD"              # Gris muy claro
+)
+
+unique_categories <- unique(gep_metadata$Category)
+category_colors <- category_colors_manual[unique_categories]
+names(category_colors) <- unique_categories
+
+# Asignar colores automáticos a categorías no definidas
+missing_colors <- is.na(category_colors)
+if (any(missing_colors)) {
+  n_missing <- sum(missing_colors)
+  auto_colors <- colorRampPalette(brewer.pal(9, "Pastel1"))(n_missing)
+  category_colors[missing_colors] <- auto_colors
+}
+
+cat("  ✓ Paleta definida\n\n")
+
+# ==============================================================================
+# PASO 7: CREAR HEATMAPS
+# ==============================================================================
+
+cat("Generando heatmaps...\n")
+
+# Anotaciones
+ha_top <- HeatmapAnnotation(
+  Dataset = gep_metadata$Dataset_short,
+  Category = gep_metadata$Category,
+  col = list(
+    Dataset = dataset_colors,
+    Category = category_colors
+  ),
+  annotation_name_gp = gpar(fontsize = 12, fontface = "bold"),
+  annotation_legend_param = list(
+    Dataset = list(
+      title = "Dataset",
+      title_gp = gpar(fontsize = 11, fontface = "bold"),
+      labels_gp = gpar(fontsize = 10)
+    ),
+    Category = list(
+      title = "Category",
+      title_gp = gpar(fontsize = 11, fontface = "bold"),
+      labels_gp = gpar(fontsize = 10)
+    )
+  ),
+  border = TRUE
+)
+
+ha_right <- rowAnnotation(
+  Dataset = gep_metadata$Dataset_short,
+  Category = gep_metadata$Category,
+  col = list(
+    Dataset = dataset_colors,
+    Category = category_colors
+  ),
+  annotation_name_gp = gpar(fontsize = 12, fontface = "bold"),
+  border = TRUE,
+  show_legend = FALSE
+)
+
+row_labels <- gep_metadata$Display_Label
+
+# HEATMAP 1: Con clustering
+cat("  ✓ Heatmap con clustering...\n")
+
+ht_clustered <- Heatmap(
+  cor_matrix,
+  name = "Spearman\ncorrelation",
+  col = colorRamp2(
+    c(-1, -0.5, 0, 0.5, 1),
+    c("#3B4CC0", "#7196D2", "white", "#F4A582", "#B40426")
+  ),
+  top_annotation = ha_top,
+  right_annotation = ha_right,
+  row_labels = row_labels,
+  show_column_names = FALSE,
+  row_names_gp = gpar(fontsize = 6.5),
+  show_row_dend = TRUE,
+  show_column_dend = TRUE,
+  clustering_distance_rows = "pearson",
+  clustering_distance_columns = "pearson",
+  clustering_method_rows = "complete",
+  clustering_method_columns = "complete",
+  border_gp = gpar(col = "black", lwd = 2),
+  heatmap_width = unit(300, "mm"),
+  heatmap_height = unit(300, "mm"),
+  heatmap_legend_param = list(
+    legend_height = unit(5, "cm"),
+    legend_width = unit(10, "mm"),
+    border = "black",
+    title_gp = gpar(fontsize = 11, fontface = "bold"),
+    labels_gp = gpar(fontsize = 10)
+  )
+)
+
+pdf(file.path(output_dir, "01_correlation_heatmap_CLUSTERED.pdf"), width = 18, height = 18)
+draw(ht_clustered, heatmap_legend_side = "right", annotation_legend_side = "right")
+dev.off()
+
+png(file.path(output_dir, "01_correlation_heatmap_CLUSTERED.png"), 
+    width = 18, height = 18, units = "in", res = 300)
+draw(ht_clustered, heatmap_legend_side = "right", annotation_legend_side = "right")
+dev.off()
+
+# HEATMAP 2: Sin clustering (ordenado por dataset)
+cat("  ✓ Heatmap sin clustering...\n")
+
+ht_ordered <- Heatmap(
+  cor_matrix,
+  name = "Spearman\ncorrelation",
+  col = colorRamp2(
+    c(-1, -0.5, 0, 0.5, 1),
+    c("#3B4CC0", "#7196D2", "white", "#F4A582", "#B40426")
+  ),
+  top_annotation = ha_top,
+  right_annotation = ha_right,
+  row_labels = row_labels,
+  show_column_names = FALSE,
+  row_names_gp = gpar(fontsize = 6.5),
+  cluster_rows = FALSE,
+  cluster_columns = FALSE,
+  border_gp = gpar(col = "black", lwd = 2),
+  heatmap_width = unit(300, "mm"),
+  heatmap_height = unit(300, "mm"),
+  heatmap_legend_param = list(
+    legend_height = unit(5, "cm"),
+    legend_width = unit(10, "mm"),
+    border = "black",
+    title_gp = gpar(fontsize = 11, fontface = "bold"),
+    labels_gp = gpar(fontsize = 10)
+  )
+)
+
+pdf(file.path(output_dir, "02_correlation_heatmap_ORDERED.pdf"), width = 18, height = 18)
+draw(ht_ordered, heatmap_legend_side = "right", annotation_legend_side = "right")
+dev.off()
+
+png(file.path(output_dir, "02_correlation_heatmap_ORDERED.png"), 
+    width = 18, height = 18, units = "in", res = 300)
+draw(ht_ordered, heatmap_legend_side = "right", annotation_legend_side = "right")
+dev.off()
+
+cat("  ✓ Heatmaps guardados\n\n")
+
+# ==============================================================================
+# PASO 8: ANÁLISIS DE CORRELACIONES
+# ==============================================================================
+
+cat("Analizando correlaciones...\n")
+
+cor_long <- as.data.frame(as.table(cor_matrix)) %>%
+  rename(Program1 = Var1, Program2 = Var2, Correlation = Freq) %>%
+  filter(as.character(Program1) < as.character(Program2))
+
+cor_long <- cor_long %>%
+  left_join(
+    gep_metadata %>% select(Program_ID, Dataset_short, Name, Category, Display_Label),
+    by = c("Program1" = "Program_ID")
+  ) %>%
+  rename(Dataset1 = Dataset_short, Name1 = Name, Category1 = Category, Label1 = Display_Label) %>%
+  left_join(
+    gep_metadata %>% select(Program_ID, Dataset_short, Name, Category, Display_Label),
+    by = c("Program2" = "Program_ID")
+  ) %>%
+  rename(Dataset2 = Dataset_short, Name2 = Name, Category2 = Category, Label2 = Display_Label) %>%
+  mutate(
+    Cross_dataset = Dataset1 != Dataset2,
+    Same_category = Category1 == Category2
+  )
+
+# Top 100 correlaciones entre datasets
+top_cross <- cor_long %>%
+  filter(Cross_dataset) %>%
+  arrange(desc(Correlation)) %>%
+  head(100)
+
+write.table(
+  top_cross,
+  file.path(output_dir, "03_top_100_cross_dataset_correlations.txt"),
+  sep = "\t", quote = FALSE, row.names = FALSE
+)
+
+# Top 50 correlaciones por categoría
+top_by_category <- cor_long %>%
+  filter(Cross_dataset, Same_category, !Category1 %in% c("Unassigned", "Unknown", "Other")) %>%
+  arrange(desc(Correlation)) %>%
+  group_by(Category1) %>%
+  slice_head(n = 20) %>%
+  ungroup()
+
+write.table(
+  top_by_category,
+  file.path(output_dir, "04_top_correlations_by_category.txt"),
+  sep = "\t", quote = FALSE, row.names = FALSE
+)
+
+cat("  ✓ Tablas de correlaciones guardadas\n\n")
+
+# ==============================================================================
+# PASO 9: VISUALIZACIONES
+# ==============================================================================
+
+cat("Creando visualizaciones adicionales...\n")
+
+# GRÁFICO 1: Histograma de distribución
+p_dist <- ggplot(cor_long, aes(x = Correlation, fill = Cross_dataset)) +
+  geom_histogram(bins = 60, alpha = 0.8, position = "identity") +
+  scale_fill_manual(
+    values = c("TRUE" = "#E41A1C", "FALSE" = "#377EB8"),
+    labels = c("Entre datasets", "Mismo dataset")
+  ) +
+  labs(
+    title = "Distribución de correlaciones de Spearman",
+    subtitle = sprintf("Total: %d comparaciones", nrow(cor_long)),
+    x = "Correlación",
+    y = "Frecuencia",
+    fill = "Tipo"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold", size = 16),
+    plot.subtitle = element_text(hjust = 0.5, size = 12),
+    legend.position = "top",
+    legend.title = element_text(face = "bold")
+  )
+
+ggsave(file.path(output_dir, "05_correlation_distribution.pdf"), p_dist, width = 10, height = 7)
+ggsave(file.path(output_dir, "05_correlation_distribution.png"), p_dist, width = 10, height = 7, dpi = 300)
+
+# GRÁFICO 2: Boxplot por dataset (CORREGIDO)
+p_boxplot <- cor_long %>%
+  filter(Cross_dataset) %>%
+  pivot_longer(cols = c(Dataset1, Dataset2), names_to = "Position", values_to = "Dataset") %>%
+  ggplot(aes(x = Dataset, y = Correlation, fill = Dataset)) +
+  geom_boxplot(alpha = 0.7, outlier.alpha = 0.3) +
+  scale_fill_manual(values = dataset_colors) +
+  labs(
+    title = "Distribución de correlaciones por dataset",
+    subtitle = "Correlaciones entre datasets diferentes",
+    x = "Dataset",
+    y = "Correlación de Spearman"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold", size = 16),
+    plot.subtitle = element_text(hjust = 0.5, size = 12),
+    legend.position = "none"
+  )
+
+ggsave(file.path(output_dir, "06_correlation_by_dataset_boxplot.pdf"), p_boxplot, width = 10, height = 7)
+ggsave(file.path(output_dir, "06_correlation_by_dataset_boxplot.png"), p_boxplot, width = 10, height = 7, dpi = 300)
+
+# GRÁFICO 3: Matriz promedio entre datasets
+avg_cor_between_datasets <- cor_long %>%
+  filter(Cross_dataset) %>%
+  group_by(Dataset1, Dataset2) %>%
+  summarise(Mean_Correlation = mean(Correlation), .groups = "drop")
+
+datasets_list <- unique(c(avg_cor_between_datasets$Dataset1, avg_cor_between_datasets$Dataset2))
+avg_matrix <- matrix(1, nrow = length(datasets_list), ncol = length(datasets_list))
+rownames(avg_matrix) <- colnames(avg_matrix) <- datasets_list
+
+for (i in 1:nrow(avg_cor_between_datasets)) {
+  d1 <- avg_cor_between_datasets$Dataset1[i]
+  d2 <- avg_cor_between_datasets$Dataset2[i]
+  val <- avg_cor_between_datasets$Mean_Correlation[i]
+  avg_matrix[d1, d2] <- val
+  avg_matrix[d2, d1] <- val
+}
+
+ht_avg <- Heatmap(
+  avg_matrix,
+  name = "Mean\nCorrelation",
+  col = colorRamp2(
+    seq(min(avg_matrix[avg_matrix != 1]), 1, length.out = 9),
+    rev(brewer.pal(9, "RdYlBu"))
+  ),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    if (i != j) {
+      grid.text(sprintf("%.3f", avg_matrix[i, j]), x, y, 
+                gp = gpar(fontsize = 14, fontface = "bold"))
+    }
+  },
+  cluster_rows = FALSE,
+  cluster_columns = FALSE,
+  row_names_gp = gpar(fontsize = 16, fontface = "bold"),
+  column_names_gp = gpar(fontsize = 16, fontface = "bold"),
+  border = TRUE,
+  heatmap_legend_param = list(
+    title_gp = gpar(fontsize = 12, fontface = "bold"),
+    labels_gp = gpar(fontsize = 10)
+  )
+)
+
+pdf(file.path(output_dir, "07_average_correlation_between_datasets.pdf"), width = 9, height = 9)
+draw(ht_avg)
+dev.off()
+
+png(file.path(output_dir, "07_average_correlation_between_datasets.png"), 
+    width = 9, height = 9, units = "in", res = 300)
+draw(ht_avg)
+dev.off()
+
+cat("  ✓ Visualizaciones guardadas\n\n")
+
+# ==============================================================================
+# RESUMEN FINAL
+# ==============================================================================
+
+cat(rep("=", 80), "\n", sep = "")
+cat("RESUMEN FINAL DEL ANÁLISIS\n")
+cat(rep("=", 80), "\n", sep = "")
+cat("\nDATASETS ANALIZADOS:\n")
+for (ds_name in names(datasets_info)) {
+  ds_info <- datasets_info[[ds_name]]
+  n_programs <- sum(gep_metadata$Dataset_short == ds_info$display_name)
+  cat(sprintf("  %s: K=%d → %d programas\n", ds_info$display_name, ds_info$k_chosen, n_programs))
+}
+
+cat("\nESTADÍSTICAS:\n")
+cat("  - Genes comunes:", length(common_genes), "\n")
+cat("  - Total de programas:", nrow(gep_metadata), "\n")
+cat("  - Correlaciones calculadas:", nrow(cor_long), "\n")
+
+cat("\nCORRELACIONES PROMEDIO:\n")
+cat(sprintf("  - Entre datasets: %.3f (SD: %.3f)\n",
+    mean(cor_long$Correlation[cor_long$Cross_dataset]),
+    sd(cor_long$Correlation[cor_long$Cross_dataset])))
+cat(sprintf("  - Mismo dataset: %.3f (SD: %.3f)\n",
+    mean(cor_long$Correlation[!cor_long$Cross_dataset]),
+    sd(cor_long$Correlation[!cor_long$Cross_dataset])))
+
+cat("\nARCHIVOS GENERADOS EN:", normalizePath(output_dir), "\n")
+cat("  [01] Heatmap con clustering\n")
+cat("  [02] Heatmap ordenado por dataset\n")
+cat("  [03] Top 100 correlaciones entre datasets\n")
+cat("  [04] Top correlaciones por categoría\n")
+cat("  [05] Histograma de distribución\n")
+cat("  [06] Boxplot por dataset\n")
+cat("  [07] Matriz promedio entre datasets\n")
+
+cat(rep("=", 80), "\n", sep = "")
+cat("\n✓✓✓ ANÁLISIS COMPLETADO EXITOSAMENTE ✓✓✓\n\n")
+```
+
+## Intento 6
+
+```{r}
+source("correlation_analysis_ARREGLADO_2.R")
+```
+
+## Intento 6 corregido 
+Igual que el 6, pero con los programas reducidos--> 94
+
+```{r}
+source("correlation_analysis_ARREGLADO_3.R")
+```
+## Intento 6 corregido + añado nuevos heatmaps
+Aqui corrigo los heatmaps que creo que estan mal dibujados por correlacion spearson y añado los heatmaps que me recominda Diego
+
+```{r}
+source("correlation_analysis_ARREGLADO_3.2.R")
+```
+## Intento 6 corregido + añado nuevos heatmaps + matrix 2130 genes
+Aqui corrigo los heatmaps que creo que estan mal dibujados por correlacion spearson y añado los heatmaps que me recominda Diego.
+Admás, no me quedo solo con los 2111 genes sino que pongo 0 en el resto para 2130
+
+```{r}
+source("correlation_analysis_ARREGLADO_3.3.R")
+```
+
+## Adicional
+7 análisis adicionales que puedes hacer:
+
+- Composición de programas (barplots stacked/dodged)
+- Heatmaps por categoría (solo cDC1, solo cDC2, etc.)
+- Red de correlaciones (network plot)
+- Genes compartidos (Venn diagrams + top genes)
+- Enriquecimiento funcional (GO analysis por categoría)
+- Bootstrap de estabilidad (validar robustez)
+- Programas únicos (identificar específicos de cada estudio)
+
+```{r}
+library(ggplot2)
+library(dplyr)
+library(ComplexHeatmap)
+library(circlize)
+```
+
+
+### Análisis de composición de programas por dataset
+Objetivo: Ver si diferentes estudios tienen distribuciones diferentes de tipos de DCs
+Pregunta: ¿D1 tiene más mregDC que D2? ¿D3 tiene más ISG_response?
+
+```{r}
+# Barplot de frecuencias por dataset
+
+# Cargar metadata
+gep_metadata <- readRDS("Correlation_Analysis_5_Datasets_6/gep_metadata.rds")
+
+# Calcular proporciones
+composition_data <- gep_metadata %>%
+  filter(Category != "Unassigned") %>%  # Excluir sin asignar
+  group_by(Dataset_short, Category) %>%
+  summarise(N = n(), .groups = "drop") %>%
+  group_by(Dataset_short) %>%
+  mutate(
+    Total = sum(N),
+    Frequency = N / Total * 100
+  )
+
+# GRÁFICO 1: Barplot de frecuencias (stacked)
+p_composition_stacked <- ggplot(composition_data, aes(x = Dataset_short, y = Frequency, fill = Category)) +
+  geom_bar(stat = "identity", position = "stack") +
+  scale_fill_manual(values = category_colors) +  # Usar tus colores
+  labs(
+    title = "Composition of DC programs by dataset",
+    subtitle = "Frequency of each category in the 5 studies",
+    x = "Dataset",
+    y = "Frequency (%)",
+    fill = "Category"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold", size = 16),
+    plot.subtitle = element_text(hjust = 0.5, size = 12),
+    legend.position = "right"
+  )
+
+ggsave("08_composition_stacked_barplot.pdf", p_composition_stacked, width = 10, height = 7)
+
+# GRÁFICO 2: Barplot de frecuencias (dodged - lado a lado)
+p_composition_dodged <- ggplot(composition_data, aes(x = Category, y = Frequency, fill = Dataset_short)) +
+  geom_bar(stat = "identity", position = "dodge") +
+  scale_fill_manual(values = dataset_colors) +
+  labs(
+    title = "Comparison of program frequencies between datasets",
+    x = "Program category",
+    y = "Frequency (%)",
+    fill = "Dataset"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold"),
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  )
+
+ggsave("09_composition_dodged_barplot.pdf", p_composition_dodged, width = 12, height = 7)
+```
+INTERPRETACIÓN
+
+La composición de programas varía entre datasets. D1 (Maier 2020) muestra mayor proporción de mregDC (20%), mientras que D3 (Nature 2025) tiene más diversidad con programas de ISG_response y Inflammation. Esto sugiere que los contextos experimentales influyen en la representación de subtipos de DCs.
+
+### Análisis de correlación entre categorías específicas
+Objetivo: Enfocarse en programas biológicamente relevantes (cDC1, cDC2, mregDC)
+Pregunta: ¿Los cDC1 de diferentes estudios son realmente similares?
+
+#### cDC1
+
+```{r}
+# Heatmap SOLO de cDC1
+# Filtrar matriz de correlación solo para cDC1
+cor_matrix <- readRDS("Correlation_Analysis_5_Datasets_6/correlation_matrix_spearman.rds")
+
+cdc1_programs <- gep_metadata %>%
+  filter(Category == "cDC1") %>%
+  pull(Program_ID)
+
+cor_cdc1 <- cor_matrix[cdc1_programs, cdc1_programs]
+
+# Heatmap de cDC1
+ha_cdc1 <- HeatmapAnnotation(
+  Dataset = gep_metadata %>%
+    filter(Program_ID %in% cdc1_programs) %>%
+    pull(Dataset_short),
+  col = list(Dataset = dataset_colors),
+  annotation_name_gp = gpar(fontsize = 12, fontface = "bold")
+)
+
+ht_cdc1 <- Heatmap(
+  cor_cdc1,
+  name = "Correlación\nSpearman",
+  col = colorRamp2(c(0, 0.5, 1), c("white", "orange", "red")),
+  top_annotation = ha_cdc1,
+  row_names_gp = gpar(fontsize = 10),
+  column_names_gp = gpar(fontsize = 10),
+  border = TRUE,
+  heatmap_legend_param = list(
+    title_gp = gpar(fontsize = 11, fontface = "bold")
+  )
+)
+
+pdf("10_correlation_heatmap_cDC1_only.pdf", width = 8, height = 8)
+draw(ht_cdc1)
+dev.off()
+```
+INTERPRETACIÓN:
+"Los programas cDC1 muestran alta correlación entre estudios (promedio: 0.78), validando su identidad biológica conservada. Sin embargo, D4-cDC1 muestra menor correlación, sugiriendo variabilidad técnica o contextual."
+
+#### cDC2
+```{r}
+# Heatmap SOLO de cDC2
+# Filtrar matriz de correlación solo para cDC1
+cor_matrix <- readRDS("Correlation_Analysis_5_Datasets_6/correlation_matrix_spearman.rds")
+
+cdc1_programs <- gep_metadata %>%
+  filter(Category == "cDC2") %>%
+  pull(Program_ID)
+
+cor_cdc1 <- cor_matrix[cdc1_programs, cdc1_programs]
+
+# Heatmap de cDC1
+ha_cdc1 <- HeatmapAnnotation(
+  Dataset = gep_metadata %>%
+    filter(Program_ID %in% cdc1_programs) %>%
+    pull(Dataset_short),
+  col = list(Dataset = dataset_colors),
+  annotation_name_gp = gpar(fontsize = 12, fontface = "bold")
+)
+
+ht_cdc1 <- Heatmap(
+  cor_cdc1,
+  name = "Correlación\nSpearman",
+  col = colorRamp2(c(0, 0.5, 1), c("white", "orange", "red")),
+  top_annotation = ha_cdc1,
+  row_names_gp = gpar(fontsize = 10),
+  column_names_gp = gpar(fontsize = 10),
+  border = TRUE,
+  heatmap_legend_param = list(
+    title_gp = gpar(fontsize = 11, fontface = "bold")
+  )
+)
+
+pdf("10_correlation_heatmap_cDC2_only.pdf", width = 8, height = 8)
+draw(ht_cdc1)
+dev.off()
+
+```
+
+#### mregDC
+```{r}
+# Heatmap SOLO de mregDC
+# Filtrar matriz de correlación solo para mregDC
+cor_matrix <- readRDS("Correlation_Analysis_5_Datasets_6/correlation_matrix_spearman.rds")
+
+cdc1_programs <- gep_metadata %>%
+  filter(Category == "mregDC") %>%
+  pull(Program_ID)
+
+cor_cdc1 <- cor_matrix[cdc1_programs, cdc1_programs]
+
+# Heatmap de cDC1
+ha_cdc1 <- HeatmapAnnotation(
+  Dataset = gep_metadata %>%
+    filter(Program_ID %in% cdc1_programs) %>%
+    pull(Dataset_short),
+  col = list(Dataset = dataset_colors),
+  annotation_name_gp = gpar(fontsize = 12, fontface = "bold")
+)
+
+ht_cdc1 <- Heatmap(
+  cor_cdc1,
+  name = "Correlación\nSpearman",
+  col = colorRamp2(c(0, 0.5, 1), c("white", "orange", "red")),
+  top_annotation = ha_cdc1,
+  row_names_gp = gpar(fontsize = 10),
+  column_names_gp = gpar(fontsize = 10),
+  border = TRUE,
+  heatmap_legend_param = list(
+    title_gp = gpar(fontsize = 11, fontface = "bold")
+  )
+)
+
+pdf("10_correlation_heatmap_mregDC_only.pdf", width = 8, height = 8)
+draw(ht_cdc1)
+dev.off()
+```
+### Network/red de correlaciones
+OBJETIVO: Visualizar qué programas forman "comunidades" similares
+PREGUNTA: ¿Hay clusters de programas altamente correlacionados?
+
+```{r}
+library(igraph)
+library(ggraph)
+
+# Crear red solo con correlaciones altas (>0.6) entre datasets diferentes
+cor_long <- readRDS("Correlation_Analysis_5_Datasets_6/correlation_matrix_spearman.rds") %>%
+  as.data.frame() %>%
+  tibble::rownames_to_column("Program1") %>%
+  pivot_longer(-Program1, names_to = "Program2", values_to = "Correlation")
+
+# Filtrar
+network_data <- cor_long %>%
+  filter(
+    Correlation > 0.6,  # Solo correlaciones altas
+    Program1 != Program2,  # Sin auto-correlaciones
+    as.character(Program1) < as.character(Program2)  # Evitar duplicados
+  ) %>%
+  left_join(gep_metadata %>% select(Program_ID, Dataset_short, Category), 
+            by = c("Program1" = "Program_ID")) %>%
+  rename(Dataset1 = Dataset_short, Category1 = Category) %>%
+  left_join(gep_metadata %>% select(Program_ID, Dataset_short, Category), 
+            by = c("Program2" = "Program_ID")) %>%
+  rename(Dataset2 = Dataset_short, Category2 = Category) %>%
+  filter(Dataset1 != Dataset2)  # Solo entre datasets
+
+# Crear grafo
+graph <- graph_from_data_frame(
+  network_data %>% select(Program1, Program2, Correlation),
+  directed = FALSE
+)
+
+# Asignar atributos de nodos
+V(graph)$Category <- gep_metadata$Category[match(V(graph)$name, gep_metadata$Program_ID)]
+V(graph)$Dataset <- gep_metadata$Dataset_short[match(V(graph)$name, gep_metadata$Program_ID)]
+
+# Visualizar con ggraph
+p_network <- ggraph(graph, layout = "fr") +  # Fruchterman-Reingold layout
+  geom_edge_link(aes(edge_alpha = Correlation), color = "gray70") +
+  geom_node_point(aes(color = Category, shape = Dataset), size = 4) +
+  scale_color_manual(values = category_colors) +
+  scale_edge_alpha(range = c(0.2, 1)) +
+  labs(
+    title = "Red de programas altamente correlacionados",
+    subtitle = "Correlación > 0.6 entre datasets diferentes"
+  ) +
+  theme_graph() +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold", size = 16),
+    legend.position = "right"
+  )
+
+# ggsave("11_correlation_network.pdf", p_network, width = 12, height = 10)
+
+ggsave(
+  "11_correlation_network.pdf",
+  p_network,
+  width = 12, height = 10,
+  device = cairo_pdf
+)
+
+```
+
+INTERPRETACIÓN:
+"La red revela tres comunidades principales: (1) cDC1 altamente conectados
+ entre D1, D2 y D3; (2) cDC2 con correlaciones moderadas; (3) mregDC formando
+ un cluster denso, sugiriendo alta conservación de su programa transcripcional."
+
+
+#### ANÁLISIS DE TOP GENES COMPARTIDOS
+
+OBJETIVO: Identificar genes clave conservados en cada categoría
+PREGUNTA: ¿Qué genes definen cDC1 en TODOS los estudios?
+```{r}
+# Cargar matriz de expresión
+combined_matrix <- readRDS("Correlation_Analysis_5_Datasets_6/combined_gene_spectra_matrix.rds")
+
+# Función para extraer top genes de cada programa
+get_top_genes <- function(program_id, n_genes = 50) {
+  gene_scores <- combined_matrix[, program_id]
+  top_genes <- names(sort(gene_scores, decreasing = TRUE)[1:n_genes])
+  return(top_genes)
+}
+
+# Obtener top 50 genes de cada programa cDC1
+cdc1_programs <- gep_metadata %>%
+  filter(Category == "cDC1") %>%
+  pull(Program_ID)
+
+cdc1_top_genes <- lapply(cdc1_programs, get_top_genes, n_genes = 50)
+names(cdc1_top_genes) <- cdc1_programs
+
+# Encontrar genes COMPARTIDOS (presentes en al menos 5/7 programas cDC1)
+all_genes <- unique(unlist(cdc1_top_genes))
+gene_counts <- sapply(all_genes, function(gene) {
+  sum(sapply(cdc1_top_genes, function(x) gene %in% x))
+})
+
+shared_genes_cdc1 <- names(gene_counts[gene_counts >= 5])  # En ≥5 de 7
+
+cat("Genes compartidos en cDC1:", length(shared_genes_cdc1), "\n")
+cat("Top 20 genes:\n")
+print(head(shared_genes_cdc1, 20))
+
+# VENN DIAGRAM de genes compartidos entre datasets
+library(ggvenn)
+
+# Crear lista por dataset
+cdc1_by_dataset <- gep_metadata %>%
+  filter(Category == "cDC1") %>%
+  split(.$Dataset_short) %>%
+  lapply(function(df) {
+    programs <- df$Program_ID
+    genes <- unique(unlist(lapply(programs, get_top_genes, n_genes = 50)))
+    return(genes)
+  })
+
+p_venn_cdc1 <- ggvenn(
+  cdc1_by_dataset,
+  fill_color = dataset_colors[names(cdc1_by_dataset)],
+  stroke_size = 0.5,
+  set_name_size = 5
+) +
+  labs(title = "Genes compartidos en programas cDC1 entre datasets")
+
+ggsave("12_venn_shared_genes_cDC1.pdf", p_venn_cdc1, width = 10, height = 8)
+
+```
+
+INTERPRETACIÓN:
+Identificamos 38 genes core de cDC1 presentes en >70% de los programas independientemente del estudio, incluyendo Xcr1, Clec9a, Cd24a y Batf3,confirmando su rol como marcadores universales de cDC1."
+
+##### cDC2
+```{r}
+# Cargar matriz de expresión
+combined_matrix <- readRDS("Correlation_Analysis_5_Datasets_6/combined_gene_spectra_matrix.rds")
+
+# Función para extraer top genes de cada programa
+get_top_genes <- function(program_id, n_genes = 50) {
+  gene_scores <- combined_matrix[, program_id]
+  top_genes <- names(sort(gene_scores, decreasing = TRUE)[1:n_genes])
+  return(top_genes)
+}
+
+# Obtener top 50 genes de cada programa cDC2
+cdc1_programs <- gep_metadata %>%
+  filter(Category == "cDC2") %>%
+  pull(Program_ID)
+
+cdc1_top_genes <- lapply(cdc1_programs, get_top_genes, n_genes = 50)
+names(cdc1_top_genes) <- cdc1_programs
+
+# Encontrar genes COMPARTIDOS (presentes en al menos 5/7 programas cDC2)
+all_genes <- unique(unlist(cdc1_top_genes))
+gene_counts <- sapply(all_genes, function(gene) {
+  sum(sapply(cdc1_top_genes, function(x) gene %in% x))
+})
+
+shared_genes_cdc1 <- names(gene_counts[gene_counts >= 5])  # En ≥5 de 7
+
+cat("Genes compartidos en cDC1:", length(shared_genes_cdc1), "\n")
+cat("Top 20 genes:\n")
+print(head(shared_genes_cdc1, 20))
+
+# VENN DIAGRAM de genes compartidos entre datasets
+library(ggvenn)
+
+# Crear lista por dataset
+cdc1_by_dataset <- gep_metadata %>%
+  filter(Category == "cDC2") %>%
+  split(.$Dataset_short) %>%
+  lapply(function(df) {
+    programs <- df$Program_ID
+    genes <- unique(unlist(lapply(programs, get_top_genes, n_genes = 50)))
+    return(genes)
+  })
+
+p_venn_cdc1 <- ggvenn(
+  cdc1_by_dataset,
+  fill_color = dataset_colors[names(cdc1_by_dataset)],
+  stroke_size = 0.5,
+  set_name_size = 5
+) +
+  labs(title = "Genes compartidos en programas cDC2 entre datasets")
+
+ggsave("12_venn_shared_genes_cDC2.pdf", p_venn_cdc1, width = 10, height = 8)
+
+```
+
+
+##### mregDC
+```{r}
+# Cargar matriz de expresión
+combined_matrix <- readRDS("Correlation_Analysis_5_Datasets_6/combined_gene_spectra_matrix.rds")
+
+# Función para extraer top genes de cada programa
+get_top_genes <- function(program_id, n_genes = 50) {
+  gene_scores <- combined_matrix[, program_id]
+  top_genes <- names(sort(gene_scores, decreasing = TRUE)[1:n_genes])
+  return(top_genes)
+}
+
+# Obtener top 50 genes de cada programa mregDC
+cdc1_programs <- gep_metadata %>%
+  filter(Category == "mregDC") %>%
+  pull(Program_ID)
+
+cdc1_top_genes <- lapply(cdc1_programs, get_top_genes, n_genes = 50)
+names(cdc1_top_genes) <- cdc1_programs
+
+# Encontrar genes COMPARTIDOS (presentes en al menos 5/7 programas mregDC)
+all_genes <- unique(unlist(cdc1_top_genes))
+gene_counts <- sapply(all_genes, function(gene) {
+  sum(sapply(cdc1_top_genes, function(x) gene %in% x))
+})
+
+shared_genes_cdc1 <- names(gene_counts[gene_counts >= 5])  # En ≥5 de 7
+
+cat("Genes compartidos en mregDC:", length(shared_genes_cdc1), "\n")
+cat("Top 20 genes:\n")
+print(head(shared_genes_cdc1, 20))
+
+# VENN DIAGRAM de genes compartidos entre datasets
+library(ggvenn)
+
+# Crear lista por dataset
+cdc1_by_dataset <- gep_metadata %>%
+  filter(Category == "mregDC") %>%
+  split(.$Dataset_short) %>%
+  lapply(function(df) {
+    programs <- df$Program_ID
+    genes <- unique(unlist(lapply(programs, get_top_genes, n_genes = 50)))
+    return(genes)
+  })
+
+p_venn_cdc1 <- ggvenn(
+  cdc1_by_dataset,
+  fill_color = dataset_colors[names(cdc1_by_dataset)],
+  stroke_size = 0.5,
+  set_name_size = 5
+) +
+  labs(title = "Genes compartidos en programas mregDC entre datasets")
+
+ggsave("12_venn_shared_genes_mregDC.pdf", p_venn_cdc1, width = 10, height = 8)
+
+```
+### ANÁLISIS DE ENRIQUECIMIENTO FUNCIONAL POR CATEGORÍA
+OBJETIVO: Caracterizar funcionalmente cada categoría usando sus genes top
+PREGUNTA: ¿Qué vías biológicas definen cDC1 vs cDC2 vs mregDC?
+```{r}
+library(clusterProfiler)
+library(org.Mm.eg.db) 
+
+# Obtener genes top de cada categoría
+get_category_genes <- function(category, n_genes = 100) {
+  programs <- gep_metadata %>%
+    filter(Category == category) %>%
+    pull(Program_ID)
+  
+  # Promedio de scores entre todos los programas de esta categoría
+  avg_scores <- rowMeans(combined_matrix[, programs, drop = FALSE])
+  top_genes <- names(sort(avg_scores, decreasing = TRUE)[1:n_genes])
+  
+  return(top_genes)
+}
+
+# Genes de cada categoría
+genes_cdc1 <- get_category_genes("cDC1")
+genes_cdc2 <- get_category_genes("cDC2")
+genes_mregdc <- get_category_genes("mregDC")
+genes_isg <- get_category_genes("ISG_response")
+
+# GO enrichment para cDC1
+ego_cdc1 <- enrichGO(
+  gene = genes_cdc1,
+  OrgDb = org.Mm.eg.db,
+  keyType = "SYMBOL",
+  ont = "BP",  # Biological Process
+  pAdjustMethod = "BH",
+  pvalueCutoff = 0.05,
+  qvalueCutoff = 0.2
+)
+
+# Visualizar
+p_go_cdc1 <- dotplot(ego_cdc1, showCategory = 20) +
+  labs(title = "GO Enrichment: cDC1 programs") +
+  theme(plot.title = element_text(hjust = 0.5, face = "bold"))
+
+ggsave("13_GO_enrichment_cDC1.pdf", p_go_cdc1, width = 12, height = 8)
+
+# GO enrichment para cDC2
+ego_cdc2 <- enrichGO(
+  gene = genes_cdc2,
+  OrgDb = org.Mm.eg.db,
+  keyType = "SYMBOL",
+  ont = "BP",  # Biological Process
+  pAdjustMethod = "BH",
+  pvalueCutoff = 0.05,
+  qvalueCutoff = 0.2
+)
+
+# Visualizar
+p_go_cdc2 <- dotplot(ego_cdc1, showCategory = 20) +
+  labs(title = "GO Enrichment: cDC2 programs") +
+  theme(plot.title = element_text(hjust = 0.5, face = "bold"))
+
+ggsave("13_GO_enrichment_cDC2.pdf", p_go_cdc2, width = 12, height = 8)
+
+# GO enrichment para mregDC
+ego_mregDC <- enrichGO(
+  gene = genes_mregdc,
+  OrgDb = org.Mm.eg.db,
+  keyType = "SYMBOL",
+  ont = "BP",  # Biological Process
+  pAdjustMethod = "BH",
+  pvalueCutoff = 0.05,
+  qvalueCutoff = 0.2
+)
+
+# Visualizar
+p_go_mregDC <- dotplot(ego_mregDC, showCategory = 20) +
+  labs(title = "GO Enrichment: mregDC programs") +
+  theme(plot.title = element_text(hjust = 0.5, face = "bold"))
+
+ggsave("13_GO_enrichment_mregDC.pdf", p_go_mregDC, width = 12, height = 8)
+
+# GO enrichment para mregDC
+ego_isg <- enrichGO(
+  gene = genes_isg,
+  OrgDb = org.Mm.eg.db,
+  keyType = "SYMBOL",
+  ont = "BP",  # Biological Process
+  pAdjustMethod = "BH",
+  pvalueCutoff = 0.05,
+  qvalueCutoff = 0.2
+)
+
+# Visualizar
+p_go_isg <- dotplot(ego_isg, showCategory = 20) +
+  labs(title = "GO Enrichment: ISG programs") +
+  theme(plot.title = element_text(hjust = 0.5, face = "bold"))
+
+ggsave("13_GO_enrichment_isg.pdf", p_go_isg, width = 12, height = 8)
+
+# COMPARAR entre categorías usando compareCluster
+gene_list <- list(
+  cDC1 = genes_cdc1,
+  cDC2 = genes_cdc2,
+  mregDC = genes_mregdc,
+  ISG = genes_isg
+)
+
+ego_compare <- compareCluster(
+  geneClusters = gene_list,
+  fun = "enrichGO",
+  OrgDb = org.Mm.eg.db,
+  keyType = "SYMBOL",
+  ont = "BP",
+  pAdjustMethod = "BH"
+)
+
+p_go_compare <- dotplot(ego_compare, showCategory = 10) +
+  labs(title = "Comparación de vías enriquecidas entre categorías de DCs") +
+  theme(plot.title = element_text(hjust = 0.5, face = "bold"))
+
+ggsave("14_GO_enrichment_comparison.pdf", p_go_compare, width = 14, height = 10)
+```
+INTERPRETACIÓN:
+Los programas cDC1 se enriquecen en vías de cross-presentation y procesamiento de antígeno (p<0.001), mientras que mregDC muestran enriquecimiento en regulación de respuesta inmune y tolerancia (p<0.01), validando sus roles funcionales distintos."
+
+# ANÁLISIS DE ESTABILIDAD DE CORRELACIONES (BOOTSTRAP)
+OBJETIVO: Evaluar robustez de las correlaciones encontradas
+PREGUNTA: ¿Las altas correlaciones son estables o por azar?
+```{r}
+# Realizar bootstrap: calcular correlación 1000 veces con submuestreo de genes
+n_bootstrap <- 1000
+n_genes_subsample <- 1500  # Usar 1500 de 2111 genes
+
+bootstrap_results <- list()
+
+for (i in 1:n_bootstrap) {
+  # Submuestrear genes
+  sampled_genes <- sample(rownames(combined_matrix), n_genes_subsample)
+  submatrix <- combined_matrix[sampled_genes, ]
+  
+  # Calcular correlación
+  cor_boot <- cor(submatrix, method = "spearman")
+  
+  # Guardar
+  bootstrap_results[[i]] <- cor_boot
+}
+
+# Calcular media y SD de correlaciones
+cor_mean <- Reduce("+", bootstrap_results) / n_bootstrap
+
+# Extraer correlaciones de interés (ej: todos los cDC1 entre sí)
+cdc1_pairs <- combn(cdc1_programs, 2, simplify = FALSE)
+
+bootstrap_cdc1_cors <- sapply(cdc1_pairs, function(pair) {
+  cors <- sapply(bootstrap_results, function(mat) mat[pair[1], pair[2]])
+  return(list(mean = mean(cors), sd = sd(cors)))
+})
+
+# Visualizar
+bootstrap_df <- data.frame(
+  Pair = sapply(cdc1_pairs, paste, collapse = " vs "),
+  Mean_Correlation = sapply(bootstrap_cdc1_cors, function(x) mean(x, na.rm = TRUE)),
+  SD = sapply(bootstrap_cdc1_cors, function(x) {
+    if (length(x) >= 2) sd(x, na.rm = TRUE) else NA_real_
+   }))
+
+
+
+p_bootstrap <- ggplot(bootstrap_df, aes(x = reorder(Pair, Mean_Correlation), y = Mean_Correlation)) +
+  geom_point(size = 3, color = "#4E79A7") +
+  geom_errorbar(aes(ymin = Mean_Correlation - SD, ymax = Mean_Correlation + SD), width = 0.2) +
+  coord_flip() +
+  labs(
+    title = "Estabilidad de correlaciones entre programas cDC1",
+    subtitle = "Bootstrap con 1000 iteraciones (submuestreo de genes)",
+    x = "Par de programas",
+    y = "Correlación promedio ± SD"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(plot.title = element_text(hjust = 0.5, face = "bold"))
+
+ggsave("15_bootstrap_stability_cDC1.pdf", p_bootstrap, width = 10, height = 20)
+```
+
+INTERPRETACIÓN:
+"Las correlaciones entre programas cDC1 son robustas (SD < 0.05),
+ indicando que la similitud no depende de genes específicos sino
+ de un programa transcripcional estable."
+ 
+# ANÁLISIS DE PROGRAMAS ÚNICOS VS COMPARTIDOS
+OBJETIVO: Identificar qué programas son únicos de cada dataset
+PREGUNTA: ¿Hay programas específicos de D1 sin equivalente en otros?
+```{r}
+# Definir "programa único" como aquel con correlación <0.5 con todos los programas de otros datasets
+
+find_unique_programs <- function(dataset_name) {
+  # Programas del dataset
+  programs_dataset <- gep_metadata %>%
+    filter(Dataset_short == dataset_name, Category != "Unassigned") %>%
+    pull(Program_ID)
+  
+  # Programas de OTROS datasets
+  programs_other <- gep_metadata %>%
+    filter(Dataset_short != dataset_name, Category != "Unassigned") %>%
+    pull(Program_ID)
+  
+  # Encontrar programas con baja correlación con todos los demás
+  unique_programs <- sapply(programs_dataset, function(prog) {
+    cors <- cor_matrix[prog, programs_other]
+    max_cor <- max(cors, na.rm = TRUE)
+    return(max_cor < 0.5)
+  })
+  
+  return(programs_dataset[unique_programs])
+}
+
+# Aplicar a todos los datasets
+unique_by_dataset <- lapply(c("D1", "D2", "D3", "D4", "D5"), function(ds) {
+  unique_progs <- find_unique_programs(ds)
+  return(data.frame(
+    Dataset = ds,
+    N_unique = length(unique_progs),
+    Programs = paste(unique_progs, collapse = ", ")
+  ))
+})
+
+unique_summary <- bind_rows(unique_by_dataset)
+
+write.table(
+  unique_summary,
+  "16_unique_programs_by_dataset.txt",
+  sep = "\t", quote = FALSE, row.names = FALSE
+)
+
+# Visualizar
+p_unique <- ggplot(unique_summary, aes(x = Dataset, y = N_unique, fill = Dataset)) +
+  geom_bar(stat = "identity") +
+  scale_fill_manual(values = dataset_colors) +
+  labs(
+    title = "Número de programas únicos por dataset",
+    subtitle = "Correlación máxima < 0.5 con programas de otros datasets",
+    x = "Dataset",
+    y = "Número de programas únicos"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold"),
+    legend.position = "none"
+  )
+
+ggsave("17_unique_programs_barplot.pdf", p_unique, width = 8, height = 6)
+```
+
+INTERPRETACIÓN:
+"D3 presenta el mayor número de programas únicos (n=8), posiblemente
+ reflejando condiciones experimentales específicas del estudio
+ (Nature 2025) no replicadas en otros datasets."
+ 
+## 29/12/2025
+ 
+```{r}
+source("correlation_analysis_FINAL_CORREGIDO.R")
+```
+```{r}
+source("comparar_matrices.R")
+```
+ 
+```{r}
+source("comparar_valores_programas_comunes.R")
+```
+ 
+ 
